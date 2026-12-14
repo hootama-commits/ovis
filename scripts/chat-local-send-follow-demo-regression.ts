@@ -3,8 +3,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BrowserContext, Page } from "playwright-core";
 import { appFaces } from "./app-faces.ts";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { withDemoBrowser } from "./demo-browser.ts";
+import { drawsNoDroplet } from "./draws-no-droplet.ts";
 
 // All files and HTTP traffic stay in this disposable, loopback-only app; no herdr session is opened.
 const evidence = process.env.UI_EVIDENCE_DIR;
@@ -67,6 +68,16 @@ const frames = (page: Page): Promise<void> => page.evaluate(() => new Promise<vo
 /** The chat proved its end is presented (no follow still pending in the list): a wheel now is the reader's alone. */
 const settled = (page: Page): Promise<void> => page.locator(".chat-frame[data-pane-content]").waitFor({ state: "attached", ...WAIT });
 const idle = (page: Page): Promise<unknown> => until(page, `lab.status !== "working"`);
+/** The demo's next chat turn stays at work until finishChatTurn ends it (apps/web/site/demo/chatTurnHold.ts). */
+const holdChatTurn = (page: Page): Promise<void> => page.evaluate(() => { Reflect.set(window, "__ovisDemoHoldChatTurn", true); });
+/** Ends the held chat turn, and drops a hold no turn took: whether a turn was held. */
+const finishChatTurn = (page: Page): Promise<boolean> => page.evaluate(() => {
+  Reflect.set(window, "__ovisDemoHoldChatTurn", false);
+  const finish: unknown = Reflect.get(window, "__ovisDemoFinishChatTurn");
+  if (typeof finish !== "function") return false;
+  finish();
+  return true;
+});
 
 const wheelUp = async (page: Page, by = 900): Promise<void> => {
   const view = await page.locator(".chat-view").boundingBox();
@@ -170,12 +181,8 @@ const openChat = async (context: BrowserContext, url: string): Promise<{ page: P
   // The demo's other agent finishing raises an alert droplet over the top of the chat for a few
   // seconds, at a moment the script does not control: on a loaded runner it was there when the
   // tall-send step wheeled at the top of the shrunken chat, took the wheel, and the chat never left
-  // its end. No check here is about droplets, so these pages draw none (as file-viewer-regression).
-  await context.addInitScript(() => {
-    const sheet = new CSSStyleSheet();
-    sheet.replaceSync(".droplet { visibility: hidden !important; }");
-    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
-  });
+  // its end. No check here is about droplets, so these pages draw none.
+  await drawsNoDroplet(context);
   const page = await context.newPage();
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -546,6 +553,9 @@ try {
 
         await composer.fill("");
         before = await geometry(page);
+        // the remote send's turn stays at work until the queued message is checked: the demo ends it 2.4 s after
+        // the send, which a loaded runner passed before the next send arrived, and that send went out at once
+        await holdChatTurn(page);
         await lab(page, (l) => l.remoteSend("Local follow: from another browser"));
         await committed(page, before.scrollHeight);
         sameAnchor(before, await geometry(page), "remote send");
@@ -564,6 +574,7 @@ try {
         await sendNow.click();
         await committed(page, before.scrollHeight);
         sameAnchor(before, await geometry(page), "Send now");
+        assert.ok(await finishChatTurn(page), "the remote send's turn was held until now");
         await idle(page);
         kept.queued = true;
         step = "remote pending refused and hydrated sends preserve place: pane switch";
@@ -611,7 +622,9 @@ try {
         kept.reconnect = true;
         await shot(page, "local-follow-1280-dark-kept");
         record("remote pending refused and hydrated sends preserve place", kept);
-      } finally { await releaseAll(); }
+      } finally {
+        try { await releaseAll(); } finally { await finishChatTurn(page); }
+      }
 
       assert.deepEqual(errors, []);
     } finally { await desktop.close(); }

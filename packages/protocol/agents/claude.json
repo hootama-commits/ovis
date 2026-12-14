@@ -1,0 +1,71 @@
+{
+  "id": "claude",
+  "wires": [
+    {
+      "wire": "terminal",
+      "launch": {
+        "binary": "claude",
+        "mode_args": [
+          "--permission-mode",
+          "default"
+        ],
+        "fork_args": [
+          "--resume",
+          "{session}",
+          "--fork-session"
+        ],
+        "resume_args": ["--resume", "{session}"],
+        "preset_args": {
+          "accept-edits": {
+            "args": [
+              "--permission-mode",
+              "acceptEdits"
+            ],
+            "pinned": "acceptEdits"
+          },
+          "auto": {
+            "args": [
+              "--permission-mode",
+              "auto"
+            ],
+            "pinned": "auto"
+          }
+        }
+      },
+      "mode": {
+        "pinned": "default",
+        "told_by": "hook"
+      },
+      "transcript": {
+        "reader": "claude-transcript"
+      },
+      "turn_end": [
+        "hook",
+        "terminal"
+      ],
+      "approvals": {
+        "hook": "claude"
+      },
+      "input": {
+        "refuse_prefixes": [
+          "/",
+          "!",
+          "#"
+        ],
+        "max_chars": 20000,
+        "box": "claude"
+      },
+      "interrupt": {
+        "only_when": "working"
+      },
+      "screen_end": null,
+      "note": "--permission-mode outranks a mode the person saved (fixtures/claude-2.1.330-permission-mode.json); the hook tells the mode with every prompt.",
+      "tested": {
+        "agent": {
+          "from": "2.1.330",
+          "below": "2.2.0"
+        }
+      }
+    }
+  ]
+}

@@ -3,7 +3,7 @@ import type { Browser } from "playwright-core";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { paneSendKeys, paneSendText } from "../server/herdr/client.ts";
+import { paneSendKeys, paneSendText } from "../apps/host/herdr/client.ts";
 import { shownRows } from "./shown-rows.ts";
 
 const MODIFIED_CTRL_ENTER = "\x1b[27;5;13~";

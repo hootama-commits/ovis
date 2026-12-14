@@ -1,0 +1,41 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "exactOptionalPropertyTypes": true,
+    "lib": [
+      "ES2022",
+      "ES2024.Promise",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [],
+    "composite": true,
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": ".",
+    "outDir": "../../.tsbuild/account-web",
+    "tsBuildInfoFile": "../../.tsbuild/account-web.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "../crypto/tsconfig.web.json"
+    },
+    {
+      "path": "../protocol/tsconfig.web.json"
+    },
+    {
+      "path": "../mux/tsconfig.web.json"
+    }
+  ],
+  "include": [
+    "**/*.ts",
+    "**/*.tsx"
+  ],
+  "exclude": [
+    "**/*.test.ts",
+    "**/*.test.tsx",
+    "**/*test-helpers.ts",
+    "**/*.fixture.ts"
+  ]
+}

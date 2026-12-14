@@ -1,0 +1,18 @@
+{
+  "name": "@ovis/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "The ovis binary: server, plugin and screen in one entry",
+  "purpose": "The one binary users install: it carries the host, the terminal screen and the web client behind a single entry.",
+  "dependencies": {
+    "@ovis/protocol": "workspace:*",
+    "@ovis/hc": "workspace:*",
+    "@ovis/mux": "workspace:*",
+    "@ovis/host": "workspace:*",
+    "@ovis/tui": "workspace:*",
+    "@ovis/account": "workspace:*",
+    "@ovis/sdk": "workspace:*"
+  }
+}

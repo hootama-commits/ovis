@@ -8,7 +8,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser } from "playwright-core";
-import { workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import { workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { withBrowserPage } from "./browser-page.ts";
 import { openLens } from "./header-lens.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";

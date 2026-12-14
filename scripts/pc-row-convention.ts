@@ -1,20 +1,24 @@
 import { relative, resolve } from "node:path";
 import ts from "typescript-api";
-import { files, repo } from "./source-scan.ts";
+import { HOME, repo, under, within } from "./source-scan.ts";
+
+// The top-level folders by role (ratchets/roots.json), so a move of one changes roots.json and nothing here.
+const { web, shared } = HOME;
+const MACHINES = within(shared, "machines.ts");
 
 // The connection line formats its own LineState; the reason formatter translates an already-built PcReach.
 // Neither exception permits inspecting a PcStatus, even inside those files.
 const READERS = new Map<string, string | null>([
-  ["src/lib/relay/pcStatus.ts", null],
-  ["src/components/ConnectionLine.tsx", "src/components/ConnectionLine.tsx"],
-  ["src/lib/relay/pcReachability.ts", "src/components/relayPcState.tsx"],
+  [`${web}/lib/relay/pcStatus.ts`, null],
+  [`${web}/components/ConnectionLine.tsx`, `${web}/components/ConnectionLine.tsx`],
+  [`${web}/lib/relay/pcReachability.ts`, `${web}/components/relayPcState.tsx`],
 ]);
 const FIELDS = new Set(["kind", "reason", "previous"]);
 const GATES = new Set(["pcReachability", "pcOpenability", "accountOpenablePcs", "accountOtherRows"]);
-const ACCOUNT_ROW = "src/lib/account/myPcs.ts";
-const ACCOUNT_READERS = new Set([ACCOUNT_ROW, "src/lib/relay/pcOpenability.ts"]);
-// one glob per directory: Bun.Glob matches nothing for a brace set whose entries hold a "/" ({src,server}/** is fine)
-export const pcSurfaces = (): string[] => ["src/components", "src/lib/relay", "src/lib/account"].flatMap((dir) => files(`${dir}/**/*.{ts,tsx}`))
+const ACCOUNT_ROW = `${web}/lib/account/myPcs.ts`;
+const ACCOUNT_READERS = new Set([ACCOUNT_ROW, `${web}/lib/relay/pcOpenability.ts`]);
+// one glob per directory: Bun.Glob matches nothing for a brace set whose entries hold a "/"
+export const pcSurfaces = (): string[] => ["components", "lib/relay", "lib/account"].flatMap((dir) => under([web], `${dir}/**/*.{ts,tsx}`))
   .filter((file) => !file.includes(".test.")).map((file) => file.replaceAll("\\", "/"));
 
 /** Inspect the read, not how its result gets compared: this also covers switches, includes and destructuring. */
@@ -27,11 +31,11 @@ export function pcRowOffenders(surfaces: readonly string[] = pcSurfaces(), sourc
   const owner = (decl: ts.Declaration) => relative(repo, decl.getSourceFile().fileName).replaceAll("\\", "/");
   const machineStateType = (symbol: ts.Symbol | undefined): boolean => {
     if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
-    return symbol?.name === "MachineState" && symbol.declarations?.some(decl => owner(decl) === "shared/machines.ts") === true;
+    return symbol?.name === "MachineState" && symbol.declarations?.some(decl => owner(decl) === MACHINES) === true;
   };
   const offenders: string[] = [];
   for (const file of surfaces) {
-    const component = file.startsWith("src/components/");
+    const component = file.startsWith(`${web}/components/`);
     const source = program.getSourceFile(resolve(sourceRoot, file));
     if (!source) throw new Error(`Missing PC surface source: ${file}`);
     const report = (node: ts.Node) => {
@@ -47,10 +51,10 @@ export function pcRowOffenders(surfaces: readonly string[] = pcSurfaces(), sourc
         const path = owner(decl);
         // Attempt.accountOpen is a key already chosen by the gate, not a directory admission flag.
         if (name === "accountOpen") return path === ACCOUNT_ROW && !ACCOUNT_READERS.has(file);
-        if (name === "state" && path === "src/lib/relay/pcSession.ts") return true;
-        if (name === "state" && path === "shared/machines.ts" && ts.isInterfaceDeclaration(decl.parent) && decl.parent.name.text === "Machine") {
+        if (name === "state" && path === `${web}/lib/relay/pcSession.ts`) return true;
+        if (name === "state" && path === MACHINES && ts.isInterfaceDeclaration(decl.parent) && decl.parent.name.text === "Machine") {
           // The stats retry key invalidates a fetch; it is never shown.
-          if (file === "src/components/MachineStats.tsx" && ts.isTemplateSpan(node.parent) && ts.isConditionalExpression(node.parent.parent.parent)
+          if (file === `${web}/components/MachineStats.tsx` && ts.isTemplateSpan(node.parent) && ts.isConditionalExpression(node.parent.parent.parent)
             && ts.isVariableDeclaration(node.parent.parent.parent.parent) && node.parent.parent.parent.parent.name.getText(source) === "retryKey") return false;
           return true;
         }
@@ -71,8 +75,8 @@ export function pcRowOffenders(surfaces: readonly string[] = pcSurfaces(), sourc
         if (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) field(node.parent, key.text, node);
         else if (ts.isComputedPropertyName(key)) elementField(node.parent, key.expression, node);
       }
-      if (component && file !== "src/components/relayPcState.tsx" && ts.isTypeReferenceNode(node) && machineStateType(checker.getSymbolAtLocation(node.typeName))) report(node.typeName);
-      if (component && file !== "src/components/relayPcState.tsx" && ts.isImportTypeNode(node) && node.qualifier && machineStateType(checker.getSymbolAtLocation(node.qualifier))) report(node.qualifier);
+      if (component && file !== `${web}/components/relayPcState.tsx` && ts.isTypeReferenceNode(node) && machineStateType(checker.getSymbolAtLocation(node.typeName))) report(node.typeName);
+      if (component && file !== `${web}/components/relayPcState.tsx` && ts.isImportTypeNode(node) && node.qualifier && machineStateType(checker.getSymbolAtLocation(node.qualifier))) report(node.qualifier);
       // A generic property getter can return the same MachineState without reading a property at the call site.
       if (component && ts.isCallExpression(node) && machineStateType(checker.getTypeAtLocation(node).aliasSymbol)) report(node);
       if (component && ts.isImportSpecifier(node) && !node.isTypeOnly && !node.parent.parent.isTypeOnly && GATES.has((node.propertyName ?? node.name).text)) report(node);

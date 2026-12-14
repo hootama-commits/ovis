@@ -11,13 +11,22 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { dlopen, FFIType } from "bun:ffi";
-import { chmodSync, closeSync, constants, createWriteStream, existsSync, ftruncateSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, statfsSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants, createWriteStream, existsSync, ftruncateSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, statfsSync, writeFileSync, writeSync } from "node:fs";
 import { connect, createServer } from "node:net";
-import { availableParallelism, tmpdir } from "node:os";
+import { availableParallelism } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { finished } from "node:stream/promises";
-import { DISPOSABLE_CONFIG_ENV, DISPOSABLE_CONFIG_FILE } from "./disposable-config.ts";
-import { testShellEnv } from "./test-shell.ts";
+import { actionlintArchive, actionlintSupported, cacheActionlint } from "./actionlint-asset.ts";
+import { procStat, processStart } from "./check/process-start.ts";
+export { processStart };
+import { refuseCheckHere, refuseStaleInstall } from "./install-stamp.ts";
+import { sanitizeCommand } from "./check-command.ts";
+import { admissionPortOf, MAX_LOCK_PORT, MAX_RUNS_LIMIT, QUEUE_TICKETS, slotPort, ticketDesk, ticketPorts } from "./check/slot-ports.ts";
+export { MAX_LOCK_PORT, MAX_RUNS_LIMIT, QUEUE_TICKETS, slotPort, ticketDesk, ticketPorts };
+import { describeGroup, END_GRACE_MS, endGroup, KILL_GRACE_MS, OUTPUT_DRAIN_GRACE_MS, type GroupOutcome, type GroupSeams } from "./check/process-groups.ts";
+export { describeGroup, endGroup, type GroupOutcome, type GroupSeams };
+import { isolate, isolateParent, SOCKET_PATH_MAX, stopSessions, teardown, TEMP_FREE_FILES_MIN, tempFolders, tempShortage, type Isolation, type Teardown } from "./check/isolation.ts";
+export { isolate, isolateParent, SOCKET_PATH_MAX, stopSessions, teardown, TEMP_FREE_FILES_MIN, tempFolders, tempShortage, type Isolation, type Teardown };
 import {
   artifactIdentity,
   artifactUnchangedAfterBuild,
@@ -57,190 +66,17 @@ export function plan(args: readonly string[]): { fast: boolean; lanes: Lane[]; c
   return { fast: (full || args.includes("fast")) && !concurrent, lanes, command: null, build: false, concurrent };
 }
 
+/**
+ * The environment of a command or lane that runs once this run has built dist/: its browser scripts serve that build
+ * (scripts/built-client.ts) through OVIS_TEST_CLIENT_DIR, which they alone read, so none builds its own. OVIS_ASSETS,
+ * where a server is told its install is, stays what it was: a command may start an install of its own.
+ */
+export function withBuiltClient(env: Record<string, string | undefined>, cwd: string): Record<string, string | undefined> {
+  return { ...env, OVIS_TEST_CLIENT_DIR: env["OVIS_TEST_CLIENT_DIR"] ?? join(cwd, "dist") };
+}
+
 export function needsLock(todo: ReturnType<typeof plan>): boolean {
   return todo.lanes.length > 0 || todo.command !== null || todo.concurrent;
-}
-
-/** Keep command arguments useful without persisting common inline credentials. Environment values are never serialized. */
-export function sanitizeCommand(command: readonly string[]): string[] {
-  const sensitive = /token|secret|password|passwd|api[-_]?key|auth|cookie|credential|bearer/i;
-  let redactNext = false;
-  const sanitized = command.map((argument) => {
-    if (redactNext) { redactNext = false; return "[REDACTED]"; }
-    if (/^(?:authorization|cookie):\s*/i.test(argument)) return argument.replace(/:.*/, ":[REDACTED]");
-    if (/^--?[^=]+$/.test(argument) && sensitive.test(argument)) { redactNext = true; return argument; }
-    const equals = argument.indexOf("=");
-    if (equals > 0 && sensitive.test(argument.slice(0, equals))) return `${argument.slice(0, equals)}=[REDACTED]`;
-    return argument.replace(/([?&][^=]*(?:token|secret|password|key|auth|credential)[^=]*=)[^&]*/gi, "$1[REDACTED]");
-  });
-  let remaining = 8_192;
-  const bounded: string[] = [];
-  for (const argument of sanitized) {
-    if (remaining <= 0) { bounded.push("[ARGUMENTS TRUNCATED]"); break; }
-    if (argument.length > remaining) {
-      bounded.push(`${argument.slice(0, Math.max(0, remaining - 14))}[TRUNCATED]`);
-      break;
-    }
-    bounded.push(argument);
-    remaining -= argument.length;
-  }
-  return bounded;
-}
-
-/** actionlint as CI pins it. The archive is checked against its SHA-256 before it is unpacked. */
-const ACTIONLINT = { version: "1.7.12", sha256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8" };
-
-/** A unix socket's path holds about 104 bytes on macOS and 108 on Linux. */
-export const SOCKET_PATH_MAX = 100;
-
-/**
- * What a shell inside a herdr pane carries of that herdr, and what names the user's own herdr
- * config: nothing in a run may reach either by these.
- */
-const LIVE_HERDR = ["HERDR_SOCKET", "HERDR_SOCKET_PATH", "HERDR_ENV", "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_CONFIG_PATH"];
-
-export interface Isolation {
-  env: Record<string, string>;
-  dir: string;
-  sessions: string;
-  remove: () => void;
-}
-
-/** Worst-case relative path under an isolated run's parent directory, used to check socket-path room before creating it. */
-const ISOLATE_SOCKET_SUFFIX = join("hwc-000000", "config", "herdr", "sessions", "check-000000-9", "herdr.sock");
-
-/**
- * Where `isolate()` creates its temporary run directory when no `CHECK_DIR` is set: `base.TMPDIR`
- * when it is an existing directory short enough for the herdr unix socket, else `/tmp` (short on
- * macOS, where launchd's default TMPDIR under `/var/folders/...` exceeds SOCKET_PATH_MAX), else `fallback`.
- */
-export function isolateParent(base: Record<string, string | undefined>, hasTmp: boolean = existsSync("/tmp"), fallback: string = tmpdir()): string {
-  const configured = base["TMPDIR"]?.trim();
-  if (configured) {
-    const candidate = resolve(configured);
-    if (join(candidate, ISOLATE_SOCKET_SUFFIX).length <= SOCKET_PATH_MAX) {
-      try { if (statSync(candidate).isDirectory()) return candidate; } catch { /* fall through */ }
-    }
-  }
-  return hasTmp ? "/tmp" : fallback;
-}
-
-/**
- * The temp folders a run will write into: `temp` (`tmpdir()`) and, when a herdr-backed run creates
- * an implicit isolated folder (no `CHECK_DIR`), the parent folder `isolate()` will use.
- */
-export function tempFolders(
-  env: Record<string, string | undefined>,
-  needsHerdr: boolean,
-  temp: string = tmpdir(),
-  hasTmp: boolean = existsSync("/tmp"),
-): string[] {
-  const dirs = [resolve(temp)];
-  if (needsHerdr && !env["CHECK_DIR"]) {
-    const isolated = resolve(isolateParent(env, hasTmp, temp));
-    if (!dirs.includes(isolated)) dirs.push(isolated);
-  }
-  return dirs;
-}
-
-/**
- * A herdr of the run's own: the environment that points herdr, its plugins and the web UI at one
- * directory, and a session name no other run has.
- */
-export function isolate(base: Record<string, string | undefined>, kept: string | undefined = base["CHECK_DIR"]): Isolation {
-  if (base["HERDR_TEST_LIVE"] === "1") throw new Error("HERDR_TEST_LIVE=1 runs tests in the herdr you work in; unset it for `bun run check`");
-  // short on purpose: the session's socket path has to fit a unix socket address
-  const dir = kept ? resolve(kept) : mkdtempSync(join(isolateParent(base), "hwc-"));
-  const session = `check-${randomBytes(3).toString("hex")}`;
-  const config = join(dir, "config");
-  for (const path of [config, join(dir, "state"), join(dir, "web-state")]) {
-    mkdirSync(path, { recursive: true, mode: 0o700 });
-    const stat = lstatSync(path);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`isolated state path is not a real directory: ${path}`);
-    if (process.platform !== "win32") chmodSync(path, 0o700);
-  }
-  // what lets a test write to herdr's per-user plugin registry: this one is the run's own
-  writeFileSync(join(config, DISPOSABLE_CONFIG_FILE), "", { mode: 0o600 });
-  const sessions = join(config, "herdr", "sessions");
-  const socket = join(sessions, `${session}-9`, "herdr.sock");
-  if (socket.length > SOCKET_PATH_MAX) {
-    if (!kept) rmSync(dir, { recursive: true, force: true });
-    throw new Error(`${socket} is too long for a unix socket (${socket.length} > ${SOCKET_PATH_MAX}); set CHECK_DIR to a shorter path`);
-  }
-  const env: Record<string, string> = {};
-  // not what names the herdr this was started from (a pane of the user's): its socket, its pane,
-  // and the user's own herdr config
-  for (const [name, value] of Object.entries(base)) if (value !== undefined && !LIVE_HERDR.includes(name)) env[name] = value;
-  Object.assign(env, {
-    ...testShellEnv(dir),
-    // the browser scripts assert the English copy, and headless Chromium takes its locale from
-    // LANGUAGE first: a desktop set to another language would draw the app in that one
-    LANGUAGE: "en_US:en",
-    XDG_CONFIG_HOME: config,
-    [DISPOSABLE_CONFIG_ENV]: config,
-    // the run's own session (where scripts/test-herdr.ts starts it), so a server started by hand
-    // inside `check run` never falls back to the herdr the user works in
-    HERDR_SOCKET: join(sessions, session, "herdr.sock"),
-    XDG_STATE_HOME: join(dir, "state"),
-    OVIS_STATE_DIR: join(dir, "web-state"),
-    HERDR_TEST_SESSION: session,
-    // One integration file at a time: four at once made the timing-bound contract tests fail in
-    // turn on CI's four cores. HERDR_TEST_SHARDS raises it (scripts/ci-tests.ts).
-    HERDR_TEST_SHARDS: base["HERDR_TEST_SHARDS"] || "1",
-  });
-  return { env, dir, sessions, remove: () => { if (!kept) rmSync(dir, { recursive: true, force: true }); } };
-}
-
-/**
- * Stops every herdr server the run's sessions directory holds, trying each one even after another
- * failed, and throws what failed. A crash or SIGKILL can leave a stale socket behind: after a
- * failed stop, only a missing socket or a refused connection proves the session stopped.
- */
-export async function stopSessions(
-  sessions: string,
-  stop: (session: string) => { error?: Error; status: number | null; signal: NodeJS.Signals | null; stderr?: string | null },
-  probe: (socket: string) => Promise<void> = (socket) => new Promise((resolve, reject) => {
-    const client = connect(socket);
-    client.once("connect", () => { client.destroy(); resolve(); });
-    client.once("error", reject);
-    client.setTimeout(2_000, () => client.destroy(new Error("session socket probe timed out")));
-  }),
-): Promise<void> {
-  const failed: string[] = [];
-  for (const session of existsSync(sessions) ? readdirSync(sessions).sort() : []) {
-    const socket = join(sessions, session, "herdr.sock");
-    if (!existsSync(socket)) continue;
-    const result = stop(session);
-    if (!result.error && !result.signal && result.status === 0) continue;
-    try { await probe(socket); }
-    catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ECONNREFUSED" || code === "ENOENT") continue;
-      failed.push(`${session} (stop failed and socket state is unproven: ${errorText(error)})`);
-      continue;
-    }
-    const said = result.stderr?.trim().replace(/\s+/g, " ").slice(0, 200);
-    if (result.error) failed.push(`${session} (${result.error.message})`);
-    else if (result.signal) failed.push(`${session} (herdr server stop was terminated by ${result.signal})`);
-    else if (result.status !== 0) failed.push(`${session} (herdr server stop exited with code ${result.status}${said ? `: ${said}` : ""})`);
-  }
-  if (failed.length > 0) throw new Error(`could not stop herdr session ${failed.join(", ")}`);
-}
-
-export interface Teardown { failures: string[]; retained: string | null }
-
-export async function teardown(stops: readonly (() => void | Promise<void>)[], isolation: Pick<Isolation, "dir" | "remove"> | null, earlier: readonly string[] = []): Promise<Teardown> {
-  const failures: string[] = [];
-  for (const stop of stops) {
-    try { await stop(); } catch (error) { failures.push(error instanceof Error ? error.message : String(error)); }
-  }
-  if (!isolation) return { failures, retained: null };
-  if (earlier.length > 0 || failures.length > 0) return { failures, retained: isolation.dir };
-  try { isolation.remove(); } catch (error) {
-    failures.push(`could not remove ${isolation.dir}: ${error instanceof Error ? error.message : String(error)}`);
-    return { failures, retained: isolation.dir };
-  }
-  return { failures, retained: null };
 }
 
 export const DEFAULT_LOCK_PORT = 41737;
@@ -251,12 +87,9 @@ export function lockPort(env: Record<string, string | undefined>): number {
   if (!(port >= 1024 && port <= MAX_LOCK_PORT)) throw new Error(`CHECK_LOCK_PORT must be a whole number from 1024 to ${MAX_LOCK_PORT}, not "${asked}"`);
   return port;
 }
-export const MAX_RUNS_LIMIT = 8;
-export const QUEUE_TICKETS = 24;
-export const MAX_LOCK_PORT = 65535 - MAX_RUNS_LIMIT - 1 - QUEUE_TICKETS;
 
 /**
- * How many herdr-backed runs may share this PC: CHECK_MAX_RUNS (1 to 8), else one per eight cores,
+ * How many herdr-backed runs may share this PC: CHECK_MAX_RUNS (1 to 12), else one per eight cores,
  * at least one and at most two. On a 32-core PC two side by side stayed green; with three,
  * machine-conflict-regression.ts lost Chromium screenshots, and with four integration tests
  * that wait on live processes failed (measured for the PR that added slots).
@@ -478,15 +311,6 @@ type MarkerOwner = { pid: number; checkout: string; start?: string };
 
 export type Ticket = { at: number; port: number };
 
-export function ticketDesk(base: number, slots: number, scan: number): number {
-  return base + Math.max(slots, scan) + 1;
-}
-
-export function ticketPorts(base: number, slots: number, scan: number): number[] {
-  const first = ticketDesk(base, slots, scan) + 1;
-  return Array.from({ length: QUEUE_TICKETS }, (_, index) => first + index);
-}
-
 const TICKET_LOOKUP_MS = 1_500;
 export const DESK_WAIT_MS = 2 * TICKET_LOOKUP_MS;
 
@@ -580,45 +404,6 @@ function pidAlive(pid: number): boolean {
     if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     return false;
   }
-}
-
-const BOOT_ID = "/proc/sys/kernel/random/boot_id";
-let bootId: string | null | undefined;
-
-function readBootId(path: string): string | null {
-  try { return readFileSync(path, "utf8").trim() || null; }
-  catch { return null; }
-}
-
-/** A Linux process's state letter and start in clock ticks since boot (/proc/<pid>/stat, fields 3 and 22), or null when it cannot be read. */
-function procStat(pid: number): { state: string; ticks: string } | null {
-  let stat: string;
-  try { stat = readFileSync(`/proc/${pid}/stat`, "utf8"); }
-  catch { return null; }
-  // the command name before the fields is in parentheses and may hold spaces or parentheses itself
-  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-  return fields[0] && fields[19] ? { state: fields[0], ticks: fields[19] } : null;
-}
-
-/**
- * When a process started, as this system names it, or null when that cannot be read (the process is
- * gone, /proc hides it, or the system has no way to say). With the pid it tells a claim's run from a
- * process that was given the same pid later, after a crash or a reboot. Linux: the boot id and the
- * start time in clock ticks since boot (/proc/<pid>/stat, field 22). macOS: ps's start time.
- */
-export function processStart(pid: number, platform: NodeJS.Platform = process.platform, bootIdPath = BOOT_ID): string | null {
-  if (platform === "linux") {
-    const boot = bootIdPath === BOOT_ID ? (bootId ??= readBootId(BOOT_ID)) : readBootId(bootIdPath);
-    const stat = procStat(pid);
-    return boot && stat ? `${boot}:${stat.ticks}` : null;
-  }
-  if (platform === "darwin") {
-    // one clock and one language whoever asks: ps writes the start in the caller's TZ and locale
-    const ps = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, LC_ALL: "C", TZ: "UTC" } });
-    const started = ps.status === 0 ? ps.stdout.trim() : "";
-    return started || null;
-  }
-  return null;
 }
 
 /**
@@ -790,7 +575,7 @@ async function claimMarker(marker: string, pid: number, checkout: string, alive:
 export async function acquire(
   { slots, checkout, base = DEFAULT_LOCK_PORT, pid = process.pid, scan = MAX_RUNS_LIMIT, resources = [], reports = [], checkoutLock, ticket, retry = false, fileTakeover = process.platform !== "linux", dir }: { slots: number; checkout: string; base?: number; pid?: number; scan?: number; resources?: readonly string[]; reports?: readonly string[]; checkoutLock?: string; ticket?: Ticket; retry?: boolean; fileTakeover?: boolean; dir?: string },
 ): Promise<{ release: () => void; port: number | null } | { refused: "busy" | "same-checkout" | "resource"; holders: SlotHolder[]; resource?: string }> {
-  const admissionPort = base + Math.max(slots, scan);
+  const admissionPort = admissionPortOf(base, slots, scan);
   const claims = [...resources.map((path) => ({ path, report: false, checkout: false })), ...reports.map((path) => ({ path, report: true, checkout: false }))];
   if (checkoutLock) claims.push({ path: checkoutLock, report: true, checkout: true });
   // A waiting run (`retry`, with a ticket or without one when every ticket was held) with an older
@@ -835,13 +620,13 @@ export async function acquire(
       if (queued.length > 0) return { refused: "busy", holders: queued };
     }
     for (let index = 0; index < slots; index++) {
-      const port = base + index;
+      const port = slotPort(base, index);
       const result = await lock(port, pid, checkout, dir);
       if ("release" in result) { taken = { release: result.release, port }; break; }
     }
     const holders: SlotHolder[] = [];
     for (let index = 0; slots > 0 && index < Math.max(slots, scan); index++) {
-      const port = base + index;
+      const port = slotPort(base, index);
       if (port === taken?.port) continue;
       const holder = await ask(port, dir);
       if (holder) holders.push({ ...holder, port });
@@ -900,23 +685,11 @@ export function describeHolders(holders: readonly SlotHolder[]): string {
   }).join("; ");
 }
 
-/** Below this many free files (inodes) a run's clones, builds and state folders can use the temp folder up midway. */
-export const TEMP_FREE_FILES_MIN = 50_000;
-
-/**
- * Why the temp folder cannot hold a run, or null. A tmpfs /tmp has a file count of its own, so it
- * fills while `df -h` still shows room, and the run then fails somewhere unrelated with ENOSPC.
- * A filesystem that reports no file count (btrfs, Windows) is not judged.
- */
-export function tempShortage(dir: string, stat: { files: number | bigint; ffree: number | bigint } | null): string | null {
-  if (stat === null || Number(stat.files) === 0 || Number(stat.ffree) >= TEMP_FREE_FILES_MIN) return null;
-  return `${dir} has ${Number(stat.ffree)} free files (inodes) left of ${Number(stat.files)}, fewer than the ${TEMP_FREE_FILES_MIN} a run may need: set TMPDIR to a short folder on a disk with room (or CHECK_DIR for isolated herdr state; mkdir -p "$HOME/.cache/ovis-tmp/<name>" first, delete it when done)`;
-}
-
 export async function main(groupSeams: GroupSeams & {
   probeSession?: (socket: string) => Promise<void>;
   scheduleDrainTimeout?: (expire: () => void, ms: number) => () => void;
 } = {}): Promise<void> {
+  refuseCheckHere(process.cwd());
   applyHostLimits(process.env);
   let todo: ReturnType<typeof plan>;
   const args = process.argv.slice(2);
@@ -992,7 +765,7 @@ export async function main(groupSeams: GroupSeams & {
       console.error(`check: ${message}`);
       process.exit(1);
     }
-    process.once("exit", held.release);
+    process.once("exit", held.release); refuseStaleInstall(cwd);
   } catch (error) {
     console.error(`check: could not acquire the check lock: ${(error as Error).message}`);
     process.exit(1);
@@ -1017,6 +790,7 @@ export async function main(groupSeams: GroupSeams & {
     specs.push({ name: "generated types are fresh", command: [bun, "run", "generate:types", "--check"] });
     specs.push({ name: "generated themes are fresh", command: [bun, "run", "generate:themes", "--check"] });
     specs.push({ name: "typecheck", command: [bun, "run", "typecheck"] });
+    specs.push({ name: "lint", command: [bun, "run", "lint"] });
     specs.push({ name: "build", command: [bun, "run", "build"] });
     specs.push({ name: "unit tests", command: [bun, "run", "test:unit"] });
   }
@@ -1090,7 +864,7 @@ export async function main(groupSeams: GroupSeams & {
     process.exit(1);
   }
   console.log(`check: report ${paths.reportPath}`);
-  const nodeVersion = spawnSync("node", ["--version"], { encoding: "utf8", timeout: 5_000 });
+  const nodeVersion = spawnSync("node", ["--version"], { encoding: "utf8", env: process.env, timeout: 5_000 });
   const nodeVersionLine = nodeVersion.stdout?.trim().split(/\r?\n/, 1)[0] ?? "";
   report.toolchain.nodeVersion = nodeVersion.status === 0 && /^v\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(nodeVersionLine) ? nodeVersionLine : null;
   warnNodeVersionMismatch(report.toolchain.nodeVersion, (warning) => console.warn(warning));
@@ -1413,14 +1187,23 @@ export async function main(groupSeams: GroupSeams & {
   };
 
   // tests make commits in repositories of their own: an identity for a PC (or a runner) that has none
-  const identity = spawnSync("git", ["config", "user.email"], { encoding: "utf8" }).stdout?.trim()
+  const identity = spawnSync("git", ["config", "user.email"], { encoding: "utf8", env: process.env }).stdout?.trim()
     ? {}
     : { GIT_AUTHOR_NAME: "check", GIT_AUTHOR_EMAIL: "check@example.invalid", GIT_COMMITTER_NAME: "check", GIT_COMMITTER_EMAIL: "check@example.invalid" };
-  const plain = { ...process.env, ...identity };
+  const plain: Record<string, string | undefined> = { ...process.env, ...identity };
+  delete plain["GITHUB_TOKEN"];
 
   let code = 0;
   try {
-    if (todo.fast || todo.concurrent) {
+    // CI's Fast checks in parts (UNIT_SHARD "k/n"): the first part runs every step and its share of the unit files, a
+    // later part only its share of the unit files, so nothing runs twice
+    const laterUnitPart = todo.fast && /^([2-9]|[1-9]\d+)\/\d+$/.test(process.env["UNIT_SHARD"]?.trim() ?? "");
+    if (laterUnitPart) {
+      for (const label of ["workflow syntax", "generated types are fresh", "generated themes are fresh", "typecheck", "lint", "build"]) {
+        skip(label, `UNIT_SHARD ${process.env["UNIT_SHARD"]!.trim()}: the first part runs it`);
+      }
+      code = await run("unit tests", [bun, "run", "test:unit"], plain);
+    } else if (todo.fast || todo.concurrent) {
       const actionlintResult = await actionlint(run, plain, (reason) => skip("workflow syntax", reason), (message) => recordIssue("workflow syntax", message, "failure"));
       code = actionlintResult;
       for (const [label, command] of [
@@ -1433,7 +1216,9 @@ export async function main(groupSeams: GroupSeams & {
       if (code === 0 && !ending) {
         // beside build and the unit tests, which neither read nor write what it checks; a type error
         // still fails the run, once they have ended
-        const typecheck = run("typecheck", [bun, "run", "typecheck"], plain);
+        // lint's type-aware rules read the vendor declarations typecheck builds, so it runs once typecheck passed
+        const typecheck = run("typecheck", [bun, "run", "typecheck"], { ...plain, OVIS_PC_ROW_RULE: "1" })
+          .then((typed) => typed === 0 && !ending ? run("lint", [bun, "run", "lint"], plain) : typed);
         code = await build(plain);
         if (todo.fast && code === 0 && !ending) code = await run("unit tests", [bun, "run", "test:unit"], plain);
         const typecheckCode = await typecheck;
@@ -1504,7 +1289,7 @@ export async function main(groupSeams: GroupSeams & {
         return unitStep.status === "success" ? 0 : exitCode || 1;
       })();
 
-      const lanesCode = await run("lanes", [bun, "scripts/ci-lanes.ts", ...todo.lanes.map((lane) => `${lane}=${LANES[lane]}`)], env);
+      const lanesCode = await run("lanes", [bun, "scripts/ci-lanes.ts", ...todo.lanes.map((lane) => `${lane}=${LANES[lane]}`)], withBuiltClient(env, cwd));
       const unitCode = await concurrentUnitFinished;
       code = unitCode !== 0 ? unitCode : lanesCode;
     }
@@ -1529,12 +1314,12 @@ export async function main(groupSeams: GroupSeams & {
       console.log(`\ncheck: herdr session ${env["HERDR_TEST_SESSION"]}, config and state in ${isolation.dir}`);
       if (todo.command) {
         if (todo.build) code = await build(env);
-        if (code === 0 && !ending) code = await run("run", todo.command, env);
+        if (code === 0 && !ending) code = await run("run", todo.command, todo.build ? withBuiltClient(env, cwd) : env);
       }
       else {
         // the browser scripts serve dist/, and the fast steps have built it already
         if (!todo.fast) code = await build(env);
-        if (code === 0) code = await run("lanes", [bun, "scripts/ci-lanes.ts", ...todo.lanes.map((lane) => `${lane}=${LANES[lane]}`)], env);
+        if (code === 0) code = await run("lanes", [bun, "scripts/ci-lanes.ts", ...todo.lanes.map((lane) => `${lane}=${LANES[lane]}`)], withBuiltClient(env, cwd));
       }
     }
   } catch (error) {
@@ -1594,81 +1379,6 @@ export async function main(groupSeams: GroupSeams & {
   process.exit(code);
 }
 
-const END_GRACE_MS = 5_000;
-const OUTPUT_DRAIN_GRACE_MS = 2_000;
-
-const KILL_GRACE_MS = 2_000;
-const GROUP_POLL_MS = 50;
-
-/**
- * What ending a step's process group found. `gone` is proved only by "no such process" (ESRCH);
- * `surviving` is a group with a process left after SIGKILL and its grace, or one that could not be
- * asked (EPERM: a process that may not be signalled is still there); `error` is a signal that could
- * not be sent.
- */
-export interface GroupOutcome {
-  pgid: number;
-  result: "gone" | "surviving" | "error";
-  signals: NodeJS.Signals[];
-  cause: string | null;
-}
-
-export interface GroupSeams {
-  kill?: (pid: number, signal: NodeJS.Signals | 0) => void;
-  now?: () => number;
-  wait?: (ms: number) => Promise<void>;
-}
-
-const errorText = (error: unknown): string => {
-  const code = (error as NodeJS.ErrnoException).code;
-  const message = error instanceof Error ? error.message : String(error);
-  return code && !message.includes(code) ? `${code}: ${message}` : message;
-};
-
-export async function endGroup(
-  group: number,
-  signal: NodeJS.Signals,
-  { kill = (pid, sent) => { process.kill(pid, sent); }, now = Date.now, wait }: GroupSeams = {},
-): Promise<GroupOutcome> {
-  const signals: NodeJS.Signals[] = [];
-  let cause: string | null = null;
-  const outcome = (result: GroupOutcome["result"]): GroupOutcome => ({ pgid: group, result, signals, cause: result === "gone" ? null : cause });
-  const noSuchProcess = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === "ESRCH";
-  const send = (sent: NodeJS.Signals): "sent" | "gone" | "failed" => {
-    signals.push(sent);
-    try { kill(-group, sent); return "sent"; }
-    catch (error) {
-      if (noSuchProcess(error)) return "gone";
-      cause = `${sent} could not be sent: ${errorText(error)}`;
-      return "failed";
-    }
-  };
-  const emptied = async (ms: number): Promise<boolean> => {
-    for (const deadline = now() + ms; ;) {
-      try { kill(-group, 0); }
-      catch (error) {
-        if (noSuchProcess(error)) return true;
-        cause = `the group could not be probed: ${errorText(error)}`;
-      }
-      if (now() > deadline) return false;
-      if (wait) await wait(GROUP_POLL_MS);
-      else await new Promise((resolve) => setTimeout(resolve, GROUP_POLL_MS));
-    }
-  };
-  const first = send(signal);
-  if (first !== "sent") return outcome(first === "gone" ? "gone" : "error");
-  if (await emptied(END_GRACE_MS)) return outcome("gone");
-  const killed = send("SIGKILL");
-  if (killed !== "sent") return outcome(killed === "gone" ? "gone" : "error");
-  if (await emptied(KILL_GRACE_MS)) return outcome("gone");
-  cause = `still running after SIGKILL${cause ? ` (${cause})` : ""}`;
-  return outcome("surviving");
-}
-
-export function describeGroup(outcome: GroupOutcome): string {
-  return `step process group ${outcome.pgid} did not end: ${outcome.cause ?? outcome.result} (sent ${outcome.signals.join(", ")})`;
-}
-
 /**
  * Workflow syntax, with the release CI pins. It is fetched once into node_modules/.cache; a
  * platform the pin does not cover leaves the check to CI, and says so.
@@ -1679,31 +1389,24 @@ async function actionlint(
   skip: (reason: string) => void,
   fail: (message: string) => void,
 ): Promise<number> {
-  if (process.platform !== "linux" || process.arch !== "x64") {
+  if (!actionlintSupported) {
     skip("actionlint is pinned for Linux x64; CI checks workflow syntax on other platforms");
     return 0;
   }
-  const dir = join("node_modules", ".cache", `actionlint-${ACTIONLINT.version}`);
-  const binary = join(dir, "actionlint");
-  if (!existsSync(binary)) {
-    const url = `https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT.version}/actionlint_${ACTIONLINT.version}_linux_amd64.tar.gz`;
-    let archive: Uint8Array | null = null;
-    for (let attempt = 1; attempt <= 3 && !archive; attempt++) {
-      try {
-        const response = await fetch(url, { signal: AbortSignal.timeout(60_000) });
-        if (response.ok) archive = new Uint8Array(await response.arrayBuffer());
-      } catch {}
-    }
-    if (!archive) { fail(`could not fetch pinned actionlint ${ACTIONLINT.version}`); return 1; }
-    const sha256 = createHash("sha256").update(archive).digest("hex");
-    if (sha256 !== ACTIONLINT.sha256) { fail(`actionlint ${ACTIONLINT.version} archive did not match its pinned SHA-256`); return 1; }
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "actionlint.tgz"), archive);
-    const unpacked = await run("unpack actionlint", ["tar", "xzf", "actionlint.tgz", "actionlint"], env, dir);
-    rmSync(join(dir, "actionlint.tgz"), { force: true });
-    if (unpacked !== 0) return 1;
+  try {
+    await cacheActionlint();
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
+    return 1;
   }
-  return run("workflow syntax", [binary, "-shellcheck="], env);
+  const dir = mkdtempSync(join(dirname(actionlintArchive), "run-"));
+  try {
+    const unpacked = await run("unpack actionlint", ["tar", "xzf", actionlintArchive, "-C", dir, "actionlint"], env);
+    if (unpacked !== 0) return unpacked;
+    return await run("workflow syntax", [join(dir, "actionlint"), "-shellcheck="], env);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 // last: main() uses every constant above

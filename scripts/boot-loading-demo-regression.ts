@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { devices, type BrowserContextOptions } from "playwright-core";
-import { CONTENT_SECURITY_POLICY } from "../server/static.ts";
+import { CONTENT_SECURITY_POLICY } from "../apps/host/routes/static.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 
 const PREFIX = "/herdr-web-ui/demo/app/";

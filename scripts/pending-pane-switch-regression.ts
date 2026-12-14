@@ -1,17 +1,20 @@
 /** Connection-owned pending messages survive navigation, but never a lost connection. */
-import "./test-herdr.ts";
+import { CLAUDE_RECORDER } from "./claude-recorder.ts";
 import assert from "node:assert/strict";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, type Browser, type WebSocket as BrowserSocket, type WebSocketRoute } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { UsageService } from "../server/usage.ts";
-import { herdrRpc, paneSplit, tabCreate, tabRename, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import type { ClientMessage, PendingMessage, ServerMessage } from "../shared/protocol.ts";
+import { createServer } from "../apps/host/index.ts";
+import { UsageService } from "../apps/host/services/usage/usage.ts";
+import { herdrRpc, paneSplit, tabCreate, tabRename, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
+import type { ClientMessage, PendingMessage, ServerMessage } from "../packages/protocol/protocol.ts";
 import { openSettingsPage } from "./settings-page.ts";
 import { chromePath } from "./chrome-path.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
+await ensureBuiltClient("pending-pane-switch-regression");
+await import("./test-herdr.ts");
 const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-pending-switch-")));
 const workspaces: string[] = [];
 let server: ReturnType<typeof createServer> | undefined;
@@ -36,8 +39,17 @@ try {
   const script = join(root, "record.cjs");
   const log = join(root, "input.jsonl");
   copyFileSync(process.execPath, program); chmodSync(program, 0o755);
-  writeFileSync(script, `const fs=require("node:fs");const out=process.argv[2];process.stdin.setRawMode(true);process.stdin.resume();process.stdout.write("\\x1b[?2004h\\n› Message\\n",()=>fs.writeFileSync(out,""));process.stdin.on("data",c=>fs.appendFileSync(out,JSON.stringify(c.toString("utf8"))+"\\n"));`);
-  await herdrRpc("pane.send_text", { pane_id: pane, text: `exec '${program}' '${script}' '${log}'\n` });
+  writeFileSync(script, `
+    const fs = require("node:fs");
+    const out = process.argv[2];
+    ${CLAUDE_RECORDER}
+    recordClaudeSession();
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdout.write("\\x1b[?2004h\\n› Message\\n", () => fs.writeFileSync(out, ""));
+    process.stdin.on("data", c => fs.appendFileSync(out, JSON.stringify(c.toString("utf8")) + "\\n"));
+  `);
+  await herdrRpc("pane.send_text", { pane_id: pane, text: `exec env CLAUDE_CONFIG_DIR='${root}' '${program}' '${script}' '${log}'\n` });
   await until(() => existsSync(log), "the owned foreground agent records input");
   const bytes = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as string).join("");
   // An explicit observation interval, bounded and checked throughout, proves a negative:
@@ -48,7 +60,7 @@ try {
     assert.equal(bytes(), expected, label);
   };
   await herdrRpc("pane.report_agent", { pane_id: pane, source: "manual", agent: "claude", state: "working" });
-  server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"), usage: new UsageService(undefined, []) });
+  server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"), usage: new UsageService(undefined, []) });
   browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox", "--accept-lang=en-US"] });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
   await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", defaultView: "chat", alertsOn: false })));
@@ -314,7 +326,7 @@ try {
   // receipt that it holds the message untyped, for this browser, brings the copy back, held for an
   // explicit Send now; nothing is ever sent without one.
   // the loss is the page's socket closing: the header still says live through its reconnect grace
-  // (src/lib/reconnectGrace.ts, about 5 s in all), which left a loaded runner too little of a 10 s wait.
+  // (apps/web/src/lib/reconnectGrace.ts, about 5 s in all), which left a loaded runner too little of a 10 s wait.
   // The newest socket is the page's own: a reloaded document's sockets never report their close.
   const dropConnection = async (): Promise<void> => {
     const live = sockets.at(-1)!;
@@ -444,7 +456,7 @@ try {
   await context.close();
   console.log("PASS split panes share one connection; a proven held copy comes back held for an explicit Send now, and every unproven copy stays uncertain without automatic or explicit replay");
 } finally {
-  await browser?.close(); server?.stop();
+  await browser?.close(); await server?.stop();
   for (const workspace of workspaces) await workspaceClose(workspace).catch(() => {});
   rmSync(root, { recursive: true, force: true });
 }

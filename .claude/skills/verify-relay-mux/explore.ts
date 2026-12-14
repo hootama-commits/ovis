@@ -1,15 +1,18 @@
 import { type Scenario, type Step } from "./application.ts";
 import { Violation } from "./oracle.ts";
 import { Pair } from "./pair.ts";
-import { MuxEngine } from "../../../shared/relay-mux-engine.ts";
+import { MuxEngine } from "../../../packages/mux/relay-mux-engine.ts";
+import { ResumeAdapter } from "../../../packages/mux/relay-resume.ts";
 
 export interface Bound { readonly scenario: Scenario; readonly deviations: number }
 const key = (step: Step) => `${step.side}: ${step.label}`;
 // A local event can append to the other inbox, never change its already enabled head.
-// The single timeout budget is shared. Treat ticks as dependent with everything.
-const independent = (a: Step, b: Step) => a.side !== b.side && a.label !== "fire close deadline" && b.label !== "fire close deadline";
+// The single timeout budget is shared. Treat ticks as dependent with everything, and so the cut (it empties both
+// inboxes) and the resume (it reads both ends' counts).
+const global = new Set(["fire close deadline", "cut carrier", "resume on a new carrier"]);
+const independent = (a: Step, b: Step) => a.side !== b.side && !global.has(a.label) && !global.has(b.label);
 
-export async function explore(bound: Bound, Class = MuxEngine) {
+export async function explore(bound: Bound, Class = MuxEngine, Adapter = ResumeAdapter) {
   const started = performance.now();
   const pending: string[][] = [[]];
   let executions = 0, depth = 0, finishes = 0, slept = 0;
@@ -19,7 +22,7 @@ export async function explore(bound: Bound, Class = MuxEngine) {
     if (!prefix) throw new Error("missing schedule");
     const path: string[] = [];
     const setupPath = ["authenticate pair and open stream(s)"];
-    const pair = new Pair(Class, bound.scenario);
+    const pair = new Pair(Class, bound.scenario, Adapter);
     let sleep: Step[] = [];
     let deviations = 0;
     executions++;

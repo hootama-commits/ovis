@@ -1,0 +1,74 @@
+{
+  "files": [],
+  "references": [
+    {
+      "path": "./packages/crypto/vendor/paseo-e2ee"
+    },
+    {
+      "path": "./packages/crypto/tsconfig.web.json"
+    },
+    {
+      "path": "./packages/crypto/tsconfig.bun.json"
+    },
+    {
+      "path": "./packages/protocol/tsconfig.web.json"
+    },
+    {
+      "path": "./packages/protocol/tsconfig.bun.json"
+    },
+    {
+      "path": "./packages/mux/tsconfig.web.json"
+    },
+    {
+      "path": "./packages/mux/tsconfig.bun.json"
+    },
+    {
+      "path": "./packages/account/tsconfig.web.json"
+    },
+    {
+      "path": "./packages/hc/tsconfig.bun.json"
+    },
+    {
+      "path": "./packages/fap-link/tsconfig.web.json"
+    },
+    {
+      "path": "./packages/fap-link/tsconfig.bun.json"
+    },
+    {
+      "path": "./packages/sdk/tsconfig.web.json"
+    },
+    {
+      "path": "./packages/sdk/tsconfig.bun.json"
+    },
+    {
+      "path": "./packages/ghostty-wasm/tsconfig.web.json"
+    },
+    {
+      "path": "./packages/ghostty-wasm/tsconfig.bun.json"
+    },
+    {
+      "path": "./apps/telemetry"
+    },
+    {
+      "path": "./apps/push-relay"
+    },
+    {
+      "path": "./apps/relay/tsconfig.worker.json"
+    },
+    {
+      "path": "./apps/relay/tsconfig.bun.json"
+    },
+    {
+      "path": "./apps/web/tsconfig.web.json"
+    },
+    {
+      "path": "./tsconfig.server.json"
+    },
+    {
+      "path": "./apps/tui/tsconfig.json"
+    },
+    {
+      "path": "./apps/cli/tsconfig.json"
+    }
+  ]
+}

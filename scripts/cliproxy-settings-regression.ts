@@ -3,10 +3,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, type Browser } from "playwright-core";
-import { startFakeCLIProxy } from "../server/cliproxy.fake.ts";
-import { CLIProxyService } from "../server/cliproxy.ts";
-import { createServer } from "../server/index.ts";
-import { USAGE_PROVIDERS, UsageService, type UsageContext } from "../server/usage.ts";
+import { startFakeCLIProxy } from "../apps/host/services/usage/cliproxy.fake.ts";
+import { CLIProxyService } from "../apps/host/services/usage/cliproxy.ts";
+import { createServer } from "../apps/host/index.ts";
+import { USAGE_PROVIDERS, UsageService } from "../apps/host/services/usage/usage.ts";
+import type { UsageContext } from "../apps/host/services/usage/usage-read.ts";
 import { buildDemoApp } from "./demo-build.ts";
 import { chromePath } from "./chrome-path.ts";
 import { openSettingsPage } from "./settings-page.ts";
@@ -264,8 +265,8 @@ return (u.pathname==='/api/usage'||u.pathname==='/api/cliproxy'||u.pathname.star
   console.log("PASS: global Add keyboard/focus, OAuth completion/cancel, configured hub with meters off, confirmed removal, connect/edit with zero off-state usage requests, enabled account count");
 } finally {
   await browser?.close();
-  web?.stop(true);
-  api?.stop();
-  fake.server.stop(true);
+  await web?.stop(true);
+  await api?.stop();
+  await fake.server.stop(true);
   rmSync(dir, { recursive: true, force: true });
 }

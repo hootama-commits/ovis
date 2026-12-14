@@ -1,5 +1,5 @@
 /**
- * Two builds, each served with the app's own Content-Security-Policy (server/static.ts): the
+ * Two builds, each served with the app's own Content-Security-Policy (apps/host/routes/static.ts): the
  * production build at the root, and the demo's relative build under /herdr-web-ui/demo/app/.
  * No herdr session and no user state: loopback servers on port 0 and temporary directories, all
  * removed at the end.
@@ -10,11 +10,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, devices, type Browser, type BrowserContextOptions, type Page, type Response } from "playwright-core";
-import { CONTENT_SECURITY_POLICY } from "../server/static.ts";
-import { loadSettings, resolveTheme } from "../src/lib/settings.ts";
-import { themeFor } from "../src/lib/themeFor.ts";
-import { rowFor, type ThemeEntry } from "../src/lib/themes.ts";
-import { isReportableWindowError } from "../src/lib/uncaughtErrors.ts";
+import { CONTENT_SECURITY_POLICY } from "../apps/host/routes/static.ts";
+import { loadSettings, resolveTheme } from "../apps/web/src/lib/settings.ts";
+import { themeFor } from "../apps/web/src/lib/themeFor.ts";
+import { rowFor, type ThemeEntry } from "../apps/web/src/lib/themes.ts";
+import { isReportableWindowError } from "../apps/web/src/lib/uncaughtErrors.ts";
 import { chromePath } from "./chrome-path.ts";
 import { unlessGone } from "./response-gone.ts";
 import { appContext } from "./app-context.ts";
@@ -478,7 +478,7 @@ async function warmServiceWorker(url: string): Promise<Record<string, unknown>> 
 try {
   // one after the other: both builds write the same xterm source cache (vite.config.ts)
   await buildDemoApp(demoDir);
-  const vite = Bun.spawn([process.execPath, "--bun", join(repo, "node_modules/.bin/vite"), "build", "--outDir", rootDir, "--emptyOutDir", "--logLevel", "warn"], { cwd: repo, stdout: "ignore", stderr: "pipe" });
+  const vite = Bun.spawn([process.execPath, "--bun", join(repo, "node_modules/.bin/vite"), "build", "apps/web", "--outDir", rootDir, "--emptyOutDir", "--logLevel", "warn"], { cwd: repo, stdout: "ignore", stderr: "pipe" });
   if ((await vite.exited) !== 0) throw new Error(`the production build failed:\n${await new Response(vite.stderr).text()}`);
   const demoIndex = join(demoDir, "index.html");
   writeFileSync(demoIndex, readFileSync(demoIndex, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    <script type="module"`));

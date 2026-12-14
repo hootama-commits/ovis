@@ -6,8 +6,8 @@ import { chromium, type Page } from "playwright-core";
 import { appContext } from "./app-context.ts";
 import { buildDemoApp } from "./demo-build.ts";
 import { chromePath } from "./chrome-path.ts";
-import { SHEET_HISTORY_KEY } from "../src/lib/historyKeys.ts";
-import { SECOND_TAP_MS } from "../src/lib/useSidebarLayout.ts";
+import { SHEET_HISTORY_KEY } from "../apps/web/src/lib/historyKeys.ts";
+import { SECOND_TAP_MS } from "../apps/web/src/lib/useSidebarLayout.ts";
 
 declare global {
   interface Window {
@@ -30,8 +30,8 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) 
   const file = Bun.file(join(app, path));
   return await file.exists() ? new Response(file) : new Response("not found", { status: 404 });
 } });
-const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] }).catch((error: unknown) => {
-  server.stop(true);
+const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] }).catch(async (error: unknown) => {
+  await server.stop(true);
   rmSync(root, { recursive: true, force: true });
   throw error;
 });
@@ -378,6 +378,17 @@ try {
   console.log("PASS a late send receipt smoothly follows scrollback without closing the settled drawer");
   // A turn upward after the opening threshold belongs to the held drawer, not to native chat
   // scrolling. Start in the middle: at the end an unlocked upward stroke could not scroll either.
+  // Where the chat is, and how far it can still move toward its end, read as a stroke begins: the transcript can
+  // still be corrected under a reader who left its end, so a position read earlier is not the stroke's.
+  type StrokeFrom = { top: number; room: number };
+  const atStrokeStart = () => page.evaluate(() => {
+    const view = document.querySelector<HTMLElement>(".chat-view")!;
+    Object.assign(window, { strokeFrom: null });
+    document.addEventListener("touchstart", () => Object.assign(window, { strokeFrom: { top: view.scrollTop, room: view.scrollHeight - view.clientHeight - view.scrollTop } }),
+      { capture: true, once: true, passive: true });
+  });
+  // the listener is passive, so the dispatch can return before it ran
+  const strokeFrom = async (): Promise<StrokeFrom> => await (await page.waitForFunction(() => (window as unknown as { strokeFrom: StrokeFrom | null }).strokeFrom)).jsonValue() as StrokeFrom;
   for (const ending of ["touchEnd", "touchCancel"] as const) {
     await openFixture(`http://127.0.0.1:${server.port}/?pane=w1C%3Ap1&view=chat`);
     await page.locator(".conn-live").first().waitFor();
@@ -387,19 +398,25 @@ try {
       const style = (node as HTMLElement).style;
       style.overflow = "auto";
       style.setProperty("overflow-y", "scroll", "important");
+      // A bare write is a layout jump to the chat, which still follows its end: on a loaded runner the opening
+      // transcript's next layout put it back there, and no upward stroke could scroll it. A reader's wheel leaves it.
+      node.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
       node.scrollTop = (node.scrollHeight - node.clientHeight) / 2;
       return ["overflow-x", "overflow-y"].map((property) => [style.getPropertyValue(property), style.getPropertyPriority(property)]);
     });
-    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-    const before = await page.locator(".chat-view").evaluate((node) => node.scrollTop);
+    // the chat no longer follows its end (its jump button, Jump to latest or New messages, says so)
+    await page.locator(".chat-frame .chat-virtual-jump").waitFor();
+    await atStrokeStart();
     await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 170, y: 420 }] });
     for (const x of [190, 220, 240]) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: 420 }] });
+    const held = await strokeFrom();
+    assert.ok(held.room > 1, `the held stroke begins where the chat can still scroll toward its end (scrollTop ${held.top}, ${held.room}px left)`);
     await page.locator("#workspace-drawer.is-open").waitFor();
     assert.equal(await page.locator(".chat-view").evaluate((node) => getComputedStyle(node).overflowY), "hidden", "the claimed origin is locked before the upward turn");
     for (const [x, y] of [[245, 390], [250, 330], [260, 260]] as const) {
       await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y }] });
     }
-    assert.equal(await page.locator(".chat-view").evaluate((node) => node.scrollTop), before, "bending upward after 56px cannot scroll behind the held drawer");
+    assert.equal(await page.locator(".chat-view").evaluate((node) => node.scrollTop), held.top, "bending upward after 56px cannot scroll behind the held drawer");
     assert.equal(await drawer.getAttribute("aria-modal"), "true", "the held drawer does not disappear under the finger");
     await cdp.send("Input.dispatchTouchEvent", { type: ending, touchPoints: [] });
     // The drawer's touchend/touchcancel listener is passive, so the browser can answer the dispatch before the
@@ -412,10 +429,13 @@ try {
     await page.locator("#workspace-drawer.is-open").waitFor();
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => document.getElementById("workspace-drawer")!.getBoundingClientRect().right <= 0.5);
+    await atStrokeStart();
     await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 170, y: 500 }] });
     for (const y of [470, 420, 350, 280]) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: 170, y }] });
     await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-    await page.waitForFunction((top) => document.querySelector(".chat-view")!.scrollTop > top, before);
+    const ordinary = await strokeFrom();
+    assert.ok(ordinary.room > 1, `the ordinary stroke begins where the chat can still scroll toward its end (scrollTop ${ordinary.top}, ${ordinary.room}px left)`);
+    await page.waitForFunction((top) => document.querySelector(".chat-view")!.scrollTop > top, ordinary.top);
     assert.equal(await drawer.getAttribute("aria-modal"), null, "after restoration an ordinary upward stroke scrolls instead of opening");
   }
   console.log("PASS claimed upward turns hold the drawer without scrolling; end/cancel restore scrolling");
@@ -475,9 +495,20 @@ try {
       await page.locator("#workspace-drawer.is-open").waitFor();
     }
     if (phase === "released") await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-    const previous = await page.locator(".chat-view").evaluate((node) => node.scrollTop);
-    await page.locator(".chat-view").evaluate((node) => { node.scrollTop -= 10; });
-    await page.waitForFunction((before) => document.querySelector(".chat-view")!.scrollTop < before, previous);
+    // The chat puts a small scroll no reader made back at its end within that scroll's own event, so the moved
+    // position can last a frame or two: wait for the event that delivered the scroll (the drawer's listener ran first).
+    await page.locator(".chat-view").evaluate((node) => {
+      const previous = node.scrollTop;
+      Object.assign(window, { raceScrolled: false });
+      const seen = (event: Event): void => {
+        if (event.target !== node || node.scrollTop >= previous) return;
+        Object.assign(window, { raceScrolled: true });
+        document.removeEventListener("scroll", seen, { capture: true });
+      };
+      document.addEventListener("scroll", seen, { capture: true, passive: true });
+      node.scrollTop -= 10;
+    });
+    await page.waitForFunction(() => (window as { raceScrolled?: boolean }).raceScrolled === true);
     if (phase !== "released") {
       await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: 270, y: 260 }] });
       await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
@@ -700,6 +731,6 @@ try {
   }
 } finally {
   await browser.close();
-  server.stop(true);
+  await server.stop(true);
   rmSync(root, { recursive: true, force: true });
 }

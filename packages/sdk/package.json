@@ -1,0 +1,21 @@
+{
+  "name": "@ovis/sdk",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Typed client SDK unifying Ovis host APIs, FAP agent links, and hc terminals",
+  "purpose": "Typed client SDK unifying Ovis host APIs, FAP agent links, and hc terminals.",
+  "exports": {
+    ".": "./index.ts",
+    "./core": "./core.ts",
+    "./host": "./host.ts",
+    "./fap": "./fap.ts",
+    "./local": "./local.ts"
+  },
+  "dependencies": {
+    "@ovis/fap-link": "workspace:*",
+    "@ovis/hc": "workspace:*",
+    "@ovis/protocol": "workspace:*"
+  }
+}

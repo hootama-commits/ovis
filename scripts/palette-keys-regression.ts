@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
-import { herdrRpc, tabClose, tabCreate } from "../server/herdr/client.ts";
+import { herdrRpc, tabClose, tabCreate } from "../apps/host/herdr/client.ts";
 
 export interface PaletteKeysFixture {
   workspaceId: string;

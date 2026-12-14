@@ -33,7 +33,7 @@ export async function checkNotificationStartup(browser: Browser, upstream: strin
       driver.postMessage({ type: "probe-open-request", url });
       return opened;
     };
-  ` + readFileSync(join(import.meta.dir, "..", "public", "sw.js"), "utf8") + `
+  ` + readFileSync(join(import.meta.dir, "../apps/web/public/sw.js"), "utf8") + `
     nativeAdd("message", (event) => {
       if (event.data?.type === "probe-open-created") {
         // the browser's own openWindow answers once the new window is a listed client; a page that
@@ -90,12 +90,13 @@ export async function checkNotificationStartup(browser: Browser, upstream: strin
     // so this pass-through asks for the plain body it hands on (fetch adds gzip to a missing header)
     headers.set("accept-encoding", "identity");
     return fetch(`${upstream}${url.pathname}${url.search}`, { method: request.method, headers,
-      body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body });
+      // fetch reads an undefined body as none; RequestInit does not say so under exactOptionalPropertyTypes
+      body: (request.method === "GET" || request.method === "HEAD" ? undefined : request.body) as BodyInit | null });
   } });
   try {
     await context.addInitScript(() => {
       const selections: unknown[] = [];
-      (window as ProbeWindow).selections = selections;
+      (window as unknown as ProbeWindow).selections = selections;
       navigator.serviceWorker.addEventListener("message", (event) => {
         if (event.data?.type === "select-pane") selections.push(event.data);
       });
@@ -103,10 +104,10 @@ export async function checkNotificationStartup(browser: Browser, upstream: strin
     const origin = `http://127.0.0.1:${proxy.port}`;
     const driver = await context.newPage();
     await driver.goto(`${origin}/probe-controller`);
-    await driver.waitForFunction(() => (window as ProbeWindow).ready && !!navigator.serviceWorker.controller);
+    await driver.waitForFunction(() => (window as unknown as ProbeWindow).ready && !!navigator.serviceWorker.controller);
     await driver.locator("#old").click();
-    await driver.waitForFunction(() => (window as ProbeWindow).messages.some((message) => message.type === "probe-open-request"));
-    const request = await driver.evaluate(() => (window as ProbeWindow).messages.find((message) => message.type === "probe-open-request")!);
+    await driver.waitForFunction(() => (window as unknown as ProbeWindow).messages.some((message) => message.type === "probe-open-request"));
+    const request = await driver.evaluate(() => (window as unknown as ProbeWindow).messages.find((message) => message.type === "probe-open-request")!);
     const app = await context.newPage();
     const errors: string[] = [];
     app.on("pageerror", (error) => errors.push(error.message));
@@ -116,8 +117,8 @@ export async function checkNotificationStartup(browser: Browser, upstream: strin
       await Promise.race([jsRequested, new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error("cold app JS was not requested")), 15000); })]);
     } finally { clearTimeout(timeout); }
     const answered = async (pane: string): Promise<void> => {
-      await driver.waitForFunction((pane) => (window as ProbeWindow).messages.some((message) => message.type === "probe-error" || (message.type === "probe-done" && message.pane === pane)), pane);
-      assert.deepEqual(await driver.evaluate(() => (window as ProbeWindow).messages.filter((message) => message.type === "probe-error")), [], `the worker answered the click for ${pane}`);
+      await driver.waitForFunction((pane) => (window as unknown as ProbeWindow).messages.some((message) => message.type === "probe-error" || (message.type === "probe-done" && message.pane === pane)), pane);
+      assert.deepEqual(await driver.evaluate(() => (window as unknown as ProbeWindow).messages.filter((message) => message.type === "probe-error")), [], `the worker answered the click for ${pane}`);
     };
     await driver.evaluate(() => navigator.serviceWorker.controller!.postMessage({ type: "probe-open-created" }));
     await answered(olderPane);
@@ -126,7 +127,7 @@ export async function checkNotificationStartup(browser: Browser, upstream: strin
     releaseJS();
     await app.waitForLoadState("load");
     await app.waitForFunction((pane) => JSON.parse(sessionStorage.getItem("ovis:selection") ?? "null")?.pane_id === pane, newerPane);
-    const result = await app.evaluate(() => ({ selection: JSON.parse(sessionStorage.getItem("ovis:selection") ?? "null"), selections: (window as ProbeWindow).selections }));
+    const result = await app.evaluate(() => ({ selection: JSON.parse(sessionStorage.getItem("ovis:selection") ?? "null"), selections: (window as unknown as ProbeWindow).selections }));
     assert.deepEqual(result.selection, { machine_id: "local", pane_id: newerPane });
     assert.deepEqual(result.selections.at(-1), { type: "select-pane", machine_id: "local", pane_id: newerPane, view: "chat" });
     assert.deepEqual(errors, []);
@@ -138,6 +139,6 @@ export async function checkNotificationStartup(browser: Browser, upstream: strin
   } finally {
     releaseJS();
     await context.close();
-    proxy.stop(true);
+    await proxy.stop(true);
   }
 }

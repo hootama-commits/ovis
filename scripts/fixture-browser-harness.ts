@@ -80,7 +80,7 @@ export async function withBunFixtureBrowser<T>(
   } finally {
     try { await browser?.close(); }
     finally {
-      server?.stop(true);
+      await server?.stop(true);
       rmSync(root, { recursive: true, force: true });
     }
   }
@@ -112,7 +112,7 @@ export async function withViteFixtureBrowser<T>(
       options.html ?? '<html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/fixture.tsx"></script></body></html>',
     );
     await viteBuild({
-      configFile: join(REPO, "vite.config.ts"),
+      configFile: join(REPO, "apps/web/vite.config.ts"),
       root,
       publicDir: false,
       logLevel: "warn",
@@ -145,7 +145,7 @@ export async function withViteFixtureBrowser<T>(
   } finally {
     try { await browser?.close(); }
     finally {
-      server?.stop(true);
+      await server?.stop(true);
       rmSync(root, { recursive: true, force: true });
     }
   }

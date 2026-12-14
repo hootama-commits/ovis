@@ -1,9 +1,9 @@
-import type { ServerMessage } from "../../../shared/protocol.ts";
+import type { ServerMessage } from "../../../packages/protocol/protocol.ts";
 import { ptyFrameText } from "../../../scripts/pty-frame-text.ts";
-import { TERMINAL_ZSTD } from "../../../shared/terminal-zstd.ts";
-import { connectionData } from "../../../server/core/connections.ts";
-import type { PtySessionOptions } from "../../../server/pty/session.ts";
-import { OUTPUT_HIGH_BYTES } from "../../../server/output-window.ts";
+import { TERMINAL_ZSTD } from "../../../packages/protocol/terminal-zstd.ts";
+import { connectionData } from "../../../apps/host/core/connections.ts";
+import type { PtySessionOptions } from "../../../apps/host/pty/session.ts";
+import { OUTPUT_HIGH_BYTES } from "../../../apps/host/terminal/output-window.ts";
 import { Clock, type compile } from "./load.ts";
 
 export type Id = "A" | "B";
@@ -39,6 +39,10 @@ export function fixture(load: ReturnType<typeof compile>, backend: Backend, watc
   const active = new Set<object>();
   let maximum = 0, failed = 0, failNext = false, paused = false;
   let session: { data(text: string): void; exit(code: number): void } | undefined;
+  const observers = new Set<(bytes: Uint8Array) => void>();
+  // A viewer may arrive after a resize but before X. Its screen is still blank.
+  let lastPaint = "\x1b[2J\x1b[H\x1b[?9001l";
+  let observed = 0;
   let lookup = Promise.withResolvers<void>();
   const start = (cols: number, rows: number) => {
     if (failNext) {
@@ -69,23 +73,31 @@ export function fixture(load: ReturnType<typeof compile>, backend: Backend, watc
     leave() { this.kill(); }
   }
   const hc = {
-    open(_method: string, grid: { cols: number; rows: number }, handlers: { onData(bytes: Uint8Array): void; onClose(): void }) {
+    open(_method: string, grid: { cols: number; rows: number; observe?: boolean }, handlers: { onData(bytes: Uint8Array): void; onClose(): void }) {
+      if (grid.observe) {
+        if (active.size !== 1) throw new Error("no live screen to observe");
+        observed++;
+        const paint = Buffer.from(lastPaint);
+        observers.add(handlers.onData);
+        queueMicrotask(() => { if (observers.has(handlers.onData)) handlers.onData(paint); });
+        return Promise.resolve({ channel: { close: async () => { observers.delete(handlers.onData); }, credit() {} } });
+      }
       const retire = start(grid.cols, grid.rows);
       session = { data: text => handlers.onData(Buffer.from(text)), exit: () => { retire(); handlers.onClose(); } };
       return Promise.resolve({ channel: { close: async () => { retire(); }, credit() {}, resize, facts() {} } });
     },
   };
   const registry = load(clock, {
-    "../herdr/client.ts": {
+    "apps/host/herdr/client.ts": {
       sessionSnapshot: async () => {
         await lookup.promise;
         return { panes: [{ pane_id: pane, terminal_id: "term", grid: { cols: 90, rows: 25 } }], layouts: [] };
       },
       checkedHerdrSocket: () => "/fixture/never-opened", herdrSocketPath: () => "/fixture/never-opened",
     },
-    "../herdr-core/runtime.ts": { hcBin: () => "/fixture/hc", coreConnection: () => hc },
-    "../runtime/capabilities.ts": { capabilities: () => ({ attach: backend }) },
-    "../pty/session.ts": { PtySession: Pty },
+    "apps/host/herdr-core/runtime.ts": { hcBin: () => "/fixture/hc", coreConnection: () => hc },
+    "apps/host/runtime/capabilities.ts": { capabilities: () => ({ attach: backend }) },
+    "apps/host/herdr/terminal-select.ts": { herdrTerminalAttach: (options: PtySessionOptions) => new Pty(options) },
   })({
     options: {}, clients: new Set(Object.values(viewers)), stopped: () => false, terminalAttach: async () => true,
     holdFor: 100, heldRetry: 3000, retryFor: 20000, relookupFor: 5000,
@@ -96,6 +108,7 @@ export function fixture(load: ReturnType<typeof compile>, backend: Backend, watc
   return {
     viewers, starts, resizes, clock, errors, registry,
     get maximum() { return maximum; }, get failed() { return failed; }, get paused() { return paused; },
+    get observed() { return observed; },
     fail() { failNext = true; },
     resolve() { lookup.resolve(); },
     join(id: Id, compress?: Id) {
@@ -109,7 +122,10 @@ export function fixture(load: ReturnType<typeof compile>, backend: Backend, watc
     },
     data(text: string) {
       if (!session || !active.size) throw new Error("output without live session");
+      if (text === screen) lastPaint = screen;
+      if (text === changes) lastPaint = screen.replace(header, header + "\x1b[2;1Hx");
       session.data(text);
+      for (const receive of observers) receive(Buffer.from(text));
     },
     exit(displaced = false) {
       if (!session) throw new Error("no session");

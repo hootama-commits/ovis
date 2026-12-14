@@ -1,0 +1,167 @@
+import { InputController } from "./input-controller.ts";
+import { type Admission, type HandOff, decided, handOver } from "../herdr/channel.ts";
+import type { WriteStamp } from "../../../packages/protocol/input-ledger.ts";
+import { ownWrite, type Pass, typingLeases, type TypingLeases } from "./typing-lease.ts";
+
+/** The server's own writers, none of them a browser's typing. */
+export type OvisSource = "composer" | "pending" | "card" | "http" | "agent";
+
+/**
+ * Who hands bytes to a pane: a browser connection's own typing and its terminal's replies, or the server for one of its
+ * sources, with the connection that asked for it when there is one (a composer send from X is X's, but no typing X saw).
+ */
+export type Writer =
+  | { readonly kind: "typing"; readonly connection: string }
+  | { readonly kind: "ovis"; readonly source: OvisSource; readonly origin?: string; readonly confirmForeground?: () => Promise<boolean> };
+
+export const typingOf = (connection: string): Writer => ({ kind: "typing", connection });
+export const ovisWriter = (source: OvisSource, origin?: string): Writer => origin === undefined ? { kind: "ovis", source } : { kind: "ovis", source, origin };
+
+/** Writes each pane keeps, for the stamps of frames read after them. */
+export const WRITES_KEPT = 256;
+/** Panes kept: past it the one written to longest ago is forgotten, never the one being written. */
+export const PANES_KEPT = 1024;
+/** Forgotten panes whose last number is kept, so one written again numbers on above it. */
+const RETIRED_KEPT = 8 * PANES_KEPT;
+
+/**
+ * Where a frame's output came from: the pane's number at the PTY read it came in (`mark`), `replay` for a screen
+ * replayed to a joining viewer, or `paint` for a first or recovery paint (the terminal's history). The last two hold
+ * writes this ledger never saw.
+ */
+export type Read = number | "replay" | "paint";
+
+interface PaneWrites {
+  /** the pane's newest number */
+  seq: number;
+  writes: { seq: number; writer: Writer }[];
+}
+
+/**
+ * Every write into every pane, numbered per pane in the order its bytes reached the pane's owner (hc, herdr, the PTY
+ * host), with its writer. Every stamp goes through `stamp`. Every hand-off goes through `leases`, the typing lease's
+ * write gate, before its bytes go: only an admission it gives records (handOff).
+ */
+export class InputLedger {
+  readonly controller = new InputController(this);
+
+  constructor(private readonly leases: TypingLeases = typingLeases) {}
+
+  private readonly panes = new Map<string, PaneWrites>();
+  /** the last number of each forgotten pane, oldest first */
+  private readonly retired = new Map<string, number>();
+  /** the highest number of a forgotten pane no longer in `retired` */
+  private retiredFloor = 0;
+
+  private pane(paneId: string): PaneWrites {
+    let pane = this.panes.get(paneId);
+    if (pane === undefined) {
+      const start = this.retired.get(paneId) ?? this.retiredFloor;
+      this.retired.delete(paneId);
+      pane = { seq: start, writes: [] };
+    }
+    this.panes.delete(paneId);
+    this.panes.set(paneId, pane);
+    if (this.panes.size > PANES_KEPT) this.forgetOldest(paneId);
+    return pane;
+  }
+
+  /** Forgets the pane written to longest ago, never `keep` (the one being written), keeping its last number. */
+  private forgetOldest(keep: string): void {
+    for (const [id, gone] of this.panes) {
+      if (id === keep) continue;
+      this.panes.delete(id);
+      this.retired.set(id, gone.seq);
+      if (this.retired.size > RETIRED_KEPT) {
+        const [oldest, last] = this.retired.entries().next().value!;
+        this.retired.delete(oldest);
+        this.retiredFloor = Math.max(this.retiredFloor, last);
+      }
+      return;
+    }
+  }
+
+  /** Bytes `writer` handed to the pane's owner, now. */
+  record(paneId: string, writer: Writer): void {
+    const pane = this.pane(paneId);
+    pane.writes.push({ seq: ++pane.seq, writer });
+    if (pane.writes.length > WRITES_KEPT) pane.writes.shift();
+  }
+
+  /**
+   * Bytes `writer` handed to an owner that may still hold them: recorded now, so output read while it holds them
+   * counts the write, and again when the returned function is called, so output read after counts it too. That call is
+   * the request settling here (a reply, a refusal, a timeout, a line that went), not the owner confirming delivery.
+   */
+  begin(paneId: string, writer: Writer): () => void {
+    this.record(paneId, writer);
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      this.record(paneId, writer);
+    };
+  }
+
+  /** The pane's number now, taken where its output is read (Read). */
+  mark(paneId: string): number {
+    return this.panes.get(paneId)?.seq ?? this.retired.get(paneId) ?? this.retiredFloor;
+  }
+
+  /**
+   * What `connection` is told of the writes into `paneId` after number `after` (its previous frame's), for output from
+   * `read`. The one rule: a frame is known foreign only when a write by someone other than `connection` was recorded
+   * in its range (after, read]. Anything else is unknown: a range holding only this connection's own writes or none, a
+   * replay or a paint, a pane with no record. No stamp says that only this connection wrote: that guarantee is the typing
+   * lease's, at the write gate (handOff).
+   */
+  stamp(paneId: string, after: number, read: Read, connection: string): WriteStamp {
+    const through = Math.max(after, typeof read === "number" ? read : this.mark(paneId));
+    const known = typeof read === "number"
+      && (this.panes.get(paneId)?.writes.some((write) => write.seq > after && write.seq <= read && !ownWrite(write.writer, connection)) ?? false);
+    return known ? { through, foreign: true } : { through, foreign: true, unknown: true };
+  }
+
+  /**
+   * A write into `paneId` by `writer`: admitted at the pane's write gate (TypingLeases), then told to this ledger where
+   * its bytes reach the pane's owner.
+   */
+  handOff(paneId: string, writer: Writer): LedgerHandOff {
+    // The transport keeps the live check. The ledger and its lease retain only the writer's attribution.
+    if (writer.kind === "ovis" && writer.confirmForeground) writer = ovisWriter(writer.source, writer.origin);
+    const admission = (pass: Pass): Admission => ({ now: () => this.record(paneId, writer), begin: () => this.begin(paneId, writer), leave: () => pass.leave(), unsure: () => pass.unsure() });
+    return {
+      paneId, writer,
+      enter: () => { const pass = this.leases.enter(paneId, writer); return pass === null ? null : admission(pass); },
+      admit: async () => admission(await this.leases.admit(paneId, writer)),
+    };
+  }
+
+  /**
+   * A live control request into the agent `paneId` runs (a Codex server's turn or settings, an OmO control socket's
+   * command, pi's or OpenCode's own routes), told to the ledger as `writer`'s at the moment its line goes: asked right
+   * before the request is written, inside the write's admission. False, and it must not go: the gate is shut.
+   */
+  liveRequest(paneId: string, writer: Writer): boolean {
+    return handOver(this.handOff(paneId, writer), () => true);
+  }
+}
+
+export const inputLedger = new InputLedger();
+export const inputController = inputLedger.controller;
+
+/** A HandOff that names its pane and writer (InputLedger.handOff). */
+export interface LedgerHandOff extends HandOff {
+  readonly paneId: string;
+  readonly writer: Writer;
+}
+
+/**
+ * The one way a sink decides a write into `paneId` as `writer`: admitted at the pane's write gate first, then `decide`
+ * (every check the write rests on, which may refuse with its refusal), then `write`, the admission held throughout
+ * (channel.ts `decided`). No check of the write is asked before the admission: a typing lease's holder could change
+ * what it read while the write waited (apps/host/conventions.test.ts holds every sink to it).
+ */
+export function admitted<T, R = never>(paneId: string, writer: Writer, decide: () => Promise<R | undefined> | R | undefined, write: () => Promise<T>): Promise<T | R> {
+  return decided(inputLedger.handOff(paneId, writer), decide, write);
+}

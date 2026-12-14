@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="public/icons/icon-192.png" alt="Ovis" width="100">
+  <img src="apps/web/public/icons/icon-192.png" alt="Ovis" width="100">
 </p>
 
 <h1 align="center">Ovis</h1>
@@ -39,17 +39,11 @@ Ovis は、エージェントが作業しているコンピューター上で動
 
 **デスクトップアプリ：** [Mac](https://ovis.sh/Ovis-mac-arm64.dmg)（[Intel](https://ovis.sh/Ovis-mac-x64.dmg)）· [Windows](https://ovis.sh/Ovis-win-x64.exe) · [Linux](https://ovis.sh/Ovis-linux-x64.deb)（[すべてのビルド](docs/guide.md#the-desktop-app)）。ほかに何も要りません。ターミナルは、このアプリが独自に起動したものだけが表示されます。herdr や Herdr アプリですでに使っているターミナルを見るには、デスクトップアプリではなく下のコマンドでインストールしてください。
 
-**herdr や Herdr アプリを使っている場合：** コマンド 1 行で Ovis を一緒に入れられます。Linux か macOS で：
+**ターミナルから、** 3 ステップで：
 
-```bash
-curl -fsSL https://ovis.sh/install.sh | sh
-```
-
-Windows では PowerShell で：
-
-```powershell
-irm https://ovis.sh/install.ps1 | iex
-```
+1. **インストール：** Linux か macOS では `curl -fsSL https://ovis.sh/install.sh | sh`、Windows では PowerShell で `irm https://ovis.sh/install.ps1 | iex`。
+2. **開く：** http://127.0.0.1:7317（画面のある PC ではインストーラーが開きます）。
+3. **ランタイム：** Linux と macOS に新しく入れると herdr-core を入れて使います（Herdr アプリがあればそのアプリのものを使います）。herdr か以前の Ovis プラグインがあれば herdr のままです。Herdr アプリがあってもその herdr-core が応答しなければ herdr を使い、herdr-core はダウンロードしません。Windows では herdr-core があって herdr がないときを除いて herdr を使い、ほかの方法で起動した Ovis も herdr を使います。どちらで動いているかは **設定 > ランタイム** で確認でき、サポートされているリリースでは変更もできます。
 
 **スマートフォンで：** iPhone アプリは [App Store](https://apps.apple.com/app/id6824664162)、Android アプリは [Google Play](https://play.google.com/store/apps/details?id=sh.ovis.app) にあります（署名済み [GitHub APK / Obtainium](docs/guide.md#android-apk-without-google-play) も利用できます）。アプリは **PC を接続** 画面から始まります。[スマートフォンの設定 →](docs/guide.md#on-your-phone)
 
@@ -71,7 +65,7 @@ GitHub、Google、Apple のいずれかで Ovis アカウントにサインイ�
 - **本物のターミナルをワンクリックで。** スマートフォンにはキーバー付き。
 - **どこからでも新しいエージェントを開始。** 選んだフォルダーで、デスクトップからでもスマートフォンからでも。
 - **すべてのワークスペースをひとつのリストに。** リレーや SSH でつないだ自分の別の PC も。
-- **好きなブラウザで。** **設定 → ブラウザー** で Claude Code、Codex、GitHub Copilot にブラウザツール（Chrome DevTools MCP または Playwright MCP）を持たせ、デスクトップアプリでは選んだブラウザでリンクを開けます。
+- **好きなブラウザでリンクを開く。** デスクトップアプリでは、選んだブラウザでウェブリンクを開けます（**設定 → チャット → ファイル**）。
 
 [すべての機能 →](docs/guide.md#features)
 
@@ -90,15 +84,16 @@ GitHub、Google、Apple のいずれかで Ovis アカウントにサインイ�
 
 ## ドキュメント
 
-- **[ユーザーガイド](docs/guide.md)：** [クイックスタート](docs/guide.md#quick-start) · [対応エージェント](docs/guide.md#supported-agents) · [スマートフォン](docs/guide.md#on-your-phone) · [リモート PC](docs/remote-pcs.md) · [設定](docs/guide.md#configuration) · [よくある質問](docs/guide.md#faq)
-- **[INSTALL.md](INSTALL.md)：** すべてのインストール方法を手順を追って説明しています。
+- **[ユーザーガイド](docs/guide.md)：** [クイックスタート](docs/guide.md#quick-start) · [対応エージェント](docs/guide.md#supported-agents) · [スマートフォン](docs/guide.md#on-your-phone) · [リモート PC](docs/remote-pcs.md) · [ターミナル画面（`ovis tui`）](docs/tui.md) · [設定](docs/guide.md#configuration) · [よくある質問](docs/guide.md#faq)
+- **[INSTALL.md](INSTALL.md)：** 1 行のインストールを手順を追って説明しています。
+- **[コーディングエージェントで PC をセットアップ](docs/agent-setup.md)：** 貼り付ける 1 文と、エージェントが Ovis をインストールして PC をアカウントに追加するときに従う[スキル](skills/ovis-setup/SKILL.md)。
 - **[デモ](https://ovis.sh/demo/)** · **[変更履歴](CHANGELOG.md)**
 
 ドキュメントは英語で書かれています。
 
 ## コントリビュート
 
-セットアップとチェックの手順は [CONTRIBUTING.md](CONTRIBUTING.md) にあります。[開発ドキュメント](docs/development.md)、[DESIGN.md](DESIGN.md)、[SECURITY.md](SECURITY.md) も参照してください。コーディングエージェントは、インストールを手伝うときは [INSTALL.md](INSTALL.md) に、リポジトリを変更するときは [AGENTS.md](AGENTS.md) と[レビュー規則](.github/REVIEW.md)に従います。
+セットアップとチェックの手順は [CONTRIBUTING.md](CONTRIBUTING.md) にあります。[開発ドキュメント](docs/development.md)、[DESIGN.md](DESIGN.md)、[SECURITY.md](SECURITY.md) も参照してください。コーディングエージェントは、インストールを手伝うときは [INSTALL.md](INSTALL.md) に、PC をセットアップしてアカウントに追加するときは [ovis-setup スキル](skills/ovis-setup/SKILL.md)に従います。
 
 ## 謝辞
 

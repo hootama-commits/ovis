@@ -1,10 +1,10 @@
 import React, { useState } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import "../src/styles.css";
-import "../src/components/ChatView.css";
-import { FileViewer } from "../src/components/FileViewer.tsx";
-import { SettingsProvider } from "../src/lib/settings.ts";
+import "../apps/web/src/styles.css";
+import "../apps/web/src/components/ChatView.css";
+import { FileViewer } from "../apps/web/src/components/FileViewer.tsx";
+import { SettingsProvider } from "../apps/web/src/lib/settings.ts";
 
 declare global { interface Window { outlineQA: { keyboard: (active: boolean) => void } } }
 

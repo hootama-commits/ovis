@@ -1,4 +1,4 @@
-# The hook kill tests' throwaway image (.github/workflows/hook-kill-tests.yml, scripts/self-hosted-runner/hook-test-container.sh).
+# The hook kill tests' throwaway image (ci.yml's hook-kill-tests job, scripts/self-hosted-runner/hook-test-container.sh).
 # NOT the runner image: no runner, no job ever runs here. It holds what the isolated tests of
 # scripts/self-hosted-runner.test.ts need (bash, jq, procps, python3, Bun at the version .github/actions/setup-ci sets)
 # and the marker that hook-test-harness.sh's container guard requires: /opt/runner-hooks/ovis-runner-image, a regular

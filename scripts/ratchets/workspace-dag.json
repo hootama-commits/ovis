@@ -1,0 +1,37 @@
+{
+  "hcDependencies": [
+    "packages/protocol"
+  ],
+  "bundled": [
+    "apps/desktop",
+    "apps/mobile"
+  ],
+  "leaves": [
+    "packages/crypto",
+    "packages/fap-link",
+    "packages/ghostty-wasm"
+  ],
+  "appImports": {
+    "apps/cli": {
+      "apps/host": [
+        "**"
+      ],
+      "apps/tui": [
+        "**"
+      ]
+    },
+    "apps/desktop": {
+      "apps/host": [
+        "platform/legacy-env.ts",
+        "platform/native-binary.ts",
+        "services/desktop-activity.ts"
+      ]
+    }
+  },
+  "computedImports": {
+    "apps/host/windows-launch.ts": {
+      "count": 1,
+      "why": "`ovis-server windows-launch <launcher>` runs the launcher file the Windows scheduled task names (the compiled binary runs a script only through this entry)"
+    }
+  }
+}

@@ -1,17 +1,17 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { pagePolicy } from "../server/file-view.ts";
-import { CONTENT_SECURITY_POLICY, IMMUTABLE_CACHE, REVALIDATE, shellContentSecurityPolicy } from "../server/static.ts";
-import { REGIONAL_APPS } from "../shared/relay-regions.ts";
-import { RENDER_PATH } from "../shared/render-host.ts";
-import { SHELL_POLICY_FILES } from "../shared/web-policy.ts";
+import { pagePolicy } from "../apps/host/services/files/file-view.ts";
+import { CONTENT_SECURITY_POLICY, IMMUTABLE_CACHE, REVALIDATE, shellContentSecurityPolicy } from "../apps/host/routes/static.ts";
+import { REGIONAL_APPS } from "../packages/protocol/relay-regions.ts";
+import { RENDER_PATH } from "../packages/protocol/render-host.ts";
+import { SHELL_POLICY_FILES } from "../packages/protocol/web-policy.ts";
 import { injectBootstrap } from "./theme-bootstrap-build.ts";
 import { ANDROID_APP_FINGERPRINTS, APP_ID, IOS_APP_ID, MISSING_ASSET_PAGE, RENDER_DOCUMENT, SHELL_FILE_NAMES, SHELL_META, shellBuild, shellCaddyfile, shellFiles, shellHeaders, shellIndexHtml, shellManifest, shellRedirects } from "./shell-build.ts";
 
 const root = join(import.meta.dir, "..");
-const indexHtml = readFileSync(join(root, "index.html"), "utf8");
-const manifest = readFileSync(join(root, "public", "manifest.webmanifest"), "utf8");
+const indexHtml = readFileSync(join(root, "apps", "web", "index.html"), "utf8");
+const manifest = readFileSync(join(root, "apps", "web", "public", "manifest.webmanifest"), "utf8");
 
 function headerBlocks(text: string): Map<string, string[]> {
   const blocks = new Map<string, string[]>();
@@ -126,7 +126,7 @@ describe("the shell's app links", () => {
       relation: ["delegate_permission/common.handle_all_urls"],
       target: { namespace: "android_app", package_name: APP_ID, sha256_cert_fingerprints: ANDROID_APP_FINGERPRINTS },
     }]);
-    expect(APP_ID).toBe(JSON.parse(readFileSync(join(root, "app", "capacitor.config.json"), "utf8")).appId);
+    expect(APP_ID).toBe(JSON.parse(readFileSync(join(root, "apps", "mobile", "capacitor.config.json"), "utf8")).appId);
     for (const fingerprint of ANDROID_APP_FINGERPRINTS) expect(fingerprint).toMatch(/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
   });
 
@@ -142,7 +142,7 @@ describe("the shell's app links", () => {
   });
 
   it("match the Android app's verified link", () => {
-    const androidManifest = readFileSync(join(root, "app", "android", "app", "src", "main", "AndroidManifest.xml"), "utf8");
+    const androidManifest = readFileSync(join(root, "apps", "mobile", "android", "app", "src", "main", "AndroidManifest.xml"), "utf8");
     expect(androidManifest).toMatch(/<intent-filter android:autoVerify="true">[^]*?<data android:scheme="https" android:host="app\.ovis\.sh" android:pathPrefix="\/s\/" \/>[^]*?<\/intent-filter>/);
   });
 });

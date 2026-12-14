@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { contentSecurityPolicy } from "../server/static.ts";
+import { contentSecurityPolicy } from "../apps/host/routes/static.ts";
 import { withBrowser, withBrowserPage } from "./browser-page.ts";
 import { sheetRisen } from "./settings-page.ts";
 
@@ -15,13 +15,13 @@ const reactDom = fileURLToPath(import.meta.resolve("react-dom/client"));
 writeFileSync(entry, `
   import React from ${JSON.stringify(react)};
   import { createRoot } from ${JSON.stringify(reactDom)};
-  import { WebPanel } from ${JSON.stringify(join(repo, "src/components/WebPanel.tsx"))};
-  import { MachineContext } from ${JSON.stringify(join(repo, "src/lib/machineContext.tsx"))};
-  import { shouldOpenWebPage, WebPanelContext } from ${JSON.stringify(join(repo, "src/lib/webPanel.ts"))};
-  import { SettingsProvider, useSettings } from ${JSON.stringify(join(repo, "src/lib/settings.ts"))};
-  import { useWebPanel } from ${JSON.stringify(join(repo, "src/lib/useWebPanel.ts"))};
-  import { FILE_PANEL_DOCK_QUERY } from ${JSON.stringify(join(repo, "src/lib/filePanelWidth.ts"))};
-  import { useMediaQuery } from ${JSON.stringify(join(repo, "src/lib/useMediaQuery.ts"))};
+  import { WebPanel } from ${JSON.stringify(join(repo, "apps", "web", "src", "components", "WebPanel.tsx"))};
+  import { MachineContext } from ${JSON.stringify(join(repo, "apps", "web", "src", "lib", "machineContext.tsx"))};
+  import { shouldOpenWebPage, WebPanelContext } from ${JSON.stringify(join(repo, "apps", "web", "src", "lib", "webPanel.ts"))};
+  import { SettingsProvider, useSettings } from ${JSON.stringify(join(repo, "apps", "web", "src", "lib", "settings.ts"))};
+  import { useWebPanel } from ${JSON.stringify(join(repo, "apps", "web", "src", "lib", "useWebPanel.ts"))};
+  import { FILE_PANEL_DOCK_QUERY } from ${JSON.stringify(join(repo, "apps", "web", "src", "lib", "filePanelWidth.ts"))};
+  import { useMediaQuery } from ${JSON.stringify(join(repo, "apps", "web", "src", "lib", "useMediaQuery.ts"))};
 
   function WebLink({ href, label }) {
     const openWebPage = React.useContext(WebPanelContext);
@@ -61,7 +61,7 @@ try {
   assert.ok(bundle.success, String(bundle.logs));
   const js = bundle.outputs.find((output) => output.path.endsWith(".js"));
   assert.ok(js, "fixture bundle contains JavaScript");
-  const css = (await Promise.all(["src/styles.css", "src/components/FileViewer.css", "src/components/ChatView.css"]
+  const css = (await Promise.all(["apps/web/src/styles.css", "apps/web/src/components/FileViewer.css", "apps/web/src/components/ChatView.css"]
     .map((path) => Bun.file(join(repo, path)).text()))).join("\n");
   const script = await js.text();
   reportServer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(
@@ -252,7 +252,7 @@ try {
     });
   });
 } finally {
-  appServer?.stop(true);
-  reportServer?.stop(true);
+  await appServer?.stop(true);
+  await reportServer?.stop(true);
   rmSync(root, { recursive: true, force: true });
 }

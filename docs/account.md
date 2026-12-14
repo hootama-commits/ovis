@@ -4,9 +4,9 @@ Sign in to your Ovis account (GitHub, Google or Apple) on a device, and that dev
 the account. The account sign-in is the gate. **Settings → PCs & devices → Manage account → Devices** lists
 the account's devices. **Disconnect** removes a device's account key from all of them.
 
-This page is the contract between the PC (`server/account/`), the apps and the account service. The
-shared code is [`shared/account-records.ts`](../shared/account-records.ts); tests use the in-memory
-service in [`shared/account-service-fake.ts`](../shared/account-service-fake.ts). The steps for people
+This page is the contract between the PC (`apps/host/account/`), the apps and the account service. The
+shared code is [`packages/crypto/account-records.ts`](../packages/crypto/account-records.ts); tests use the in-memory
+service in [`packages/mux/account-service-fake.ts`](../packages/mux/account-service-fake.ts). The steps for people
 are in [the guide](guide.md#through-an-account).
 
 Nothing here changes how a device signs in to a PC: `AUTH` (`device-key`) and the mux frames stay as
@@ -35,7 +35,9 @@ they are ([Ovis Mux v1](relay.md#ovis-mux-v1)).
   `ovis approve` work as before. This is optional, never a gate: an account sign-in still opens every
   PC with no approval.
 - **Disconnect is the one control.** Disconnecting a device in Manage account retires its key at the service. The
-  app asks the PCs it can reach to read the account again. Each PC closes the key's sessions
+  app uses existing PC connections to ask those PCs to read the account again. From My PCs or a PC
+  page, in the hosted app or a phone app, it also tries short-lived connections to other account
+  PCs it can open automatically, including PCs folded in the sidebar. Each PC closes the key's sessions
   (`auth_revoked`) when its own snapshot shows the removal. An online PC the app cannot reach
   checks every five minutes; an offline PC checks when it comes back. Independent pairings stay.
   A device may disconnect any other device of the account, older or newer.
@@ -70,17 +72,23 @@ A PC joins the account with one press of **Add this PC to my account** on its ow
 page is signed in to the account. The PC proves its relay key to the account service, the service
 lists it, and the account's devices open it from then on. From a terminal, `ovis add` does the same.
 
+**Add to this PC** next to another PC of the account in the sidebar lets this PC open that one, and
+the sidebar's automatic add takes the same path. This PC makes a key for it, its page posts an
+admission for that key under the account's sign-in, and this PC proves its own relay identity to the
+other PC (`pair-intent-pc-vouched` with `pair-pc-proof`). The other PC lets it in with nothing to
+approve, as it lets in a device of the account, once it has an eligible driving member of the account,
+the admission is fresh, and the account still lists the other PC itself. The admission and the proof
+stand in for an approval: no device is asked. The source PC's name on that row is the one it gives
+itself. It joins as a device that only watches ([remote-pcs.md](remote-pcs.md)) and stays the
+account's: it goes when the account stops listing that PC or its link to the account is cleared (a move
+to another account carries it along, as it carries the PC's other rows), and Revoke, Revoke all and a removed key there
+keep it out as they keep out any device.
+
 ### Adding a PC over SSH
 
 A PC that's already in the account can add another over SSH (**PCs & devices → Add a connection →
 SSH**). The new PC is set up over SSH, then takes its admission into this PC's account
 (`POST /api/account/ssh-add`). The account comes from this PC's own binding, never from the request.
-
-### PC invites
-
-`ovis join` still redeems an invite line (`ovis-join:1:`, [shared/pc-invite.ts](../shared/pc-invite.ts))
-made through `POST /v1/pc-invites`. An invite works once, for 15 minutes. No Ovis app makes one any
-more: a new PC is added with one press or `ovis add`.
 
 ## Pairing without an account
 
@@ -125,7 +133,7 @@ relay too. Mutations need the app's mutation guard. Routes marked "own window" a
 
 | route | what it does |
 |---|---|
-| `GET /api/account/status` | `{ "account", "members", … }`: the account this PC is in (`null` for none), and `mailbox` (`last_pull_at`, `error`). `?fresh=1` pulls the mailbox first. Disconnect adds `reason=disconnect`: nearby hints share a later read and may wait up to four seconds for its slot. Enrollment does not wait for that slot. `waiting_for_add` is true while this PC's own window or CLI waits for an Add |
+| `GET /api/account/status` | `{ "account", "members", … }`: the account this PC is in (`null` for none), and `mailbox` (`last_pull_at`, `error`). `?fresh=1` pulls the mailbox first. Disconnect adds `reason=disconnect`: nearby hints share a later read and may wait up to four seconds for its slot. Enrollment does not wait for that slot. A PC passes this read on to a PC it holds at `GET /api/machines/<id>/account/status`, never for a device that only watches, and with `fresh=1` only beside `reason=disconnect` (it drops `fresh` otherwise): that is how a Disconnect in the desktop app reaches its other PCs at once. `waiting_for_add` is true while this PC's own window or CLI waits for an Add |
 | `POST /api/account/one-press` | own window. `{ "account" }`: takes the account service's admission of this PC into `account` (one press, `ovis add`) |
 | `POST /api/account/ssh-add` | own window. `{ "job_id", "server_id" }`: has the PC reached over SSH take its admission into this PC's account |
 | `POST /api/account/pc-proof` | own window. `{}` → `{ "server_id", "challenge_id", "proof" }`: a fresh proof sent with `PUT /v1/pcs/{server_id}`; it lapses after a minute |
@@ -138,7 +146,7 @@ relay too. Mutations need the app's mutation guard. Routes marked "own window" a
 | `POST /api/account/enroll` | `{ "account", "records" }`: a linked account device hands over signed records in order, at most 512 |
 
 The PC's own device list stays under `/api/devices` (pairing, **Revoke**, **Revoke all**) in
-[`server/devices.ts`](../server/devices.ts).
+[`apps/host/services/access/devices.ts`](../apps/host/services/access/devices.ts).
 
 ## Account service API
 
@@ -200,7 +208,7 @@ service no longer rings when a device signs in.
 The app keeps, per account, a record of the PCs it has opened: by PC relay key, with `since`, `last`
 and `how` (`paired`, `added`, `ssh`, `window` or `none`). It lives in the browser's storage under
 `ovis:seen-pcs:<account>` (the newest 256 PCs) and survives sign-out. The code is
-[`src/lib/account/seenPcs.ts`](../src/lib/account/seenPcs.ts). This history is for display: deleting it
+[`apps/web/src/lib/account/seenPcs.ts`](../apps/web/src/lib/account/seenPcs.ts). This history is for display: deleting it
 does not make an account key new to a PC.
 
 ### What decides how a PC opens
@@ -238,7 +246,6 @@ key's rule.
 
 ## Code
 
-- [`shared/account-records.ts`](../shared/account-records.ts): record types, signing and verification.
-- [`shared/account-service-fake.ts`](../shared/account-service-fake.ts): the account service in memory,
+- [`packages/crypto/account-records.ts`](../packages/crypto/account-records.ts): record types, signing and verification.
+- [`packages/mux/account-service-fake.ts`](../packages/mux/account-service-fake.ts): the account service in memory,
   for tests.
-- [`shared/pc-invite.ts`](../shared/pc-invite.ts): a PC invite's join line.

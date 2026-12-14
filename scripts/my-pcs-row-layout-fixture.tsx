@@ -5,16 +5,16 @@
  */
 import React from "react";
 import { createRoot } from "react-dom/client";
-import "../src/fonts/fonts.css";
-import "../src/styles.css";
+import "../apps/web/src/fonts/fonts.css";
+import "../apps/web/src/styles.css";
 // the shell's own sheet first, then what its screens bring, as the hosted page loads them
-import "../src/components/RelayShell.tsx";
-import { AccountlessRelayPanel, AddPcTabs, MyPcs, type CodeWays } from "../src/components/ConnectStart.tsx";
-import { keepOpenFailure } from "../src/lib/relay/keptPcFacts.ts";
-import type { PcStatus } from "../src/lib/relay/pcStatus.ts";
-import { REMOVED_PCS_KEY } from "../src/lib/relay/removedPcs.ts";
-import { SettingsProvider } from "../src/lib/settings.ts";
-import { useMediaQuery } from "../src/lib/useMediaQuery.ts";
+import "../apps/web/src/components/RelayShell.tsx";
+import { AccountlessRelayPanel, AddPcTabs, MyPcs, type CodeWays } from "../apps/web/src/components/ConnectStart.tsx";
+import { keepOpenFailure } from "../apps/web/src/lib/relay/keptPcFacts.ts";
+import type { PcStatus } from "../apps/web/src/lib/relay/pcStatus.ts";
+import { REMOVED_PCS_KEY } from "../apps/web/src/lib/relay/removedPcs.ts";
+import { SettingsProvider } from "../apps/web/src/lib/settings.ts";
+import { useMediaQuery } from "../apps/web/src/lib/useMediaQuery.ts";
 
 const noop = (): void => {};
 const id = (head: string): string => head.padEnd(32, "0");

@@ -11,8 +11,8 @@ writeFileSync(join(app, "index.html"), "<p>app</p>");
 writeFileSync(join(app, "assets", "a b.js"), "a();");
 writeFileSync(join(root, "secret.txt"), "outside");
 const servers: ReturnType<typeof Bun.serve>[] = [];
-afterAll(() => {
-  for (const server of servers) server.stop(true);
+afterAll(async () => {
+  for (const server of servers) await server.stop(true);
   rmSync(root, { recursive: true, force: true });
 });
 

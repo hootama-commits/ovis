@@ -3,7 +3,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { atDay, COUNTER_SHARES, COUNTS_BUCKETS, COUNTS_INSTALLS, COUNTS_PER_INSTALL, COUNTS_SHOWN, SWITCH_DAYS_BY_VERSION, SWITCHES_BY_AGENT, counterShares, html, QUERIES, table } from "./telemetry-report.ts";
+import { atDay, COUNTER_SHARES, COUNTS_BUCKETS, COUNTS_INSTALLS, COUNTS_PER_INSTALL, COUNTS_SHOWN, RUNTIME_SHARE, SWITCH_DAYS_BY_VERSION, SWITCHES_BY_AGENT, counterShares, html, QUERIES, table } from "./telemetry-report.ts";
 
 /** scripts/telemetry-report.ts with a stand-in bunx on a private PATH: no wrangler, no D1. */
 const SCRIPT = join(import.meta.dir, "telemetry-report.ts");
@@ -38,7 +38,7 @@ describe("telemetry report tables", () => {
 describe("telemetry report queries", () => {
   it("count each screen and way in once per install over 30 days, and add up each day's answers and alerts", () => {
     const db = new Database(":memory:");
-    db.exec(readFileSync(join(import.meta.dir, "..", "telemetry", "schema.sql"), "utf8"));
+    db.exec(readFileSync(join(import.meta.dir, "../apps/telemetry/schema.sql"), "utf8"));
     const today = db.query<{ day: string }, []>("SELECT date('now') AS day").get()!.day;
     const day = (back: number) => db.query<{ day: string }, [string, string]>("SELECT date(?, ?) AS day").get(today, `-${back} days`)!.day;
     const insert = db.prepare("INSERT INTO active (day, install_id, version, os, arch, install_method, country, harnesses, usage) VALUES (?, ?, '0.4.20', 'linux', 'x64', 'source', 'KR', '[]', ?)");
@@ -59,12 +59,34 @@ describe("telemetry report queries", () => {
     ]);
     db.close();
   });
+
+  it("count each day's installs per terminal runtime over 28 days, with each one's share of that day", () => {
+    const db = new Database(":memory:");
+    db.exec(readFileSync(join(import.meta.dir, "../apps/telemetry/schema.sql"), "utf8"));
+    const today = db.query<{ day: string }, []>("SELECT date('now') AS day").get()!.day;
+    const day = (back: number) => db.query<{ day: string }, [string, string]>("SELECT date(?, ?) AS day").get(today, `-${back} days`)!.day;
+    const insert = db.prepare("INSERT INTO active (day, install_id, version, os, arch, install_method, harnesses, runtime) VALUES (?, ?, '0.5.16', 'linux', 'x64', 'managed', '[]', ?)");
+    insert.run(day(0), "a", "herdr");
+    insert.run(day(0), "b", "herdr-core");
+    insert.run(day(0), "c", "herdr-core");
+    insert.run(day(0), "d", null);
+    insert.run(day(27), "a", "herdr");
+    insert.run(day(28), "a", "herdr-core");
+    const rows = db.query(QUERIES.find((query) => query.title === RUNTIME_SHARE)!.sql).all();
+    expect(rows).toEqual([
+      { day: day(27), runtime: "herdr", installs: 1, percent: 100 },
+      { day: day(0), runtime: "herdr", installs: 1, percent: 25 },
+      { day: day(0), runtime: "herdr-core", installs: 2, percent: 50 },
+      { day: day(0), runtime: "not told", installs: 1, percent: 25 },
+    ]);
+    db.close();
+  });
 });
 
 describe("telemetry report: button counts", () => {
   it("count per width over the last 7 finished days, by kind of agent and by version, from stored rows", () => {
     const db = new Database(":memory:");
-    db.exec(readFileSync(join(import.meta.dir, "..", "telemetry", "schema.sql"), "utf8"));
+    db.exec(readFileSync(join(import.meta.dir, "../apps/telemetry/schema.sql"), "utf8"));
     const today = db.query<{ day: string }, []>("SELECT date('now') AS day").get()!.day;
     const day = (back: number) => db.query<{ day: string }, [string, string]>("SELECT date(?, ?) AS day").get(today, `-${back} days`)!.day;
     const counts = db.prepare("INSERT INTO counts (day, install_id, version, narrow, wide) VALUES (?, ?, ?, ?, ?)");
@@ -117,7 +139,7 @@ describe("telemetry report: button counts", () => {
 
   it("counts an install as running an agent when its counts name it, though its visit named none yet", () => {
     const db = new Database(":memory:");
-    db.exec(readFileSync(join(import.meta.dir, "..", "telemetry", "schema.sql"), "utf8"));
+    db.exec(readFileSync(join(import.meta.dir, "../apps/telemetry/schema.sql"), "utf8"));
     const today = db.query<{ day: string }, []>("SELECT date('now') AS day").get()!.day;
     const day = db.query<{ day: string }, [string, string]>("SELECT date(?, ?) AS day").get(today, "-1 days")!.day;
     const counts = db.prepare("INSERT INTO counts (day, install_id, version, narrow, wide) VALUES (?, ?, '0.5.6', NULL, ?)");
@@ -167,11 +189,12 @@ describe.skipIf(process.platform === "win32")("telemetry report", () => {
       ...["Installs per kind of screen, the last 30 days", "Installs per way in, the last 30 days", "Prompt answers and pane alerts per day"].map((title) => QUERIES.find((query) => query.title === title)!.sql),
       "SELECT country, COUNT(*) FROM (SELECT (SELECT country FROM events WHERE install_id = e.install_id AND country IS NOT NULL ORDER BY rowid DESC LIMIT 1) AS country FROM events e GROUP BY install_id) GROUP BY country ORDER BY 2 DESC;",
       "SELECT day, country, COUNT(*) FROM active WHERE day >= date('now', '-27 days') GROUP BY day, country ORDER BY day, country;",
+      QUERIES.find((query) => query.title === RUNTIME_SHARE)!.sql,
       ...[COUNTS_INSTALLS, COUNTS_BUCKETS, COUNTS_SHOWN, COUNTS_PER_INSTALL, SWITCHES_BY_AGENT, SWITCH_DAYS_BY_VERSION].map((title) => QUERIES.find((query) => query.title === title)!.sql),
     ]);
-    expect(QUERIES).toHaveLength(16);
-    // from telemetry/, where wrangler finds wrangler.toml and the database's id
-    const telemetry = join(import.meta.dir, "..", "telemetry");
+    expect(QUERIES).toHaveLength(17);
+    // from apps/telemetry/, where wrangler finds wrangler.toml and the database's id
+    const telemetry = join(import.meta.dir, "../apps/telemetry");
     expect(new Set(result.dirs)).toEqual(new Set([telemetry]));
     expect(existsSync(join(telemetry, "wrangler.toml"))).toBe(true);
     for (const call of result.calls) expect(call).toStartWith("wrangler d1 execute herdr-web-ui-telemetry --remote --json --command ");
@@ -188,6 +211,7 @@ describe.skipIf(process.platform === "win32")("telemetry report", () => {
       "Prompt answers and pane alerts per day",
       "Installs per country (last country seen)",
       "Daily active installs per country, the last 28 days",
+      RUNTIME_SHARE,
       ...[COUNTS_INSTALLS, COUNTS_BUCKETS, COUNTS_SHOWN, SWITCHES_BY_AGENT, SWITCH_DAYS_BY_VERSION],
       COUNTER_SHARES,
     ]);
@@ -200,7 +224,7 @@ describe.skipIf(process.platform === "win32")("telemetry report", () => {
     const result = await run(false, undefined, ["--html", scratchPage]);
     expect(result.exitCode).toBe(0);
     const page = readFileSync(scratchPage, "utf8");
-    expect([...page.matchAll(/<h2>/g)]).toHaveLength(16);
+    expect([...page.matchAll(/<h2>/g)]).toHaveLength(17);
     expect(page).toContain(`<h2>${COUNTER_SHARES}</h2>`);
   });
 

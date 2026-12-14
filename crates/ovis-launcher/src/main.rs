@@ -1,6 +1,6 @@
-//! The Ovis launcher: the one process `plugin start` leaves running beside the server (server/index.ts).
+//! The Ovis launcher: the one process `plugin start` leaves running beside the server (apps/host/index.ts).
 //!
-//! It asks the server's own `launch-plan` entry what to run (server/launch-plan.ts: the active release, the
+//! It asks the server's own `launch-plan` entry what to run (apps/host/launch-plan.ts: the active release, the
 //! state folders, the environment), holds the checkout's lock, starts the server, waits until that exact
 //! server answers, and then keeps it running: it restarts it after a crash (with backoff), on a runtime
 //! switch, and on an update the server built or downloaded (`activate`: start the new release, roll back to the
@@ -9,7 +9,7 @@
 //! so nothing else stays resident.
 //!
 //! The server talks to it over a loopback TCP connection the launcher opens for each start
-//! (OVIS_LAUNCHER_CHANNEL, OVIS_LAUNCHER_TOKEN; server/launcher-channel.ts): one JSON object per line,
+//! (OVIS_LAUNCHER_CHANNEL, OVIS_LAUNCHER_TOKEN; apps/host/platform/launcher-channel.ts): one JSON object per line,
 //! the same messages on every OS.
 
 use serde_json::{json, Value};
@@ -25,12 +25,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "Usage: ovis-launcher PLAN-COMMAND [ARGS...]   (the server's launch-plan entry: `bun <root>/server/launch-plan.ts` or `<root>/ovis-server launch-plan`)";
+const USAGE: &str = "Usage: ovis-launcher PLAN-COMMAND [ARGS...]   (the server's launch-plan entry: `bun <root>/apps/host/launch-plan.ts` or `<root>/ovis-server launch-plan`)";
 /// What OVIS_LAUNCHER_PROTOCOL tells the server: a server of a later release keeps speaking this one to an older launcher.
-/// 2: runs an installed binary's release (the plan's `binary`) and points its link at it (server/binary-updates.ts).
+/// 2: runs an installed binary's release (the plan's `binary`) and points its link at it (apps/host/services/updates/binary-updates.ts).
 const PROTOCOL: &str = "2";
 const READY_WITHIN: Duration = Duration::from_secs(20);
-/// The server drains for up to 2 s before it exits (server/index.ts); past this it is killed.
+/// The server drains for up to 2 s before it exits (apps/host/index.ts); past this it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(6);
 const PLAN_WITHIN: Duration = Duration::from_secs(120);
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
@@ -70,19 +70,25 @@ struct Binary {
 impl Binary {
     /// A release folder of `releases` (not one an install is still staging, `.stage-*`) that holds the server binary.
     fn holds(&self, directory: &Path) -> bool {
-        let named = directory.file_name().and_then(|name| name.to_str()).is_some_and(|name| !name.starts_with('.'));
+        let named = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| !name.starts_with('.'));
         if !named || !plain(directory) {
             return false;
         }
         match (directory.canonicalize(), self.releases.canonicalize()) {
-            (Ok(real), Ok(releases)) => real.parent() == Some(releases.as_path()) && real.join(&self.name).is_file(),
+            (Ok(real), Ok(releases)) => {
+                real.parent() == Some(releases.as_path()) && real.join(&self.name).is_file()
+            }
             _ => false,
         }
     }
 
     /// What the link names for `directory`: `releases/<name>`, relative, as the installers write it (install.sh reads it so).
     fn target(&self, directory: &Path) -> PathBuf {
-        PathBuf::from(self.releases.file_name().unwrap_or_default()).join(directory.file_name().unwrap_or_default())
+        PathBuf::from(self.releases.file_name().unwrap_or_default())
+            .join(directory.file_name().unwrap_or_default())
     }
 }
 
@@ -101,22 +107,43 @@ struct Plan {
 }
 
 fn text(value: &Value, key: &str) -> Result<String, String> {
-    value.get(key).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| format!("the launch plan has no {key}"))
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("the launch plan has no {key}"))
 }
 
 fn release_of(value: &Value, key: &str) -> Result<Release, String> {
-    let release = value.get(key).ok_or_else(|| format!("the launch plan has no {key}"))?;
-    Ok(Release { directory: PathBuf::from(text(release, "directory")?), revision: text(release, "revision")? })
+    let release = value
+        .get(key)
+        .ok_or_else(|| format!("the launch plan has no {key}"))?;
+    Ok(Release {
+        directory: PathBuf::from(text(release, "directory")?),
+        revision: text(release, "revision")?,
+    })
 }
 
 fn parse_plan(output: &[u8]) -> Result<Plan, String> {
     // the plan is the last line the entry prints: anything a module logs before it is not the plan
-    let line = String::from_utf8_lossy(output).lines().rev().find(|line| !line.trim().is_empty()).map(str::to_owned).ok_or("the launch plan printed nothing")?;
-    let value: Value = serde_json::from_str(&line).map_err(|error| format!("the launch plan is not JSON: {error}"))?;
+    let line = String::from_utf8_lossy(output)
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or("the launch plan printed nothing")?;
+    let value: Value = serde_json::from_str(&line)
+        .map_err(|error| format!("the launch plan is not JSON: {error}"))?;
     let argv: Vec<String> = value
         .get("argv")
         .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
     if argv.is_empty() {
         return Err("the launch plan names no server command".into());
@@ -124,7 +151,14 @@ fn parse_plan(output: &[u8]) -> Result<Plan, String> {
     let env = value
         .get("env")
         .and_then(Value::as_object)
-        .map(|items| items.iter().filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_owned()))).collect())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_owned()))
+                })
+                .collect()
+        })
         .unwrap_or_default();
     let binary = match value.get("binary") {
         Some(binary) if binary.is_object() => {
@@ -132,7 +166,11 @@ fn parse_plan(output: &[u8]) -> Result<Plan, String> {
             if Path::new(&name).file_name().and_then(|file| file.to_str()) != Some(name.as_str()) {
                 return Err("the launch plan's binary name is not a file name".into());
             }
-            Some(Binary { link: PathBuf::from(text(binary, "link")?), releases: PathBuf::from(text(binary, "releases")?), name })
+            Some(Binary {
+                link: PathBuf::from(text(binary, "link")?),
+                releases: PathBuf::from(text(binary, "releases")?),
+                name,
+            })
         }
         _ => None,
     };
@@ -151,26 +189,44 @@ fn parse_plan(output: &[u8]) -> Result<Plan, String> {
 
 fn random_hex(bytes: usize) -> String {
     let mut buffer = vec![0u8; bytes];
-    getrandom::getrandom(&mut buffer).unwrap_or_else(|error| fail(&format!("no randomness from the OS: {error}")));
+    getrandom::getrandom(&mut buffer)
+        .unwrap_or_else(|error| fail(&format!("no randomness from the OS: {error}")));
     buffer.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn same_secret(left: &str, right: &str) -> bool {
-    left.len() == right.len() && left.bytes().zip(right.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    left.len() == right.len()
+        && left
+            .bytes()
+            .zip(right.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
 }
 
 fn is_revision(value: &str) -> bool {
-    (40..=64).contains(&value.len()) && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    (40..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// An absolute path with no `.` or `..` in it.
 fn plain(directory: &Path) -> bool {
-    directory.is_absolute() && !directory.components().any(|part| matches!(part, std::path::Component::ParentDir | std::path::Component::CurDir))
+    directory.is_absolute()
+        && !directory.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
 }
 
-/// A release the server's updater built: `<state dir>/release-*`, nothing else (server/update-state.ts releaseIn).
+/// A release the server's updater built: `<state dir>/release-*`, nothing else (apps/host/platform/update-state.ts releaseIn).
 fn release_in(state_dir: &Path, directory: &Path) -> bool {
-    let named = directory.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("release-"));
+    let named = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("release-"));
     if !named || !plain(directory) {
         return false;
     }
@@ -216,7 +272,13 @@ enum Event {
 }
 
 /// Accepts the one connection of the server started as `generation`: the first line must carry its token.
-fn accept_channel(generation: u64, listener: TcpListener, token: String, closed: Arc<AtomicBool>, events: Sender<Event>) {
+fn accept_channel(
+    generation: u64,
+    listener: TcpListener,
+    token: String,
+    closed: Arc<AtomicBool>,
+    events: Sender<Event>,
+) {
     let _ = listener.set_nonblocking(true);
     while !closed.load(Ordering::SeqCst) {
         let stream = match listener.accept() {
@@ -228,24 +290,36 @@ fn accept_channel(generation: u64, listener: TcpListener, token: String, closed:
             }
         };
         let _ = stream.set_nonblocking(false);
-        let Ok(reading) = stream.try_clone() else { continue };
+        let Ok(reading) = stream.try_clone() else {
+            continue;
+        };
         // on the handle that reads: on Windows a cloned socket keeps a timeout of its own, and one left there ends this
         // channel after any quiet spell longer than the hello's, every message after it (a runtime switch, an update) lost
         let _ = reading.set_read_timeout(Some(HELLO_WITHIN));
         let mut reader = BufReader::new(reading);
         let mut hello = String::new();
-        if (&mut reader).take(LINE_LIMIT).read_line(&mut hello).is_err() {
+        if (&mut reader)
+            .take(LINE_LIMIT)
+            .read_line(&mut hello)
+            .is_err()
+        {
             continue;
         }
         let told = serde_json::from_str::<Value>(&hello).ok();
         let token_ok = told.as_ref().is_some_and(|value| {
-            value.get("type").and_then(Value::as_str) == Some("hello") && value.get("token").and_then(Value::as_str).is_some_and(|told| same_secret(told, &token))
+            value.get("type").and_then(Value::as_str) == Some("hello")
+                && value
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|told| same_secret(told, &token))
         });
         if !token_ok {
             continue;
         }
         let _ = reader.get_ref().set_read_timeout(None);
-        let Ok(writing) = stream.try_clone() else { continue };
+        let Ok(writing) = stream.try_clone() else {
+            continue;
+        };
         if events.send(Event::Connected(generation, writing)).is_err() {
             return;
         }
@@ -263,7 +337,7 @@ fn accept_channel(generation: u64, listener: TcpListener, token: String, closed:
                 }
             }
         }
-        // a server whose channel closed stops by itself (server/launcher-channel.ts); its exit is what counts
+        // a server whose channel closed stops by itself (apps/host/platform/launcher-channel.ts); its exit is what counts
         return;
     }
 }
@@ -278,7 +352,10 @@ struct Bridge {
 impl Bridge {
     fn send(&mut self, message: &Value) -> bool {
         match self.channel.as_mut() {
-            Some(channel) => channel.write_all(format!("{message}\n").as_bytes()).and_then(|_| channel.flush()).is_ok(),
+            Some(channel) => channel
+                .write_all(format!("{message}\n").as_bytes())
+                .and_then(|_| channel.flush())
+                .is_ok(),
             None => false,
         }
     }
@@ -293,8 +370,14 @@ fn get(probe: &str, path: &str) -> Option<(u16, Value)> {
     let address = probe.to_socket_addrs().ok()?.next()?;
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
-    stream.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
-    write!(stream, "GET {path} HTTP/1.0\r\nHost: {probe}\r\nConnection: close\r\n\r\n").ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .ok()?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.0\r\nHost: {probe}\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
     let mut response = Vec::new();
     stream.take(LINE_LIMIT).read_to_end(&mut response).ok()?;
     let response = String::from_utf8_lossy(&response);
@@ -304,11 +387,13 @@ fn get(probe: &str, path: &str) -> Option<(u16, Value)> {
 }
 
 fn boot_of(body: &Value) -> Option<&str> {
-    body.get("web_ui").and_then(|ui| ui.get("boot_id")).and_then(Value::as_str)
+    body.get("web_ui")
+        .and_then(|ui| ui.get("boot_id"))
+        .and_then(Value::as_str)
 }
 
 /// Whether herdr may be listening on its socket: only a missing socket, or one that refuses, says no
-/// (server/herdr/client.ts herdrMayListen); a connect that does not settle within a second says yes.
+/// (apps/host/herdr/client.ts herdrMayListen); a connect that does not settle within a second says yes.
 fn herdr_may_listen(address: &str) -> bool {
     let address = address.to_owned();
     let (sender, answer) = mpsc::channel();
@@ -320,7 +405,9 @@ fn herdr_may_listen(address: &str) -> bool {
 
 /// Only this exact server's answers count: another program may hold the port, and an older server of ours too.
 fn ready(plan: &Plan, boot: &str) -> bool {
-    let Some((200, own)) = get(&plan.probe, "/api/health?scope=bridge") else { return false };
+    let Some((200, own)) = get(&plan.probe, "/api/health?scope=bridge") else {
+        return false;
+    };
     if boot_of(&own) != Some(boot) {
         return false;
     }
@@ -366,8 +453,12 @@ impl Launcher {
         let generation = self.generation;
         let boot = random_hex(16);
         let token = random_hex(32);
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| format!("no channel for the server: {error}"))?;
-        let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|error| format!("no channel for the server: {error}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
         // an installed binary's release runs its own server binary; a checkout's runs the plan's command in its folder
         let program = match &self.plan.binary {
             Some(binary) => release.directory.join(&binary.name),
@@ -389,19 +480,26 @@ impl Launcher {
             Some(notice) => command.env("OVIS_UPDATE_NOTICE", notice),
             None => command.env_remove("OVIS_UPDATE_NOTICE"),
         };
-        // an installed binary's server keeps the release a rollback would run when it downloads another (server/binary-updates.ts)
+        // an installed binary's server keeps the release a rollback would run when it downloads another (apps/host/services/updates/binary-updates.ts)
         match self.trial.as_ref().filter(|_| self.plan.binary.is_some()) {
             Some(trial) => command.env("OVIS_ROLLBACK_RELEASE", &trial.previous.directory),
             None => command.env_remove("OVIS_ROLLBACK_RELEASE"),
         };
         platform::no_window(&mut command);
-        let child = command.spawn().map_err(|error| format!("the server did not start: {error}"))?;
+        let child = command
+            .spawn()
+            .map_err(|error| format!("the server did not start: {error}"))?;
         let closed = Arc::new(AtomicBool::new(false));
         {
             let (closed, events) = (closed.clone(), self.sender.clone());
             thread::spawn(move || accept_channel(generation, listener, token, closed, events));
         }
-        let mut bridge = Bridge { generation, child, channel: None, closed };
+        let mut bridge = Bridge {
+            generation,
+            child,
+            channel: None,
+            closed,
+        };
         let deadline = Instant::now() + READY_WITHIN;
         while Instant::now() < deadline && !stopping() {
             if bridge.exited().is_some() {
@@ -413,21 +511,35 @@ impl Launcher {
             }
         }
         self.stop(&mut bridge);
-        Err(if stopping() { "Ovis is stopping".into() } else { "The new bridge failed its startup health check.".into() })
+        Err(if stopping() {
+            "Ovis is stopping".into()
+        } else {
+            "The new bridge failed its startup health check.".into()
+        })
     }
 
     /// Waits up to `wait` for what the servers say: the connection of `starting`, and messages, kept for later.
     fn collect(&mut self, mut starting: Option<&mut Bridge>, wait: Duration) {
         let mut first = true;
         loop {
-            let event = if first { self.events.recv_timeout(wait) } else { self.events.try_recv().map_err(|_| RecvTimeoutError::Timeout) };
+            let event = if first {
+                self.events.recv_timeout(wait)
+            } else {
+                self.events
+                    .try_recv()
+                    .map_err(|_| RecvTimeoutError::Timeout)
+            };
             first = false;
             match event {
                 Ok(Event::Connected(generation, stream)) => match starting.as_deref_mut() {
-                    Some(bridge) if bridge.generation == generation => bridge.channel = Some(stream),
+                    Some(bridge) if bridge.generation == generation => {
+                        bridge.channel = Some(stream)
+                    }
                     _ => {}
                 },
-                Ok(Event::Message(generation, value)) => self.pending.push_back((generation, value)),
+                Ok(Event::Message(generation, value)) => {
+                    self.pending.push_back((generation, value))
+                }
                 Err(_) => return,
             }
         }
@@ -455,7 +567,12 @@ impl Launcher {
         match &self.plan.binary {
             Some(binary) => {
                 let mut command = self.plan_command.clone();
-                command[0] = self.active.directory.join(&binary.name).to_string_lossy().into_owned();
+                command[0] = self
+                    .active
+                    .directory
+                    .join(&binary.name)
+                    .to_string_lossy()
+                    .into_owned();
                 run_plan(&command, extra)
             }
             None => run_plan(&self.plan_command, extra),
@@ -463,7 +580,10 @@ impl Launcher {
     }
 
     fn take_message(&mut self, generation: u64) -> Option<Value> {
-        let at = self.pending.iter().position(|(from, _)| *from == generation)?;
+        let at = self
+            .pending
+            .iter()
+            .position(|(from, _)| *from == generation)?;
         self.pending.remove(at).map(|(_, value)| value)
     }
 
@@ -478,7 +598,13 @@ impl Launcher {
                 let _ = fs::remove_file(self.plan.state_dir.join("current.json"));
                 self.active = self.plan.source.clone();
                 let source = self.active.clone();
-                Some(self.start(&source).unwrap_or_else(|error| if stopping() { exit(0) } else { fail(&error) }))
+                Some(self.start(&source).unwrap_or_else(|error| {
+                    if stopping() {
+                        exit(0)
+                    } else {
+                        fail(&error)
+                    }
+                }))
             }
         };
         let mut retry_at: Option<Instant> = None;
@@ -517,7 +643,9 @@ impl Launcher {
                 };
             }
             self.collect(None, TICK);
-            let Some(generation) = current.as_ref().map(|bridge| bridge.generation) else { continue };
+            let Some(generation) = current.as_ref().map(|bridge| bridge.generation) else {
+                continue;
+            };
             // messages of a server no longer running are dropped: the one now running started on the saved choices
             self.pending.retain(|(from, _)| *from >= generation);
             while let Some(message) = self.take_message(generation) {
@@ -551,7 +679,10 @@ impl Launcher {
         if let Err(error) = self.put_back(&trial.before) {
             notice.push_str(&format!(" What records it could not be put back ({error}), so the next start may run the update again."));
         }
-        if let Err(error) = write_private(&self.plan.state_dir.join("failed.json"), &json!({ "revision": failed.revision }).to_string()) {
+        if let Err(error) = write_private(
+            &self.plan.state_dir.join("failed.json"),
+            &json!({ "revision": failed.revision }).to_string(),
+        ) {
             notice.push_str(&format!(" failed.json could not be written ({error}), so an automatic update may install it again."));
         }
         eprintln!("{notice}");
@@ -571,7 +702,9 @@ impl Launcher {
     fn record_now(&self) -> Record {
         match &self.plan.binary {
             Some(binary) => Record::Link(fs::read_link(&binary.link).ok()),
-            None => Record::Current(fs::read_to_string(self.plan.state_dir.join("current.json")).ok()),
+            None => {
+                Record::Current(fs::read_to_string(self.plan.state_dir.join("current.json")).ok())
+            }
         }
     }
 
@@ -583,36 +716,64 @@ impl Launcher {
             Some(binary) => {
                 let unmoved = matches!(before, Record::Link(Some(target)) if fs::read_link(&binary.link).ok().as_ref() == Some(target));
                 if !unmoved || !binary.holds(&next.directory) {
-                    return Err(format!("{} was changed by another install while the update started.", binary.link.display()));
+                    return Err(format!(
+                        "{} was changed by another install while the update started.",
+                        binary.link.display()
+                    ));
                 }
-                platform::point_link(&binary.link, &binary.target(&next.directory)).map_err(|error| format!("{} could not be pointed at the update ({error}).", binary.link.display()))
+                platform::point_link(&binary.link, &binary.target(&next.directory)).map_err(
+                    |error| {
+                        format!(
+                            "{} could not be pointed at the update ({error}).",
+                            binary.link.display()
+                        )
+                    },
+                )
             }
-            None => write_private(&self.plan.state_dir.join("current.json"), &record.to_string()).map_err(|error| format!("current.json could not be written ({error}).")),
+            None => write_private(
+                &self.plan.state_dir.join("current.json"),
+                &record.to_string(),
+            )
+            .map_err(|error| format!("current.json could not be written ({error}).")),
         }
     }
 
     fn put_back(&self, before: &Record) -> io::Result<()> {
         match (before, &self.plan.binary) {
-            (Record::Link(Some(target)), Some(binary)) => platform::point_link(&binary.link, target),
+            (Record::Link(Some(target)), Some(binary)) => {
+                platform::point_link(&binary.link, target)
+            }
             (Record::Link(_), _) => Ok(()),
-            (Record::Current(Some(text)), _) => write_private(&self.plan.state_dir.join("current.json"), text),
-            (Record::Current(None), _) => match fs::remove_file(self.plan.state_dir.join("current.json")) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
-            },
+            (Record::Current(Some(text)), _) => {
+                write_private(&self.plan.state_dir.join("current.json"), text)
+            }
+            (Record::Current(None), _) => {
+                match fs::remove_file(self.plan.state_dir.join("current.json")) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                    _ => Ok(()),
+                }
+            }
         }
     }
 
     /// Notes a crash and says when to start again, or gives up past CRASH_LIMIT within CRASH_WINDOW.
     fn crashed(&mut self) -> Instant {
         let now = Instant::now();
-        self.crashes.retain(|at| now.duration_since(*at) < CRASH_WINDOW);
+        self.crashes
+            .retain(|at| now.duration_since(*at) < CRASH_WINDOW);
         self.crashes.push(now);
         if self.crashes.len() > CRASH_LIMIT {
-            fail(&format!("The server stopped {} times within {} minutes; not starting it again.", self.crashes.len(), CRASH_WINDOW.as_secs() / 60));
+            fail(&format!(
+                "The server stopped {} times within {} minutes; not starting it again.",
+                self.crashes.len(),
+                CRASH_WINDOW.as_secs() / 60
+            ));
         }
         let delay = backoff(self.crashes.len());
-        eprintln!("ovis-launcher: starting the server again in {} s", delay.as_secs());
+        eprintln!(
+            "ovis-launcher: starting the server again in {} s",
+            delay.as_secs()
+        );
         now + delay
     }
 
@@ -623,7 +784,11 @@ impl Launcher {
                 None => Some(bridge),
             },
             Some("activate") => match self.checked_release(message.get("release")) {
-                Ok(next) => Some(self.activate(bridge, next, message.get("release").cloned().unwrap_or(Value::Null))),
+                Ok(next) => Some(self.activate(
+                    bridge,
+                    next,
+                    message.get("release").cloned().unwrap_or(Value::Null),
+                )),
                 Err(error) => {
                     eprintln!("Update not activated: {error}");
                     bridge.send(&json!({ "type": "activate-refused", "error": error }));
@@ -649,15 +814,27 @@ impl Launcher {
                     fail(&error);
                 }
                 eprintln!("The bridge failed to start on the chosen runtime ({error}); going back to the previous one.");
-                self.start(&active).unwrap_or_else(|error| if stopping() { exit(0) } else { fail(&error) })
+                self.start(&active)
+                    .unwrap_or_else(|error| if stopping() { exit(0) } else { fail(&error) })
             }
         }
     }
 
     fn checked_release(&self, release: Option<&Value>) -> Result<Release, String> {
-        let release = release.filter(|value| value.is_object()).ok_or("no release")?;
-        let directory = PathBuf::from(release.get("directory").and_then(Value::as_str).ok_or("the release names no directory")?);
-        let revision = release.get("revision").and_then(Value::as_str).ok_or("the release names no revision")?.to_owned();
+        let release = release
+            .filter(|value| value.is_object())
+            .ok_or("no release")?;
+        let directory = PathBuf::from(
+            release
+                .get("directory")
+                .and_then(Value::as_str)
+                .ok_or("the release names no directory")?,
+        );
+        let revision = release
+            .get("revision")
+            .and_then(Value::as_str)
+            .ok_or("the release names no revision")?
+            .to_owned();
         if !is_revision(&revision) {
             return Err("the release's revision is not a commit".into());
         }
@@ -666,9 +843,15 @@ impl Launcher {
             None => release_in(&self.plan.state_dir, &directory),
         };
         if !ours {
-            return Err(format!("{} is not a release of this install's updater", directory.display()));
+            return Err(format!(
+                "{} is not a release of this install's updater",
+                directory.display()
+            ));
         }
-        Ok(Release { directory, revision })
+        Ok(Release {
+            directory,
+            revision,
+        })
     }
 
     /// The update the server built or downloaded: the new release runs only once it answers, and is then recorded
@@ -690,25 +873,35 @@ impl Launcher {
             None => found.clone(),
         };
         // on trial from its first start: every server started meanwhile is told the release a rollback runs
-        self.trial = Some(Trial { previous: self.active.clone(), before, since: Instant::now(), stops: 0 });
+        self.trial = Some(Trial {
+            previous: self.active.clone(),
+            before,
+            since: Instant::now(),
+            stops: 0,
+        });
         // an update that is not recorded is not taken: the next start would run the previous release, and the new
         // server's updater would remove the one it runs (the supervisor rolled back when its commit failed)
-        let outcome = self.launch(&next).and_then(|mut started| match self.record(&next, &record, &found) {
-            Ok(()) => Ok(started),
-            Err(error) => {
-                self.stop(&mut started);
-                Err(error)
-            }
-        });
+        let outcome =
+            self.launch(&next)
+                .and_then(|mut started| match self.record(&next, &record, &found) {
+                    Ok(()) => Ok(started),
+                    Err(error) => {
+                        self.stop(&mut started);
+                        Err(error)
+                    }
+                });
         self.collect(None, Duration::ZERO);
         // a runtime switch the replaced server asked for before it stopped, read until now: the new server started on
         // the saved choice, and a rollback puts the runtime from before it back
         let switched = self
             .pending
             .iter()
-            .filter(|(from, value)| *from == replaced && value.get("type").and_then(Value::as_str) == Some("runtime-restart"))
+            .filter(|(from, value)| {
+                *from == replaced
+                    && value.get("type").and_then(Value::as_str) == Some("runtime-restart")
+            })
             .filter_map(|(_, value)| value.get("id").and_then(Value::as_str).map(str::to_owned))
-            .last();
+            .next_back();
         self.pending.retain(|(from, _)| *from != replaced);
         match outcome {
             Ok(mut started) => {
@@ -722,7 +915,10 @@ impl Launcher {
             Err(_) if stopping() => exit(0),
             Err(error) => {
                 self.trial = earlier;
-                let _ = write_private(&self.plan.state_dir.join("failed.json"), &json!({ "revision": next.revision }).to_string());
+                let _ = write_private(
+                    &self.plan.state_dir.join("failed.json"),
+                    &json!({ "revision": next.revision }).to_string(),
+                );
                 if let Some(id) = switched {
                     if self.run_plan(&["restore-runtime", &id]).0 == 0 {
                         eprintln!("Going back to the runtime from before the switch made during the update.");
@@ -732,7 +928,13 @@ impl Launcher {
                 eprintln!("{notice}");
                 self.notice = Some(notice);
                 let previous = self.active.clone();
-                self.start(&previous).unwrap_or_else(|error| if stopping() { exit(0) } else { fail(&error) })
+                self.start(&previous).unwrap_or_else(|error| {
+                    if stopping() {
+                        exit(0)
+                    } else {
+                        fail(&error)
+                    }
+                })
             }
         }
     }
@@ -740,7 +942,11 @@ impl Launcher {
 
 fn accept(bridge: &mut Bridge, release: &Release) {
     bridge.send(&json!({ "type": "bridge-accepted" }));
-    eprintln!("ovis-launcher: the server (pid {}) runs from {}", bridge.child.id(), release.directory.display());
+    eprintln!(
+        "ovis-launcher: the server (pid {}) runs from {}",
+        bridge.child.id(),
+        release.directory.display()
+    );
 }
 
 fn backoff(crashes: usize) -> Duration {
@@ -763,7 +969,10 @@ fn run_plan(command: &[String], extra: &[&str]) -> (i32, Vec<u8>) {
     let mut child = match process.spawn() {
         Ok(child) => child,
         Err(error) => {
-            eprintln!("The launch plan ({}) did not run: {error}", command.join(" "));
+            eprintln!(
+                "The launch plan ({}) did not run: {error}",
+                command.join(" ")
+            );
             return (1, Vec::new());
         }
     };
@@ -799,7 +1008,10 @@ fn run_plan(command: &[String], extra: &[&str]) -> (i32, Vec<u8>) {
             Err(RecvTimeoutError::Disconnected) => break Vec::new(),
             Err(RecvTimeoutError::Timeout) if stopping() => return (1, Vec::new()),
             Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
-                eprintln!("The launch plan's output did not end within {} s.", PLAN_WITHIN.as_secs());
+                eprintln!(
+                    "The launch plan's output did not end within {} s.",
+                    PLAN_WITHIN.as_secs()
+                );
                 return (1, Vec::new());
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -808,7 +1020,10 @@ fn run_plan(command: &[String], extra: &[&str]) -> (i32, Vec<u8>) {
     match status {
         Some(status) => (status.code().unwrap_or(1), output),
         None => {
-            eprintln!("The launch plan did not answer within {} s.", PLAN_WITHIN.as_secs());
+            eprintln!(
+                "The launch plan did not answer within {} s.",
+                PLAN_WITHIN.as_secs()
+            );
             (1, output)
         }
     }
@@ -824,8 +1039,8 @@ mod platform {
     use super::Bridge;
     use std::fs;
     use std::io::{self, ErrorKind};
-    use std::path::Path;
     use std::os::unix::net::UnixStream;
+    use std::path::Path;
     use std::process::Command;
 
     extern "C" fn on_signal(_: libc::c_int) {
@@ -852,7 +1067,10 @@ mod platform {
     /// Points the installed link at `target` in one rename, as the installers swap it (scripts/server-install.ts swap).
     pub fn point_link(link: &Path, target: &Path) -> io::Result<()> {
         if fs::symlink_metadata(link).is_ok_and(|found| !found.file_type().is_symlink()) {
-            return Err(io::Error::other(format!("{} is not the installer's link", link.display())));
+            return Err(io::Error::other(format!(
+                "{} is not the installer's link",
+                link.display()
+            )));
         }
         let temporary = link.with_file_name(format!(".bin-{}", super::random_hex(4)));
         std::os::unix::fs::symlink(target, &temporary)?;
@@ -864,7 +1082,10 @@ mod platform {
     pub fn connect_refused(address: &str) -> bool {
         match UnixStream::connect(address) {
             Ok(_) => false,
-            Err(error) => matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused),
+            Err(error) => matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ),
         }
     }
 }
@@ -881,7 +1102,7 @@ mod platform {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    /// Ovis stops a Windows server by ending its process tree (scripts/plugin.ts); there is no signal to wait for.
+    /// Ovis stops a Windows server by ending its process tree (apps/cli/plugin.ts); there is no signal to wait for.
     pub fn install_signals() {}
 
     pub fn no_window(command: &mut Command) {
@@ -920,7 +1141,10 @@ fn main() {
             exit(0);
         }
         Some("--version") => {
-            println!("ovis-launcher {} (protocol {PROTOCOL})", env!("CARGO_PKG_VERSION"));
+            println!(
+                "ovis-launcher {} (protocol {PROTOCOL})",
+                env!("CARGO_PKG_VERSION")
+            );
             exit(0);
         }
         Some(_) => {}
@@ -936,17 +1160,46 @@ fn main() {
     }
     let plan = parse_plan(&output).unwrap_or_else(|error| fail(&error));
     if let Err(error) = fs::create_dir_all(&plan.state_dir) {
-        fail(&format!("The update state folder {} cannot be made: {error}", plan.state_dir.display()));
+        fail(&format!(
+            "The update state folder {} cannot be made: {error}",
+            plan.state_dir.display()
+        ));
     }
-    let lock = OpenOptions::new().create(true).truncate(false).write(true).open(&plan.lock).unwrap_or_else(|error| fail(&format!("The lock {} cannot be opened: {error}", plan.lock.display())));
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&plan.lock)
+        .unwrap_or_else(|error| {
+            fail(&format!(
+                "The lock {} cannot be opened: {error}",
+                plan.lock.display()
+            ))
+        });
     match lock.try_lock() {
         Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => fail("A managed server is already running for this checkout and port."),
-        Err(fs::TryLockError::Error(error)) => fail(&format!("The lock {} cannot be taken: {error}", plan.lock.display())),
+        Err(fs::TryLockError::WouldBlock) => {
+            fail("A managed server is already running for this checkout and port.")
+        }
+        Err(fs::TryLockError::Error(error)) => fail(&format!(
+            "The lock {} cannot be taken: {error}",
+            plan.lock.display()
+        )),
     }
     let (sender, events) = mpsc::channel();
     let active = plan.release.clone();
-    let launcher = Launcher { plan, plan_command: args, events, sender, generation: 0, pending: VecDeque::new(), active, notice: None, trial: None, crashes: Vec::new() };
+    let launcher = Launcher {
+        plan,
+        plan_command: args,
+        events,
+        sender,
+        generation: 0,
+        pending: VecDeque::new(),
+        active,
+        notice: None,
+        trial: None,
+        crashes: Vec::new(),
+    };
     // the lock lives as long as this process: the OS lets go of it when the process ends, however it ends
     let _lock = lock;
     launcher.run()
@@ -959,10 +1212,10 @@ mod tests {
     #[test]
     fn plan_is_the_last_line() {
         let output = br#"a log line
-{"lock":"/s/launcher.lock","state_dir":"/s","probe":"127.0.0.1:7317","herdr":"/h.sock","argv":["bun","server/index.ts"],"env":{"A":"1","N":2},"release":{"directory":"/s/release-x","revision":"r"},"source":{"directory":"/root","revision":""}}
+{"lock":"/s/launcher.lock","state_dir":"/s","probe":"127.0.0.1:7317","herdr":"/h.sock","argv":["bun","apps/host/index.ts"],"env":{"A":"1","N":2},"release":{"directory":"/s/release-x","revision":"r"},"source":{"directory":"/root","revision":""}}
 "#;
         let plan = parse_plan(output).unwrap();
-        assert_eq!(plan.argv, ["bun", "server/index.ts"]);
+        assert_eq!(plan.argv, ["bun", "apps/host/index.ts"]);
         assert_eq!(plan.env, [("A".to_owned(), "1".to_owned())]);
         assert_eq!(plan.release.directory, PathBuf::from("/s/release-x"));
         assert_eq!(plan.source.revision, "");
@@ -978,7 +1231,10 @@ mod tests {
         };
         let binary = plan("ovis-server").unwrap().binary.unwrap();
         assert_eq!(binary.link, PathBuf::from("/h/ovis/bin"));
-        assert_eq!(binary.target(Path::new("/h/ovis/releases/0.5.15-ab")), PathBuf::from("releases/0.5.15-ab"));
+        assert_eq!(
+            binary.target(Path::new("/h/ovis/releases/0.5.15-ab")),
+            PathBuf::from("releases/0.5.15-ab")
+        );
         assert!(plan("../ovis-server").is_err());
     }
 
@@ -991,7 +1247,11 @@ mod tests {
         }
         fs::write(releases.join("0.5.15-ab").join("ovis-server"), "").unwrap();
         fs::write(releases.join(".stage-x").join("ovis-server"), "").unwrap();
-        let binary = Binary { link: home.join("bin"), releases: releases.clone(), name: "ovis-server".into() };
+        let binary = Binary {
+            link: home.join("bin"),
+            releases: releases.clone(),
+            name: "ovis-server".into(),
+        };
         assert!(binary.holds(&releases.join("0.5.15-ab")));
         assert!(!binary.holds(&releases.join(".stage-x")));
         assert!(!binary.holds(&releases.join("empty")));
@@ -1041,7 +1301,10 @@ mod tests {
         assert!(release_in(&state, &release));
         assert!(!release_in(&state, &state.join("other")));
         assert!(!release_in(&state, &state.join("release-missing")));
-        assert!(!release_in(&state, &state.join("other").join("..").join("release-abc")));
+        assert!(!release_in(
+            &state,
+            &state.join("other").join("..").join("release-abc")
+        ));
         assert!(!release_in(&state, Path::new("release-abc")));
         fs::remove_dir_all(&state).unwrap();
     }

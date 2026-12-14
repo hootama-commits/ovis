@@ -46,6 +46,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+      # the merge queue group's pull requests, for covered (scripts/ci-queue-covered.ts)
+      pull-requests: read
     outputs:
       code: ${{ steps.filter.outputs.code }}
       browser: ${{ steps.filter.outputs.browser }}
@@ -58,8 +60,22 @@ jobs:
       windows: ${{ steps.route.outputs.windows }}
       rust: ${{ steps.route.outputs.rust }}
       hc: ${{ steps.route.outputs.hc }}
+      hook: ${{ steps.route.outputs.hook }}
       ratchet_base: ${{ steps.ratchet.outputs.base }}
+      pull: ${{ steps.pull.outputs.number }}
+      covered: ${{ steps.covered.outputs.run }}
     steps:
+      # the pull request a run checks, for CI verdict's title check: its own, or the one a merge queue run carries
+      - id: pull
+        env:
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ -n "$NUMBER" ]; then echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF" =~ ^refs/heads/gh-readonly-queue/[^/]+/pr-([0-9]+)- ]]; then echo "number=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+            # a queue run whose pull request cannot be named would pass CI verdict unchecked: it fails instead
+            echo "::error::merge queue ref $GITHUB_REF names no pull request"; exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -80,9 +96,13 @@ jobs:
           # only in ci.yml's own runs: a workflow that calls ci.yml (relay-deploy on a push to main, say) is named otherwise
           LINUX_LABELS: ${{ github.workflow == 'CI' && vars.CI_LINUX_SELF_HOSTED_LABELS || '' }}
           MAIN_LABELS: ${{ vars.CI_MAIN_SELF_HOSTED_LABELS }}
-          # "true" lets a merge queue run's Linux jobs take a same-repository pull request's route; unset keeps them
-          # GitHub-hosted (scripts/ci-runner-route.sh); in ci.yml's own runs only
+          # "true" lets a merge queue run's Linux jobs, and with CI_RUST_SELF_HOSTED its Rust PTY host, take a
+          # same-repository pull request's route; unset keeps them GitHub-hosted (scripts/ci-runner-route.sh); in ci.yml's
+          # own runs only
           QUEUE_SELF_HOSTED: ${{ github.workflow == 'CI' && vars.CI_QUEUE_SELF_HOSTED || '' }}
+          # "true" lets a merge queue run's Native Windows install take winvm while it waits for a job; unset keeps it
+          # GitHub-hosted (scripts/ci-runner-route.sh, ovis-sh/ovis#5998); in ci.yml's own runs only
+          QUEUE_WINVM: ${{ github.workflow == 'CI' && vars.CI_QUEUE_WINVM || '' }}
           FAST_LABELS: ${{ vars.CI_FAST_SELF_HOSTED_LABELS }}
           # the fastest machine's own labels for Integration tests while its queue is short (scripts/ci-runner-route.sh)
           INTEGRATION_LABELS: ${{ vars.CI_INTEGRATION_SELF_HOSTED_LABELS }}
@@ -93,12 +113,22 @@ jobs:
           # "true" sends the browser jobs and herdr-core live contract to the VM runners first, while few VM jobs run
           # (scripts/ci-runner-route.sh); unset keeps the rule above; in ci.yml's own runs only
           VM_FIRST: ${{ github.workflow == 'CI' && vars.CI_VM_FIRST || '' }}
-          # "<epoch> <online> <idle>" of the VM runners, written with CI_VM_RUNNER_SEEN: how many can take CI_VM_FIRST's jobs
+          # "<epoch> <online> <idle> [<idle CI-only>]" of the VM runners, written with CI_VM_RUNNER_SEEN: how many can take
+          # CI_VM_FIRST's jobs, and how many of those carry CI_VM_CI_LABELS
           VM_RUNNERS: ${{ vars.CI_VM_RUNNERS }}
+          # the labels of the VMs no lane uses (ovis-vm-ci instead of ovis-vm): a merge queue run's VM jobs first
+          VM_CI_LABELS: ${{ github.workflow == 'CI' && vars.CI_VM_CI_LABELS || '' }}
+          # the last self-hosted tier before GitHub-hosted (the maintainer PC's own label) for the browser jobs CI_VM_FIRST
+          # cannot place and herdr-core live contract (scripts/ci-runner-route.sh); unset keeps them hosted; ci.yml's own runs only
+          OVERFLOW_LABELS: ${{ github.workflow == 'CI' && vars.CI_OVERFLOW_SELF_HOSTED_LABELS || '' }}
+          # the Linux runners' common label: what the preferred runners cannot take waits for any of them, never hosted
+          # (scripts/ci-runner-route.sh); ci.yml's own runs only
+          LINUX_COMMON_LABELS: ${{ github.workflow == 'CI' && vars.CI_LINUX_COMMON_LABELS || '' }}
+          # the CI-only VMs' labels for Hook kill tests while one is free (scripts/ci-runner-route.sh); unset keeps it
+          # GitHub-hosted; ci.yml's own runs only
+          HOOK_LABELS: ${{ github.workflow == 'CI' && vars.CI_HOOK_VM_LABELS || '' }}
           # winvm's runner, while it waits for a job (scripts/self-hosted-runner/winvm-runner.sh); in ci.yml's own runs only
           WINVM_READY: ${{ github.workflow == 'CI' && vars.CI_WINVM_READY || '' }}
-          # a draft's Native Windows install fails at its first step: it must not take winvm's one round
-          PR_DRAFT: ${{ github.event.pull_request.draft }}
           # "true" opts the Rust PTY host job in to the Rust runners; unset keeps it hosted (scripts/ci-runner-route.sh)
           RUST_SELF_HOSTED: ${{ vars.CI_RUST_SELF_HOSTED }}
           # when scripts/self-hosted-runner/rust-heartbeat.sh last saw a Rust runner online (epoch seconds)
@@ -133,8 +163,28 @@ jobs:
             sleep $((try * 5))
           done
           echo "::warning::The Actions API did not list main's passed CI runs."
+      # CI's own run of a push to main whose exact commit a merge queue run of this workflow passed: that run was its CI
+      # (the queue makes main that very commit), so the heavy jobs do not run again and CI verdict names the run. Any
+      # other run, a workflow that calls ci.yml, or an API that does not answer, validates in full. A release still runs
+      # CI in full for such a commit (scripts/release-ci-reuse.ts takes strict push runs only).
+      - id: covered
+        name: Find the merge queue run that passed this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LAST_GREEN: ${{ steps.ratchet.outputs.base }}
+        # scripts/ci-queue-covered.ts checks the run (ci.yml's own, a push to main) from the runner's environment, then
+        # the merge queue run, its jobs and its group; anything else, or a failure, leaves covered empty
+        run: |
+          # only ci.yml's own run of a push to main, decided here before any script of the checkout runs
+          if [ "$GITHUB_EVENT_NAME" != push ] || [ "$GITHUB_REF" != refs/heads/main ] \
+            || [ "$GITHUB_WORKFLOW_REF" != "$GITHUB_REPOSITORY/.github/workflows/ci.yml@refs/heads/main" ]; then exit 0; fi
+          # bounded well inside Detect changes' five minutes: a lookup that runs out covers nothing, and the push validates in full
+          if command -v bun > /dev/null && run=$(timeout -k 5 90 bun scripts/ci-queue-covered.ts) && [[ "$run" =~ ^run=[0-9]+$ ]]; then
+            echo "$run" >> "$GITHUB_OUTPUT"
+          fi
       - id: filter
         env:
+          COVERED: ${{ steps.covered.outputs.run }}
           EVENT_NAME: ${{ github.event_name }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -146,6 +196,11 @@ jobs:
             echo "draft=true" >> "$GITHUB_OUTPUT"
           else
             echo "draft=false" >> "$GITHUB_OUTPUT"
+          fi
+          # the commit a merge queue run passed (above): nothing runs again
+          if [ -n "$COVERED" ]; then
+            printf '%s\n' code=false browser=false server=false >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           # Only a pull request may skip the heavy jobs as docs-only. Every other event validates in
           # full, including workflow_call for a release (release-validate.yml) and manual pages.yml
@@ -167,7 +222,7 @@ jobs:
             echo "browser=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if grep -q '^server/fixtures/' <<< "$CHANGED" || grep -qvE '^docs/|\.(md|txt)$|^LICENSE$|^\.github/ISSUE_TEMPLATE/' <<< "$CHANGED"; then
+          if grep -q '^apps/host/fixtures/' <<< "$CHANGED" || grep -qvE '^docs/|\.(md|txt)$|^LICENSE$|^\.github/ISSUE_TEMPLATE/' <<< "$CHANGED"; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
@@ -180,7 +235,7 @@ jobs:
           # A pull request that changes the Windows installer, or what it runs and checks it with, runs it for real in
           # Native Windows install at its head (installer: that commit); the Windows install workflow runs the published
           # one on a schedule. Not a fork's: its head is not among this repository's refs, which herdr's plugin install clones
-          if [ "$HEAD_REPO" = "$REPOSITORY" ] && [ -n "$HEAD_SHA" ] && grep -qE '^(install\.ps1|herdr-plugin\.toml|scripts/(plugin\.ps1|plugin-launch\.ts|windows-install-e2e\.ps1))$' <<< "$CHANGED"; then
+          if [ "$HEAD_REPO" = "$REPOSITORY" ] && [ -n "$HEAD_SHA" ] && grep -qE '^(install\.ps1|herdr-plugin\.toml|scripts/(plugin\.ps1|windows-install-e2e\.ps1)|(scripts|apps/cli)/plugin(-launch|-link)?\.ts|apps/cli/plugin-entry\.ts|(server|apps/host)/(managed|supervisor|index)\.ts)$' <<< "$CHANGED"; then
             echo "installer=$HEAD_SHA" >> "$GITHUB_OUTPUT"
           fi
           # Only a pull request may skip herdr-core live contract, Rust PTY host and Native macOS session identity, and
@@ -219,7 +274,7 @@ jobs:
         if: needs.changes.outputs.draft != 'true'
       - run: bun run build
         if: needs.changes.outputs.draft != 'true'
-      - run: bun test ./scripts/windows-plugin.test.ts ./scripts/plugin-stop-forms.test.ts ./scripts/plugin-stop-identity.test.ts ./scripts/plugin-runtime.test.ts ./scripts/phone-setup.test.ts ./server/windows-native.test.ts ./server/omp-images.test.ts ./server/claude-command-history.test.ts ./server/windows-credentials.test.ts
+      - run: bun test ./scripts/windows-plugin.test.ts ./scripts/plugin-stop-forms.test.ts ./scripts/plugin-stop-identity.test.ts ./apps/cli/plugin-runtime.test.ts ./scripts/phone-setup.test.ts ./apps/host/services/machines/windows-native.test.ts ./apps/host/agents/omp/omp-images.test.ts ./apps/host/agents/claude/claude-command-history.test.ts ./apps/host/herdr-core/runtime.test.ts ./apps/host/herdr-core/core-lock.test.ts
         if: needs.changes.outputs.draft != 'true'
       # This pull request's install.ps1 run on this runner as a user runs it, its plugin installed from the pull request's
       # head (scripts/windows-install-e2e.ps1): with herdr stopped (one an earlier step left is stopped first) it must
@@ -258,11 +313,11 @@ jobs:
           exit 0
       - run: bun install --frozen-lockfile
         if: needs.changes.outputs.draft != 'true'
-      - run: bun test ./server/claude-store.test.ts ./server/process-start.test.ts ./server/darwin-process.test.ts ./server/herdr-discovery.test.ts ./server/remote-entry.test.ts ./server/grok.test.ts ./server/omp-images.test.ts ./scripts/install-herdr-core.test.ts ./scripts/install-herdr-service.test.ts
+      - run: bun test ./apps/host/agents/claude/claude-store.test.ts ./apps/host/platform/process-start.test.ts ./apps/host/platform/darwin-process.test.ts ./apps/host/herdr-host/herdr-discovery.test.ts ./apps/host/remote-entry.test.ts ./apps/host/agents/grok/grok.test.ts ./apps/host/agents/omp/omp-images.test.ts ./scripts/install-herdr-core.test.ts ./scripts/install-herdr-service.test.ts
         if: needs.changes.outputs.draft != 'true'
       # The Mac runner's job-started.sh (scripts/self-hosted-runner/README.md "Mac runner") under macOS's bash and
       # jq: the job it allows, alone. Its refusals may kill and run only isolated, never on this host: in the Linux
-      # container of the check "Hook kill tests (container)" (hook-kill-tests.yml), through procps ps.
+      # container of the check "Hook kill tests (container)" (ci.yml's hook-kill-tests job), through procps ps.
       - name: Runner job-started hook allows a job on macOS
         if: needs.changes.outputs.draft != 'true'
         run: bun test ./scripts/self-hosted-runner.test.ts -t 'job-started hook runs a job from this repository'
@@ -292,6 +347,12 @@ jobs:
         run: |
           echo "Draft PR detected, skipping the Rust PTY host checks"
           exit 0
+      - name: Rust PTY host formatting
+        if: needs.changes.outputs.draft != 'true'
+        run: cargo fmt --check --manifest-path crates/pty-sidecar/Cargo.toml
+      - name: Rust PTY host lints
+        if: needs.changes.outputs.draft != 'true'
+        run: cargo clippy --locked --all-targets --manifest-path crates/pty-sidecar/Cargo.toml -- -D warnings
       - name: Build the Rust PTY host
         if: needs.changes.outputs.draft != 'true'
         run: |
@@ -300,19 +361,14 @@ jobs:
       - name: Rust unit tests
         if: needs.changes.outputs.draft != 'true'
         run: cargo test --locked --manifest-path crates/pty-sidecar/Cargo.toml
-      - name: ACP keeper unit tests
-        if: needs.changes.outputs.draft != 'true'
-        run: cargo test --locked --manifest-path crates/acp-keeper/Cargo.toml
       - run: bun install --frozen-lockfile
         if: needs.changes.outputs.draft != 'true'
-      - name: Build the ACP keeper and test agent
+      - name: Ovis launcher formatting
         if: needs.changes.outputs.draft != 'true'
-        run: cargo build --release --locked --manifest-path crates/acp-keeper/Cargo.toml --examples --bins
-      - name: ACP keeper integration tests
+        run: cargo fmt --check --manifest-path crates/ovis-launcher/Cargo.toml
+      - name: Ovis launcher lints
         if: needs.changes.outputs.draft != 'true'
-        env:
-          OVIS_REQUIRE_ACP_KEEPER: '1'
-        run: bun test ./server/acp ./server/agent-tools/turns.test.ts ./server/agent-tools/child.contract.test.ts ./server/agent-tools/pane.test.ts ./server/agent-tools/stop.contract.test.ts ./server/approvals/acp.test.ts ./server/core/acp-composer.test.ts
+        run: cargo clippy --locked --all-targets --manifest-path crates/ovis-launcher/Cargo.toml -- -D warnings
       - name: Ovis launcher unit tests and build
         if: needs.changes.outputs.draft != 'true'
         run: |
@@ -322,35 +378,48 @@ jobs:
         if: needs.changes.outputs.draft != 'true'
         env:
           OVIS_LAUNCHER_BIN: ${{ github.workspace }}/crates/ovis-launcher/target/release/ovis-launcher
-        run: bun test ./server/launcher.test.ts
+        run: bun test ./apps/host/services/updates/launcher.test.ts
       - name: PtySession on the Rust PTY host
         if: needs.changes.outputs.draft != 'true'
-        run: bun test ./server/pty/host.test.ts
+        run: bun test ./apps/host/pty/host.test.ts
       - name: The session's own checks, on the Rust PTY host
         if: needs.changes.outputs.draft != 'true'
-        run: bun test ./server/pty/session.test.ts
+        run: bun test ./apps/host/pty/session.test.ts
   herdr-core-live:
     # hc is pinned by version and sha256 from herdr-core's
-    # release server, and only this step sees it: a failed download or checksum fails the job.
-    # Every supported hc runs in this one job: the oldest (0.1.17), 0.1.18, and the newest (0.1.23, what
-    # the installer and the desktop app ship and the generated types come from). It is not a matrix:
-    # a matrix would rename the job's check run, which scripts/release-ci-reuse.ts looks up by name.
-    name: herdr-core live contract
+    # release server, and only this job sees it: a failed download or checksum fails the job.
+    # Every supported hc runs in a job of its own, on its own runner: the oldest (0.1.17), 0.1.18, and the newest (0.1.23,
+    # what the installer and the desktop app ship and the generated types come from). scripts/release-ci-reuse.ts looks
+    # each version's job up by name (CI_JOBS), so a version added here is added there too.
+    name: herdr-core live contract (${{ matrix.version }})
     needs: changes
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.server != 'false'
-    # GitHub-hosted: it runs there faster than on the self-hosted pool, where it took a slot of every run. The repository
-    # variable CI_HC_LIVE_LABELS (a self-hosted label list) moves it back; without it the route's hc (the VM runners while
-    # CI_VM_FIRST is "true" and one is free, scripts/ci-runner-route.sh) or GitHub-hosted. Fork pull requests stay
-    # GitHub-hosted whatever either says (scripts/light-runner-workflow.test.ts)
+    # Never the shared self-hosted pool, where it took a slot of every run. The repository variable CI_HC_LIVE_LABELS (a
+    # self-hosted label list) moves it; without it the route's hc: the fastest machines' labels while their queue is
+    # short, else the VM runners while CI_VM_FIRST is "true" and one for each version is free, else GitHub-hosted
+    # (scripts/ci-runner-route.sh). Fork pull requests stay GitHub-hosted whatever either says
+    # (scripts/light-runner-workflow.test.ts)
     runs-on: ${{ inputs.hosted_only && 'ubuntu-24.04' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || fromJSON(vars.CI_HC_LIVE_LABELS || needs.changes.outputs.hc || '"ubuntu-24.04"') }}
-    timeout-minutes: 10
+    # every version runs and names its failed files, whichever version failed first
+    strategy:
+      fail-fast: false
+      matrix:
+        # a new hc is added by adding its version and the sha256 of its linux-x86_64 archive
+        include:
+          - version: '0.1.17'
+            sha256: 82ec44043f6894bfdb716b979b87cda43fd7fa46b0104e7b7bd93e64d1a9b877
+          - version: '0.1.18'
+            sha256: 5b2f97cb4b2a9d7a6b2cc5942628203ed9fbb7cc0c2b4b09ad8a6f5648e246b7
+          - version: '0.1.23'
+            sha256: c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d
+    # a hang guard sized to the measured runtime, not a pass gate: one hc's files took 184-189 s on GitHub-hosted and
+    # 170-173 s on a VM, and the job's setup about 30 s more. The step prints each file's time, so a slowdown shows
+    # there before it eats the margin
+    timeout-minutes: 6
     env:
       HERDR_TEST_MODE: unit
-      # "<version> <sha256 of its linux-x86_64 archive>", one per line: a new hc is added by adding its line
-      HC_RELEASES: |-
-        0.1.17 82ec44043f6894bfdb716b979b87cda43fd7fa46b0104e7b7bd93e64d1a9b877
-        0.1.18 5b2f97cb4b2a9d7a6b2cc5942628203ed9fbb7cc0c2b4b09ad8a6f5648e246b7
-        0.1.23 c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d
+      HC_VERSION: ${{ matrix.version }}
+      HC_SHA256: ${{ matrix.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -360,6 +429,8 @@ jobs:
         if: needs.changes.outputs.draft != 'true'
         with:
           pty-host: 'true'
+          # the move's own contract reads herdr's session too (herdr_files below)
+          herdr: 'true'
           cache: ${{ inputs.hosted_only && 'none' || 'restore' }}
       - name: Skip heavy tests on draft PRs
         if: needs.changes.outputs.draft == 'true'
@@ -372,67 +443,102 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/hc-archives
-          key: hc-linux-x86_64-${{ hashFiles('.github/workflows/ci.yml') }}
+          key: hc-linux-x86_64-${{ matrix.version }}-${{ matrix.sha256 }}
       - name: Download hc
         if: needs.changes.outputs.draft != 'true' && steps.hc-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/hc-archives"
-          while read -r version sha256; do
-            [ -n "$version" ] || continue
-            curl -fsSL --retry 3 "https://releases.herdr.dev/core/$version/herdr-core-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/hc-archives/$version.tar.gz"
-          done <<< "$HC_RELEASES"
+          curl -fsSL --retry 3 "https://releases.herdr.dev/core/$HC_VERSION/herdr-core-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/hc-archives/$HC_VERSION.tar.gz"
       - name: Verify and unpack hc
         if: needs.changes.outputs.draft != 'true'
         run: |
           set -euo pipefail
-          while read -r version sha256; do
-            [ -n "$version" ] || continue
-            echo "$sha256  $RUNNER_TEMP/hc-archives/$version.tar.gz" | sha256sum -c -
-            mkdir -p "$RUNNER_TEMP/hc/$version"
-            tar -xzf "$RUNNER_TEMP/hc-archives/$version.tar.gz" -C "$RUNNER_TEMP/hc/$version" herdr-core
-          done <<< "$HC_RELEASES"
+          echo "$HC_SHA256  $RUNNER_TEMP/hc-archives/$HC_VERSION.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/hc/$HC_VERSION"
+          tar -xzf "$RUNNER_TEMP/hc-archives/$HC_VERSION.tar.gz" -C "$RUNNER_TEMP/hc/$HC_VERSION" herdr-core
       - run: bun install --frozen-lockfile
         if: needs.changes.outputs.draft != 'true'
       - name: hc client against a real hc
         if: needs.changes.outputs.draft != 'true'
         run: |
           set -euo pipefail
-          # one file per line: a new live test file is added by adding its line
+          # one file per line: a new live test file is added by adding its line. Every test file that reads
+          # OVIS_TEST_HC_BIN is named in this job, or it skips in CI without a word (the hc-live-files guard test)
           files=(
-            ./server/acp/children.live.test.ts
-            ./server/herdr-core/live.test.ts
-            ./server/herdr-core/socket-transport.live.test.ts
-            ./server/herdr-core/core.fake.live.test.ts
-            ./server/herdr-core/resume-report.live.test.ts
-            ./tui/testing/with-core.contract.test.ts
-            ./tui/core/link.live.test.ts
-            ./tui/core/pane.live.test.ts
-            ./tui/core/layout.live.test.ts
-            ./tui/display.live.test.ts
-            ./tui/loop.live.test.ts
-            ./tui/fidelity.live.test.ts
-            ./tui/coexist.live.test.ts
-            ./tui/view/mouse.live.test.ts
+            ./apps/cli/plugin-tui.contract.test.ts
+            ./apps/tui/entry.contract.test.ts
+            ./apps/host/herdr-core/live.test.ts
+            ./packages/hc/socket-transport.live.test.ts
+            ./packages/hc/core.fake.live.test.ts
+            ./apps/host/agents/resume-report.live.test.ts
+            ./apps/host/herdr-core/terminal-env.contract.test.ts
+            ./apps/host/herdr-core/attach-session.contract.test.ts
+            ./apps/host/herdr-core/core-lock.live.test.ts
+            ./apps/host/herdr-core/runtime-owner.contract.test.ts
+            ./apps/desktop/src/children.contract.test.ts
+            ./apps/tui/testing/with-core.contract.test.ts
+            ./apps/tui/core/link.live.test.ts
+            ./apps/tui/core/pane.live.test.ts
+            ./apps/tui/core/layout.live.test.ts
+            ./apps/tui/display.live.test.ts
+            ./apps/tui/loop.live.test.ts
+            ./apps/tui/fidelity.live.test.ts
+            ./apps/tui/coexist.live.test.ts
+            ./apps/tui/view/mouse.live.test.ts
+            ./apps/desktop/linux/before-remove.live.test.ts
+            ./apps/desktop/src/coreSession.live.test.ts
           )
-          while read -r version sha256; do
-            [ -n "$version" ] || continue
-            export OVIS_TEST_HC_BIN="$RUNNER_TEMP/hc/$version/herdr-core"
-            "$OVIS_TEST_HC_BIN" --version | grep -Fx "hc $version"
-            bun test "${files[@]}"
-          done <<< "$HC_RELEASES"
+          # these read herdr's session as well: the test herdr's own isolated session (the test-herdr preload), never the browser scripts'
+          herdr_files=(
+            ./apps/host/services/machines/runtime-move-service.contract.test.ts
+          )
+          # a failed file is named at the end, and every file still runs and tells its time
+          failed=()
+          export OVIS_TEST_HC_BIN="$RUNNER_TEMP/hc/$HC_VERSION/herdr-core"
+          "$OVIS_TEST_HC_BIN" --version | grep -Fx "hc $HC_VERSION"
+          for file in "${files[@]}"; do
+            started=$SECONDS
+            bun test "$file" || failed+=("hc $HC_VERSION $file")
+            echo "hc $HC_VERSION $file: $((SECONDS - started)) s"
+          done
+          for file in "${herdr_files[@]}"; do
+            started=$SECONDS
+            HERDR_TEST_MODE=integration HERDR_TEST_SESSION=ovis-hc-live bun test "$file" || failed+=("hc $HC_VERSION $file")
+            echo "hc $HC_VERSION $file: $((SECONDS - started)) s"
+          done
+          if [ "${#failed[@]}" -gt 0 ]; then printf 'failed: %s\n' "${failed[@]}"; exit 1; fi
   fast:
-    name: Fast checks
+    name: Fast checks (${{ matrix.shard }})
     needs: changes
+    # not again for a push to main whose commit a merge queue run passed (Detect changes' covered)
+    if: needs.changes.outputs.covered == ''
     runs-on: ${{ inputs.hosted_only && 'ubuntu-24.04' || fromJSON(needs.changes.outputs.fast) }}
+    # The unit files took 320-430 s of a 400-470 s job: three jobs, each on its own runner, take a third of them by
+    # their seconds in scripts/ci-test-timings.json (UNIT_SHARD); the first also runs every other step of check fast
+    # (scripts/check.ts), so nothing runs twice. scripts/release-ci-reuse.ts looks each part's job up by name (CI_JOBS).
+    # release-validate.yml's hosted copy is this job step for step, and may read no other matrix or strategy value.
+    # Each part says it passed under its own shard's output (passed_1 for 1/3), and CI verdict needs all three, so a part
+    # that failed, was cancelled or never ran (one dropped from the matrix) leaves its output empty and the verdict no
+    outputs:
+      passed_1: ${{ steps.passed.outputs.passed_1 }}
+      passed_2: ${{ steps.passed.outputs.passed_2 }}
+      passed_3: ${{ steps.passed.outputs.passed_3 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/3', '2/3', '3/3']
     timeout-minutes: 15
     env:
       CHECK_DIR: ${{ github.workspace }}/.ci
       UNIT_TEST_WORKERS: 4
+      UNIT_SHARD: ${{ matrix.shard }}
       # Whether this run's event gives the ratchets of scripts/conventions.test.ts (fixed sleeps, the
       # tools typecheck's exclude list) a base to compare with: a pull request or a push to main does,
       # a Release run (or a manual one) does not.
-      EVENT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      # A merge queue run compares with its commit's parent, as a pull request does: main's push of a commit it passed
+      # does not run Fast checks again (covered), so every commit of main is compared once.
+      EVENT_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -454,28 +560,45 @@ jobs:
         run: |
           if [ -z "$EVENT_BASE" ]; then echo "No base in this run: the ratchets compare with nothing."; exit 0; fi
           if [ "$GITHUB_EVENT_NAME" = push ] && [ -z "$LAST_GREEN" ]; then echo "::error::No passed main commit to compare the ratchets with (see Detect changes)."; exit 1; fi
-          if [ "$GITHUB_EVENT_NAME" = push ]; then base=$LAST_GREEN; else base=$(git cat-file -p HEAD | awk '/^parent /{print $2; exit}'); fi
+          # a merge queue run: the main commit its group was built on, so every pull request of the group is compared
+          if [ "$GITHUB_EVENT_NAME" = push ]; then base=$LAST_GREEN
+          elif [ "$GITHUB_EVENT_NAME" = merge_group ]; then base=$EVENT_BASE
+          else base=$(git cat-file -p HEAD | awk '/^parent /{print $2; exit}'); fi
           git fetch --no-tags --depth=1 origin "$base"
           echo "RATCHET_BASE=$base" >> "$GITHUB_ENV"
       - id: upgrade-fixtures
         name: Fetch the pinned upgrade fixtures
         run: |
           git fetch --no-tags --depth=1 origin refs/tags/v0.5.6:refs/tags/v0.5.6 refs/tags/v0.5.7:refs/tags/v0.5.7 refs/tags/v0.5.4:refs/tags/v0.5.4 refs/tags/v0.5.9:refs/tags/v0.5.9
+          # scripts/tag-tree.ts RELAY_COMPAT_TAGS: packages/mux/relay-channel.compat-tags.test.ts runs here; v0.5.10 and
+          # v0.5.16 hold the two generations of the repair checker scripts/pty-sidecar.test.ts runs
+          git fetch --no-tags --depth=1 origin refs/tags/v0.5.16:refs/tags/v0.5.16 refs/tags/v0.5.0:refs/tags/v0.5.0 refs/tags/v0.5.10:refs/tags/v0.5.10
           git cat-file -e 'c482ad601132ebb80c0013f9d9063d474eac96c1^{commit}'
           git cat-file -e 'acab7685663bebc0ce2e93c75b4e3c4048d9f0bb^{commit}'
+      - name: Pinned actionlint
+        if: matrix.shard == '1/3'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bun ./scripts/actionlint-asset.ts
       - run: bun run check fast
       - name: Release guards
+        if: matrix.shard == '1/3'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           git fetch --no-tags --depth=1 origin '+refs/tags/v*:refs/tags/v*' '+refs/tags/remote-v*:refs/tags/remote-v*'
           if [ -n "$BASE_SHA" ]; then git fetch --no-tags --depth=1 origin "$BASE_SHA" || true; fi
           bun scripts/release-guards.ts --base "$BASE_SHA"
+      - id: passed
+        name: Say that Fast checks passed
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: echo "passed_${SHARD%%/*}=true" >> "$GITHUB_OUTPUT"
       - name: Preserve check report and verification logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: check-fast-${{ github.run_id }}-${{ github.run_attempt }}
+          name: check-fast-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             .ci/report.json
             .ci/**/*.log
@@ -486,11 +609,18 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
   integration:
-    name: Integration tests
+    name: Integration tests (${{ matrix.shard }}/${{ strategy.job-total }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
     # the Linux jobs' runners, or CI_INTEGRATION_SELF_HOSTED_LABELS' while their queue is short; forks always hosted (scripts/ci-runner-route.sh)
     runs-on: ${{ inputs.hosted_only && 'ubuntu-24.04' || fromJSON(needs.changes.outputs.integration) }}
+    # One job running every file took about 10.5 minutes on the pool's runners, its two herdr sessions about 600 s each:
+    # three jobs, each on its own runner, take a third of the files by their seconds in scripts/ci-test-timings.json
+    # (scripts/ci-tests.ts's INTEGRATION_SHARD). scripts/release-ci-reuse.ts looks each part's job up by name (CI_JOBS)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     # a wait for a slot counts against it
     timeout-minutes: 50
     env:
@@ -520,21 +650,26 @@ jobs:
         if: needs.changes.outputs.draft != 'true'
         run: |
           git fetch --no-tags --depth=1 origin refs/tags/v0.5.6:refs/tags/v0.5.6 refs/tags/v0.5.7:refs/tags/v0.5.7
+          # scripts/tag-tree.ts RELAY_COMPAT_TAGS: apps/host/relay/compat-tags.contract.test.ts runs here
+          git fetch --no-tags --depth=1 origin refs/tags/v0.5.16:refs/tags/v0.5.16 refs/tags/v0.5.0:refs/tags/v0.5.0 refs/tags/v0.5.10:refs/tags/v0.5.10
           git cat-file -e 'c482ad601132ebb80c0013f9d9063d474eac96c1^{commit}'
           git cat-file -e 'acab7685663bebc0ce2e93c75b4e3c4048d9f0bb^{commit}'
       - name: Install tmux for hosted integration tests
         if: needs.changes.outputs.draft != 'true' && runner.environment != 'self-hosted'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux
+        run: |
+          bash scripts/ci-drop-microsoft-apt.sh
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux
       - name: Integration tests (updater restart and rollback included)
         if: needs.changes.outputs.draft != 'true'
         env:
+          INTEGRATION_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           HERDR_TEST_SHARDS: ${{ runner.environment == 'self-hosted' && '4' || '1' }}
         run: bun run check integration
       - name: Preserve check report and verification logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: integration-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          name: integration-logs-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             .ci/report.json
             .ci/**/*.log
@@ -585,7 +720,7 @@ jobs:
       - name: Browser regression (UI suites)
         if: needs.changes.outputs.draft != 'true'
         env:
-          BROWSER_SCRIPTS: scripts/ui-regression.ts,scripts/ui-terminal-regression.ts,scripts/ui-ime-regression.ts,scripts/ui-access-regression.ts,scripts/ui-contexts-regression.ts,scripts/ui-contexts-layout-regression.ts
+          BROWSER_SCRIPTS: scripts/ui-regression.ts,scripts/ui-terminal-regression.ts,scripts/ui-ime-regression.ts,scripts/ui-access-regression.ts,scripts/ui-contexts-settings-regression.ts,scripts/ui-contexts-terminal-regression.ts,scripts/ui-contexts-layout-regression.ts
           BROWSER_WORKERS: 2
         run: bun run check run --build -- bun scripts/ci-browser-parallel.ts
       - name: Preserve browser logs and evidence
@@ -612,12 +747,12 @@ jobs:
     # (scripts/ci-browser-parallel.ts's BROWSER_SHARD). On the self-hosted PC one job of six workers
     # took about 20 minutes, the whole run's length; three parts of six workers each end near the
     # longest single script (sidebar-filter-demo, about 7 minutes). The cloud VM runners (label
-    # ovis-vm, 4 vCPUs each, scripts/self-hosted-runner/vm-runner.sh) are hosted-sized: five jobs
+    # ovis-vm, 4 vCPUs each, scripts/self-hosted-runner/vm-runner.sh) are hosted-sized: six jobs
     # there, so no shard waits past the longest script for long.
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(contains(needs.changes.outputs.linux, 'ovis-vm') && '[1,2,3,4,5]' || contains(needs.changes.outputs.linux, 'self-hosted') && '[1,2,3]' || '[1,2,3,4]') }}
+        shard: ${{ fromJSON(contains(needs.changes.outputs.linux, 'ovis-vm') && '[1,2,3,4,5,6]' || contains(needs.changes.outputs.linux, 'ovis-linux') && '[1,2,3,4,5,6]' || contains(needs.changes.outputs.linux, 'self-hosted') && '[1,2,3]' || '[1,2,3,4]') }}
     # a wait for a slot counts against it
     timeout-minutes: 50
     env:
@@ -655,17 +790,24 @@ jobs:
           key: playwright-workspace-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright-version.outputs.version }}
       - name: Pinned ffmpeg for the relay media run
         if: needs.changes.outputs.draft != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/ci-ffmpeg.sh --pinned
+      - name: Verify pinned ffmpeg for the relay media run
+        if: needs.changes.outputs.draft != 'true'
         run: |
           set -euo pipefail
-          ffmpeg="$(bash scripts/ci-ffmpeg.sh)"
+          ffmpeg="$(bash scripts/ci-ffmpeg.sh --verify-pinned)"
           echo "FFMPEG=$ffmpeg" >> "$GITHUB_ENV"
       - name: Browser regression (parallel)
         if: needs.changes.outputs.draft != 'true'
         env:
           BROWSER_BUILD_SHELL: '1'
-          BROWSER_EXCLUDE: scripts/ui-regression.ts,scripts/ui-terminal-regression.ts,scripts/ui-ime-regression.ts,scripts/ui-access-regression.ts,scripts/ui-contexts-regression.ts,scripts/ui-contexts-layout-regression.ts
+          BROWSER_EXCLUDE: scripts/ui-regression.ts,scripts/ui-terminal-regression.ts,scripts/ui-ime-regression.ts,scripts/ui-access-regression.ts,scripts/ui-contexts-settings-regression.ts,scripts/ui-contexts-terminal-regression.ts,scripts/ui-contexts-layout-regression.ts
           BROWSER_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-          BROWSER_WORKERS: ${{ runner.environment == 'self-hosted' && '6' || '3' }}
+          # a hosted runner (4 CPUs) starved at three: all workers went silent together for 14 to 29 s and every failure
+          # fell inside those windows (run 48573212176); self-hosted runners keep their own count (CHECK_HOST_BROWSER_WORKERS)
+          BROWSER_WORKERS: ${{ runner.environment == 'self-hosted' && '6' || '2' }}
           # a pull request that changed the server alone (scripts/ci-browser-reach.sh): the scripts that check the
           # static demo alone and load no file of the server are left out (scripts/ci-browser-parallel.ts); in ci.yml's
           # own runs only, so no workflow that calls it from a pull request leaves any out
@@ -749,3 +891,127 @@ jobs:
             exit 1
           fi
           echo "All tests passed"
+  # job-started.sh's refusals and its one signal, tested on every run: the isolated tests of
+  # scripts/self-hosted-runner.test.ts (what it refuses, the signal to a proven worker, the block, its end) in one
+  # throwaway container built here from scripts/self-hosted-runner/hook-test.Dockerfile, which is not the runner image. On
+  # GitHub's hosted runner, written literally: no repository variable or route moves it. CI verdict needs it.
+  hook-kill-tests:
+    # the check's name, as branch protection and the merge tool match it: never renamed
+    name: Hook kill tests (container)
+    needs: changes
+    # not again for a push to main whose commit a merge queue run passed (Detect changes' covered)
+    if: needs.changes.outputs.covered == ''
+    # a CI-only VM, whose launcher gives this job a Docker API of its own (scripts/self-hosted-runner/hook-docker-proxy.ts),
+    # when the route found one free for it; GitHub's hosted runner otherwise, and always for a fork's pull request
+    runs-on: ${{ inputs.hosted_only && 'ubuntu-24.04' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || fromJSON(needs.changes.outputs.hook || '"ubuntu-24.04"') }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # Bun at the repository's version; its dependency cache is only restored, never saved from this job
+      - uses: ./.github/actions/setup-ci
+        with:
+          cache: ${{ inputs.hosted_only && 'none' || 'restore' }}
+      # the tests' preload (bunfig.toml) needs node_modules: installed here on GitHub's VM, running no package's
+      # scripts, then mounted read-only into the container, which has no network
+      - name: Install dependencies without their scripts
+        run: |
+          echo "install started $(date -u +%FT%TZ)"
+          bun install --frozen-lockfile --ignore-scripts
+      # On a CI-only VM the launcher names its Docker API, the job directory the API binds, and the image it built
+      # from main (HOOK_DOCKER_HOST, HOOK_JOB_DIR, HOOK_IMAGE): this job builds nothing there and its checkout goes into
+      # that directory. On GitHub's runner it builds the image itself, as before.
+      - name: Build the hook test image (not the runner image)
+        if: runner.environment == 'github-hosted'
+        run: |
+          echo "build started $(date -u +%FT%TZ)"
+          docker build --pull -t ovis-hook-test:ci -f scripts/self-hosted-runner/hook-test.Dockerfile scripts/self-hosted-runner
+      - name: Run the hook kill tests in a confined container, its confinement shown first
+        run: |
+          echo "run started $(date -u +%FT%TZ)"
+          if [ "$RUNNER_ENVIRONMENT" != github-hosted ]; then
+            # a self-hosted runner without the launcher's Docker API for this job is no place for it
+            if [ -z "${HOOK_DOCKER_HOST:-}" ] || [ -z "${HOOK_JOB_DIR:-}" ] || [ -z "${HOOK_IMAGE:-}" ]; then
+              echo "::error::this self-hosted runner gives no Docker API for the hook kill tests (HOOK_DOCKER_HOST, HOOK_JOB_DIR, HOOK_IMAGE)"; exit 1
+            fi
+            cp -a "$GITHUB_WORKSPACE/." "$HOOK_JOB_DIR/src/"
+            echo "HOOK_OUT=$HOOK_JOB_DIR/out" >> "$GITHUB_ENV"
+            DOCKER_HOST=$HOOK_DOCKER_HOST bash scripts/self-hosted-runner/hook-test-container.sh "$HOOK_IMAGE" "$HOOK_JOB_DIR/src" "$HOOK_JOB_DIR/out"
+          else
+            mkdir "$RUNNER_TEMP/hook-test-out"
+            echo "HOOK_OUT=$RUNNER_TEMP/hook-test-out" >> "$GITHUB_ENV"
+            bash scripts/self-hosted-runner/hook-test-container.sh ovis-hook-test:ci "$GITHUB_WORKSPACE" "$RUNNER_TEMP/hook-test-out"
+          fi
+          echo "run ended $(date -u +%FT%TZ)"
+      # independent of the container script: the files the container itself wrote into the output directory (its
+      # command's exit status, and the tests' output) must say the tests ran and passed. A script that returned early
+      # leaves no such files, and this step fails.
+      - name: Check the container's own result
+        run: |
+          out=$HOOK_OUT
+          status=$(cat "$out/status" 2>/dev/null || echo missing)
+          if [ "$status" != 0 ]; then echo "::error::the container's command did not end with status 0 (status: $status)"; exit 1; fi
+          counts=$( { grep -E '^ *[0-9]+ (pass|skip|fail|todo)$' "$out/log.txt" || true; } | sed -E 's/^ +//' | LC_ALL=C sort | tr '\n' ';')
+          if [ "$counts" != "0 fail;11 pass;" ]; then echo "::error::the tests' summary is '$counts', not '0 fail;11 pass;'"; exit 1; fi
+          if grep -q 'kill tests skipped' "$out/log.txt"; then echo "::error::the kill tests were skipped"; exit 1; fi
+          echo "the container's own result: status 0, 0 fail;11 pass;"
+  # The one required check: every job the old required checks covered, and the pull request's current title. It fails on
+  # a needed job that failed or was cancelled, and on one skipped unless Detect changes skipped it (Native Windows install
+  # when no code changed; Integration and browser decides its own skips).
+  verdict:
+    name: CI verdict
+    needs: [changes, fast, integration-browser, windows-install, hook-kill-tests]
+    if: always()
+    runs-on: ${{ inputs.hosted_only && 'ubuntu-24.04' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || fromJSON(github.ref == 'refs/heads/main' && vars.CI_MAIN_SELF_HOSTED_LABELS || vars.CI_LIGHT_LABELS || vars.CI_SELF_HOSTED_LABELS || '["self-hosted","self-hosted-ovis"]') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check the needed jobs
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          FAST_RESULT: ${{ needs.fast.result }}
+          # every part's own output: one missing (a part that failed, was cancelled or never ran) is a no
+          FAST_PARTS: ${{ needs.fast.outputs.passed_1 == 'true' && needs.fast.outputs.passed_2 == 'true' && needs.fast.outputs.passed_3 == 'true' }}
+          INTEGRATION_BROWSER_RESULT: ${{ needs.integration-browser.result }}
+          WINDOWS_RESULT: ${{ needs.windows-install.result }}
+          HOOK_RESULT: ${{ needs.hook-kill-tests.result }}
+          COVERED: ${{ needs.changes.outputs.covered }}
+        run: |
+          # a push to main whose exact commit a merge queue run passed: that run is this commit's verdict
+          if [ -n "$COVERED" ] && [ "$CHANGES_RESULT" = success ] && [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+            echo "main's commit $GITHUB_SHA passed merge queue run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$COVERED"
+            exit 0
+          fi
+          failed=""
+          [ "$CHANGES_RESULT" = success ] || failed="$failed Detect changes ($CHANGES_RESULT);"
+          { [ "$FAST_RESULT" = success ] && [ "$FAST_PARTS" = true ]; } || failed="$failed Fast checks ($FAST_RESULT, every part said it passed: ${FAST_PARTS:-false});"
+          [ "$INTEGRATION_BROWSER_RESULT" = success ] || failed="$failed Integration and browser ($INTEGRATION_BROWSER_RESULT);"
+          [ "$HOOK_RESULT" = success ] || failed="$failed Hook kill tests ($HOOK_RESULT);"
+          # skipped only where Detect changes skipped it: no code changed
+          if [ "$WINDOWS_RESULT" != success ] && ! { [ "$WINDOWS_RESULT" = skipped ] && [ "$CODE" = false ]; }; then
+            failed="$failed Native Windows install ($WINDOWS_RESULT, code changed: $CODE);"
+          fi
+          if [ -n "$failed" ]; then echo "::error title=CI verdict::not passed:$failed"; exit 1; fi
+          echo "Detect changes, Fast checks, Integration and browser, Native Windows install and Hook kill tests passed (or skipped where no code changed)"
+      # the title and description: a pull request's run reads them from its event's payload (the script does, no API call;
+      # an edit reruns pr-title.yml), a merge queue run as they are now, so one edited after the pull request's CI still
+      # counts there (a push or a manual run has no pull request)
+      - if: needs.changes.outputs.pull != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/pr-title-check.mjs
+          sparse-checkout-cone-mode: false
+      - name: Check the pull request's current title and description
+        if: needs.changes.outputs.pull != ''
+        env:
+          PULL: ${{ needs.changes.outputs.pull }}
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/pr-title-check.mjs --pull "$PULL"

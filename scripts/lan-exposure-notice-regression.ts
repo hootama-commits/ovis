@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
-import { createServer } from "../server/index.ts";
+import { createServer } from "../apps/host/index.ts";
 import { withBrowserPage } from "./browser-page.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 
 /**
@@ -51,7 +52,7 @@ async function read(browser: Browser, root: string, hostname: string): Promise<F
   mkdirSync(stateDir, { recursive: true });
   // no token and nothing paired in both cases: the only difference is where it is reachable.
   // The token is pinned empty so a OVIS_TOKEN in the runner's environment cannot gate it.
-  const server = createServer({ port: 0, hostname, stateDir, token: "" });
+  const server = createServer({ distDir: runClientDir(), port: 0, hostname, stateDir, token: "" });
   try {
     return await withBrowserPage(browser, {
       viewport: { width: 900, height: 700 },
@@ -66,15 +67,11 @@ async function read(browser: Browser, root: string, hostname: string): Promise<F
       return notice(page);
     });
   } finally {
-    server.stop();
+    await server.stop();
   }
 }
 
-const dist = join(import.meta.dir, "..", "dist", "index.html");
-if (!existsSync(dist)) {
-  console.error("dist/index.html is missing: run `bun run build` first");
-  process.exit(1);
-}
+await ensureBuiltClient("lan-exposure-notice-regression");
 
 await withLiveBrowser({ tempPrefix: "herdr-lan-", server: false }, async ({ browser, root }) => {
   const exposed = await read(browser, root, "0.0.0.0");

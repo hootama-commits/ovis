@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
-import { readThemeFile } from "../src/lib/customThemes.ts";
-import { deriveTheme } from "../src/lib/themeDerive.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import { readThemeFile } from "../apps/web/src/lib/customThemes.ts";
+import { deriveTheme } from "../apps/web/src/lib/themeDerive.ts";
 import { appContext } from "./app-context.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 

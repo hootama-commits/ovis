@@ -1,0 +1,38 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "exactOptionalPropertyTypes": true,
+    "lib": [
+      "ES2022"
+    ],
+    "types": [
+      "bun"
+    ],
+    "composite": true,
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": ".",
+    "outDir": "../../.tsbuild/relay-bun",
+    "tsBuildInfoFile": "../../.tsbuild/relay-bun.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "../../packages/crypto/tsconfig.bun.json"
+    },
+    {
+      "path": "../../packages/protocol/tsconfig.bun.json"
+    },
+    {
+      "path": "../../packages/mux/tsconfig.bun.json"
+    }
+  ],
+  "include": [
+    "**/*.ts"
+  ],
+  "exclude": [
+    "**/*.test.ts",
+    "netsim.ts",
+    "worker.ts"
+  ]
+}

@@ -21,7 +21,9 @@ function namedPaths(sources: string[]): Map<string, Set<string>> {
   const named = new Map<string, Set<string>>();
   const name = (literal: string, file: string): void => {
     const path = literal.replace(/^(\.\.?\/)+/, "").replace(/^\//, "").replace(/\/$/, "");
-    for (const candidate of [path, `${dirname(file)}/${path}`].map((written) => posix.normalize(written))) {
+    // a literal that starts with ./ or ../ is also read from the naming file's own folder, as an import is
+    const relative = /^\.\.?\//.test(literal) ? [`${dirname(file)}/${literal.replace(/\/$/, "")}`] : [];
+    for (const candidate of [...new Set([path, `${dirname(file)}/${path}`, ...relative].map((written) => posix.normalize(written)))]) {
       if (path === "" || candidate === "." || candidate.startsWith("..") || !existsSync(join(root, candidate))) continue;
       const key = statSync(join(root, candidate)).isDirectory() ? `${candidate}/x` : candidate;
       (named.get(key) ?? named.set(key, new Set()).get(key)!).add(file);
@@ -44,31 +46,31 @@ function namedPaths(sources: string[]): Map<string, Set<string>> {
 
 describe("a pull request's reach into the browser jobs", () => {
   const KEPT: [string, string[][]][] = [
-    ["the client", [["src/App.tsx"]]],
-    ["the server beside the client", [["server/index.ts", "src/App.tsx"]]],
-    ["the wire contract", [["shared/protocol.ts"]]],
+    ["the client", [["apps/web/src/App.tsx"]]],
+    ["the server beside the client", [["apps/host/index.ts", "apps/web/src/App.tsx"]]],
+    ["the wire contract", [["packages/protocol/protocol.ts"]]],
     ["a browser script", [["scripts/sidebar-filter-demo-regression.ts"]]],
-    ["the demo", [["site/demo/transport.ts"]]],
-    ["the relay", [["relay/src/worker.ts"]]],
-    ["the desktop app", [["app/electron/src/browserTabs.ts"]]],
+    ["the demo", [["apps/web/site/demo/transport.ts"]]],
+    ["the relay", [["apps/relay/worker.ts"]]],
+    ["the desktop app", [["apps/desktop/src/main.ts"]]],
     ["the PTY host", [["crates/pty-sidecar/src/main.rs"]]],
     ["a dependency", [["bun.lock"]]],
     ["ci.yml itself", [[".github/workflows/ci.yml"]]],
     ["the action its jobs set up with", [[".github/actions/setup-ci/action.yml"]]],
     ["this script", [["scripts/ci-browser-reach.sh"]]],
-    ["a server fixture, a test file among them", [["server/fixtures/prompt.txt"], ["server/fixtures/case.test.ts"], ["server/index.ts", "server/fixtures/prompt.txt"]]],
-    ["the server beside the wire contract or a folder the list does not name", [["shared/protocol.ts", "server/index.ts"], ["server/index.ts", "plugins/new/index.ts"]]],
+    ["a server fixture, a test file among them", [["apps/host/fixtures/prompt.txt"], ["apps/host/fixtures/case.test.ts"], ["apps/host/index.ts", "apps/host/fixtures/prompt.txt"]]],
+    ["the server beside the wire contract or a folder the list does not name", [["packages/protocol/protocol.ts", "apps/host/index.ts"], ["apps/host/index.ts", "plugins/new/index.ts"]]],
     ["the release summaries the server reads for its update notes", [["release-summaries.json"]]],
-    ["a docs page a browser script reads its example from, beside a unit test", [["docs/themes.md", "server/access.test.ts"]]],
-    ["the notices the client build bundles", [["THIRD_PARTY_NOTICES.md", "server/access.test.ts"]]],
-    ["the worker folder a browser script copies", [["telemetry/src/worker.ts"]]],
+    ["a docs page a browser script reads its example from, beside a unit test", [["docs/themes.md", "apps/host/services/access/access.test.ts"]]],
+    ["the notices the client build bundles", [["THIRD_PARTY_NOTICES.md", "apps/host/services/access/access.test.ts"]]],
+    ["the worker folder a browser script copies", [["apps/telemetry/worker.ts"]]],
     ["the attributes that decide how every script is checked out", [[".gitattributes"]]],
     ["a folder the list does not name", [["plugins/new/index.ts"]]],
-    ["a test file in a folder a browser script takes in whole", [["scripts/skill-menu-cases/codex-helper.test.ts"], ["public/render.html/example.test.ts"], ["public/demo-transport.js/smoke.test.ts"]]],
-    ["a test file outside the folders unit tests live in", [[".env-cache.test.ts"], ["shared/copy.test.tsx"], ["app/electron/src/tabs.test.ts"], ["site/demo/transport.test.ts"]]],
-    ["a folder's own name, which is no path inside it", [["push-relay"]]],
+    ["a test file in a folder a browser script takes in whole", [["scripts/skill-menu-cases/codex-helper.test.ts"], ["apps/web/public/render.html/example.test.ts"], ["apps/web/public/demo-transport.js/smoke.test.ts"]]],
+    ["a test file outside the folders unit tests live in", [[".env-cache.test.ts"], ["packages/protocol/copy.test.tsx"], ["apps/desktop/src/tabs.test.ts"], ["apps/web/site/demo/transport.test.ts"]]],
+    ["a folder's own name, which is no path inside it", [["apps/push-relay"]]],
     ["a name git quotes", [["\"docs/\\303\\251.md\""]]],
-    ["one reaching path among others that do not", [["push-relay/src/index.ts", "changelog.d/fix.md", "src/lib/api.ts"]]],
+    ["one reaching path among others that do not", [["apps/push-relay/worker.ts", "changelog.d/fix.md", "apps/web/src/lib/api.ts"]]],
     ["no path at all", [[]]],
   ];
   it.each(KEPT)("keeps them for %s", (_, lists) => {
@@ -76,28 +78,29 @@ describe("a pull request's reach into the browser jobs", () => {
   });
 
   it.each([
-    ["unit tests", ["server/relay/service.test.ts", "src/components/Sidebar.test.tsx", "scripts/ci-runner-route.test.ts", "integrations/gjc.test.ts"]],
-    ["the terminal client", ["tui/main.ts", "tui/view/paint.ts"]],
-    ["the push worker and the site", ["push-relay/src/index.ts", "ovis-site/index.html"]],
-    ["the phone and native apps' own folders", ["app/android/app/build.gradle", "app/ios/App/Info.plist", "app/windows/Program.cs", "app/mac/Ovis.swift", "app/store/listing.json"]],
+    ["unit tests", ["apps/host/relay/service.test.ts", "apps/web/src/components/Sidebar.test.tsx", "scripts/ci-runner-route.test.ts", "apps/host/integrations/gjc.test.ts"]],
+    ["the terminal client", ["apps/tui/main.ts", "apps/tui/view/paint.ts"]],
+    ["the push worker and the site", ["apps/push-relay/worker.ts", "ovis-site/index.html"]],
+    ["the phone apps' own folders", ["apps/mobile/android/app/build.gradle", "apps/mobile/ios/App/Info.plist", "apps/mobile/store/listing.json"]],
     ["the installers", ["install.sh", "install.ps1"]],
     ["the runner launcher", ["scripts/self-hosted-runner/run.sh"]],
     ["another workflow", [".github/workflows/beta.yml", ".github/workflows/remote-bundles.yml"]],
-    ["a changelog fragment beside a unit test", ["changelog.d/fix.md", "server/store.test.ts"]],
+    ["a changelog fragment beside a unit test", ["changelog.d/fix.md", "apps/host/store.test.ts"]],
   ])("leaves them out for %s", (_, paths) => {
     expect(reach(...paths)).toBe("browser=false\n");
   });
 
   it.each([
-    ["the server", ["server/index.ts"]],
-    ["a helper of tests a live script may load", ["server/relay/test-helpers.ts"]],
-    ["the server beside paths that cannot reach the jobs", ["push-relay/src/index.ts", "server/http.ts", "changelog.d/fix.md", "server/http.test.ts"]],
+    ["the server", ["apps/host/index.ts"]],
+    ["the hc package", ["packages/hc/connection.ts"]],
+    ["a helper of tests a live script may load", ["apps/host/relay/test-helpers.ts"]],
+    ["the server beside paths that cannot reach the jobs", ["apps/push-relay/worker.ts", "apps/host/platform/http.ts", "changelog.d/fix.md", "apps/host/platform/http.test.ts"]],
   ])("runs only the scripts that can load the server for %s", (_, paths) => {
     expect(reach(...paths)).toBe("browser=live\n");
   });
 
   it("reads a last line that has no newline", () => {
-    const result = spawnSync("bash", [join(root, "scripts/ci-browser-reach.sh")], { input: "push-relay/src/index.ts\nsrc/App.tsx", encoding: "utf8" });
+    const result = spawnSync("bash", [join(root, "scripts/ci-browser-reach.sh")], { input: "apps/push-relay/worker.ts\napps/web/src/App.tsx", encoding: "utf8" });
     expect(result.stdout).toBe("browser=true\n");
   });
 
@@ -105,9 +108,17 @@ describe("a pull request's reach into the browser jobs", () => {
     "scripts/conventions.test.ts": ["scripts/demo-server.ts"],
   };
 
+  it("reads a path a script names relative to its own folder, `../` included", () => {
+    const named = namedPaths(["scripts/check/isolation.ts"]);
+    for (const path of ["scripts/disposable-config.ts", "scripts/test-shell.ts", "scripts/check/process-groups.ts"]) expect(named.get(path), path).toEqual(new Set(["scripts/check/isolation.ts"]));
+  });
+
   it("leaves out no path that a browser job's script names", () => {
     const lane = serialBrowserScripts();
-    const sources = [...new Set([...lane, "vite.config.ts", "scripts/build-cache.ts", "scripts/ci-browser-parallel.ts", "scripts/ci-browser.sh", "scripts/demo-server.ts", "scripts/test-herdr.ts", "scripts/test-shell.ts", "scripts/ci-chromium.sh", "scripts/ci-ffmpeg.sh", "scripts/check.ts"])].filter((file) => existsSync(join(root, file)));
+    const sources = [...new Set([...lane, "apps/web/vite.config.ts", "scripts/build-cache.ts", "scripts/ci-browser-parallel.ts", "scripts/ci-browser.sh", "scripts/demo-server.ts", "scripts/test-herdr.ts", "scripts/test-shell.ts", "scripts/ci-chromium.sh", "scripts/ci-ffmpeg.sh", "scripts/check.ts", "scripts/check/isolation.ts",
+      // the parts scripts/ui-regression.ts and scripts/file-viewer-regression.ts run from files of their own
+      "scripts/ui-composer-regression.ts", "scripts/ui-workspaces-regression.ts", "scripts/ui-parts-regression.ts",
+      "scripts/file-viewer-reader-regression.ts", "scripts/file-viewer-panel-regression.ts", "scripts/file-viewer-transitions-regression.ts"])].filter((file) => existsSync(join(root, file)));
     expect(lane.length).toBeGreaterThan(100);
     const named = namedPaths(sources);
     for (const script of lane) (named.get(script) ?? named.set(script, new Set()).get(script)!).add("scripts/ci-browser.sh");
@@ -128,9 +139,10 @@ describe("a pull request's reach into the browser jobs", () => {
       expect(demoOnly).not.toContain(live);
     }
     const loaded = new Set(demoOnly.flatMap((script) => [...importClosure(root, script).files]));
-    expect([...loaded].filter((file) => file.startsWith("server/")), "A script left out for a server-only change loads a file of the server").toEqual([]);
+    const hostFile = (path: string) => /^(?:server|apps\/(?:host|cli)|packages\/hc)\//.test(path);
+    expect([...loaded].filter(hostFile), "A script left out for a server-only change loads a file of the server").toEqual([]);
     const named = namedPaths([...loaded].filter((file) => file.startsWith("scripts/")));
-    expect([...named.keys()].filter((path) => path.startsWith("server/")), "A script left out for a server-only change names a file of the server").toEqual([]);
+    expect([...named.keys()].filter(hostFile), "A script left out for a server-only change names a file of the server").toEqual([]);
   });
 });
 

@@ -58,8 +58,15 @@ test("the deploy job runs exactly its pinned steps: no checkout, no local action
     "Require the Cloudflare secrets",
     "Deploy the shell to the Pages preview branch",
     "Verify the preview serves this revision",
+    "Fetch the previous release's shell",
+    "Check and unpack the previous release's shell",
+    "Read the previous release's revision",
+    "Deploy the previous release's shell to the Pages preview branch",
+    "Verify the preview serves the previous release",
+    "Say the preview is rolled back",
   ]);
-  for (const step of deploy().steps!) expect(step.if).toBeUndefined();
+  for (const step of deploy().steps!.slice(0, 7)) expect(step.if).toBeUndefined();
+  for (const step of deploy().steps!.slice(7)) expect(step.if?.startsWith("failure() && steps.verify.outcome == 'failure'")).toBe(true);
   expect(find(deploy(), (step) => step.name === "Check and unpack the shell").env).toEqual({ EXPECTED_SHA256: "${{ needs.shell-build.outputs.sha256 }}" });
   expect(backgroundProblems("shell-deploy", deploy())).toEqual([]);
 });
@@ -68,7 +75,7 @@ test("it waits in production on a GitHub-hosted runner, reading only", () => {
   const environment = deploy().environment;
   expect(typeof environment === "string" ? environment : environment?.name).toBe("production");
   expect(deploy()["runs-on"]).toBe("ubuntu-24.04");
-  expect(deploy().permissions).toEqual({ contents: "read" });
+  expect(deploy().permissions).toEqual({ contents: "read", attestations: "read" });
   expect(deploy()["timeout-minutes"]).toBeGreaterThan(0);
 });
 
@@ -85,15 +92,37 @@ test("it deploys release.yml's pinned wrangler to the fixed preview branch of th
   expect(url).toBe("https://preview.ovis-app.pages.dev");
   const environment = deploy().environment;
   expect(typeof environment === "string" ? undefined : environment?.url).toBe(`${url}/`);
-  expect(find(deploy(), (step) => step.env?.SHELL_BUILD_URL !== undefined).env).toEqual({ SHELL_BUILD_URL: `${url}/build.json`, EXPECTED_REVISION: "${{ github.sha }}" });
+  expect(find(deploy(), (step) => step.name === "Verify the preview serves this revision").env).toEqual({ SHELL_BUILD_URL: `${url}/build.json`, EXPECTED_REVISION: "${{ inputs.rehearse_rollback && 'rehearsal-no-build-has-this-revision' || github.sha }}" });
   const release = parseWorkflow(join(root, ".github/workflows/release.yml")).jobs["shell-deploy"]!;
   expect(find(deploy(), (step) => step.name === "Install the pinned wrangler").run).toBe(find(release, (step) => step.name === "Install the pinned wrangler").run);
 });
 
-test("only the deploy step receives the Cloudflare secrets; the check before it sees only whether they are set", () => {
+test("only the two steps that run the pinned wrangler receive the Cloudflare secrets: the deploy and the rollback's redeploy", () => {
   expect(deployIndex()).toBeGreaterThanOrEqual(0);
-  expect(secretProblems(preview(), "shell-deploy", deployIndex())).toEqual([]);
-  expect(deployStep().env).toEqual({ CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}", CLOUDFLARE_ACCOUNT_ID: "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}" });
+  const redeploy = deploy().steps!.findIndex((step) => step.name === "Deploy the previous release's shell to the Pages preview branch");
+  expect(redeploy).toBeGreaterThan(deployIndex());
+  expect(secretProblems(preview(), "shell-deploy", [deployIndex(), redeploy])).toEqual([]);
+  const secrets = { CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}", CLOUDFLARE_ACCOUNT_ID: "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}" };
+  expect(deployStep().env).toEqual(secrets);
+  expect(deploy().steps![redeploy]!.env).toEqual(secrets);
+});
+
+test("a rehearsal fails the probe on purpose, and the rollback runs release.yml's own steps on the preview branch only, never main", () => {
+  expect(preview().on).toEqual({ workflow_dispatch: { inputs: { rehearse_rollback: expect.objectContaining({ type: "boolean", default: false }) } } });
+  const release = parseWorkflow(join(root, ".github/workflows/release.yml")).jobs["shell-deploy"]!;
+  const named = (job: Job, name: string): Step => find(job, (step) => step.name === name);
+  for (const name of ["Fetch the previous release's shell", "Check and unpack the previous release's shell", "Read the previous release's revision"])
+    expect(named(deploy(), name).run).toBe(named(release, name).run);
+  // the preview alone may take any release, the newest: it has no release of its own to stay below
+  expect(named(deploy(), "Fetch the previous release's shell").env).toEqual({ ...named(release, "Fetch the previous release's shell").env, RELEASE_TAG: "", ANY_RELEASE: "true" });
+  const conditions = deploy().steps!.slice(7).map((step) => step.if);
+  expect(conditions).toEqual(release.steps!.slice(7).map((step) => step.if!.replace("steps.cloudflare.outputs.ready == 'true' && ", "")));
+  const redeploy = named(deploy(), "Deploy the previous release's shell to the Pages preview branch").run!;
+  expect(redeploy).toBe(named(release, "Deploy the previous release's shell to Cloudflare Pages").run!.replace("--branch main", "--branch preview"));
+  expect(flag(redeploy, "branch")).toBe("preview");
+  expect(named(deploy(), "Verify the preview serves the previous release").run).toBe(named(deploy(), "Verify the preview serves this revision").run);
+  expect(named(deploy(), "Verify the preview serves the previous release").env?.SHELL_BUILD_URL).toBe("https://preview.ovis-app.pages.dev/build.json");
+  for (const step of deploy().steps!) expect(flag(step.run ?? "", "branch") ?? "preview").toBe("preview");
 });
 
 const withDir = async (body: (dir: string) => Promise<void>): Promise<void> => {

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, type BrowserContext, type CDPSession, type Locator, type Page } from "playwright-core";
-import { manifestBody } from "../server/static.ts";
+import { manifestBody } from "../apps/host/routes/static.ts";
 import { ensureEvidenceDir, saveEvidence } from "./browser-page.ts";
 import { chromePath } from "./chrome-path.ts";
 import { buildDemoApp } from "./demo-build.ts";
@@ -170,7 +170,7 @@ try {
       await context.close();
     }
   } finally {
-    server.stop(true);
+    await server.stop(true);
   }
 } catch (error) {
   failed = true;

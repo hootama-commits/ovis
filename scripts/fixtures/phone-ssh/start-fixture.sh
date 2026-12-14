@@ -38,6 +38,6 @@ echo "$pane" > logs/agent-pane-id
 herdr pane run "$pane" claude >/dev/null
 
 cd /opt/ovis
-HOST=127.0.0.1 PORT=7317 setsid bun server/index.ts >"$HOME/logs/ovis.log" 2>&1 < /dev/null &
+HOST=127.0.0.1 PORT=7317 setsid bun apps/host/index.ts >"$HOME/logs/ovis.log" 2>&1 < /dev/null &
 wait_for "ovis server" curl -fsS -o /dev/null http://127.0.0.1:7317/api/health
 echo "start-fixture: herdr, stand-in claude (pane $pane) and Ovis on 127.0.0.1:7317 are up"

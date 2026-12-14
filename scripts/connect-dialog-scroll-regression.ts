@@ -4,18 +4,18 @@
  * with no QR code above them. The PC's ssh config and Tailscale status are fixtures, never the runner's own.
  * Imported by ui-regression.ts; runs alone too.
  */
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, type Browser } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { UsageService } from "../server/usage.ts";
-import type { RemoteAccess } from "../shared/protocol.ts";
+import { createServer } from "../apps/host/index.ts";
+import { UsageService } from "../apps/host/services/usage/usage.ts";
+import type { RemoteAccess } from "../packages/protocol/protocol.ts";
 import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 import { openPhoneSettings } from "./relay-panel-regression.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
 const WINDOW_H = 380;
 const TAILNET_PCS = ["old-desktop", "home-server", "winvm", "nuc", "macbookair", "home-window"];
@@ -37,7 +37,7 @@ export async function checkConnectDialogScroll(browser: Browser): Promise<void> 
   writeFileSync(join(sshDir, "config"), [...Array.from({ length: 14 }, (_, index) => `Host box${index}\n  HostName box${index}.example.com\n  User me\n`),
     `Host ${LONG_ALIAS}\n  HostName 100.64.0.10\n  User ${LONG_USER}\n`].join(""));
   const status = tailscaleStatus();
-  const server = createServer({
+  const server = createServer({ distDir: runClientDir(),
     port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, sidecar: false, usage: new UsageService(undefined, []), registerBridge: false,
     tailnetPcs: { readStatus: async () => status }, sshCandidates: { sshDir, home: stateDir, readStatus: async () => status },
   });
@@ -106,12 +106,14 @@ export async function checkConnectDialogScroll(browser: Browser): Promise<void> 
     console.log("PASS Add a connection on a short window: header and tabs stay, the body scrolls to each tab's end, Tailscale's six PCs with no QR code above them");
   } finally {
     await context.close();
-    server.stop();
+    await server.stop();
     rmSync(stateDir, { recursive: true, force: true });
   }
 }
 
 if (import.meta.main) {
+  await ensureBuiltClient("connect-dialog-scroll-regression");
+  await import("./test-herdr.ts");
   const browser = await chromium.launch({ executablePath: chromePath() });
   try { await checkConnectDialogScroll(browser); } finally { await browser.close(); }
 }

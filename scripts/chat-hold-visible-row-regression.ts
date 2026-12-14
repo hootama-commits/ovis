@@ -97,6 +97,6 @@ try {
   console.log(`ok: ${result.reading} stayed at ${result.afterMeasure.toFixed(1)} px while ${result.uncovered.length} uncovered rows were measured late`);
 } finally {
   await browser?.close();
-  server?.stop(true);
+  await server?.stop(true);
   rmSync(root, { recursive: true, force: true });
 }

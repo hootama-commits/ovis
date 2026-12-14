@@ -1,0 +1,36 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "verbatimModuleSyntax": true,
+    "exactOptionalPropertyTypes": true,
+    "lib": [
+      "ES2022"
+    ],
+    "types": [
+      "bun"
+    ],
+    "composite": true,
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": ".",
+    "outDir": "../../.tsbuild/sdk-bun",
+    "tsBuildInfoFile": "../../.tsbuild/sdk-bun.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "../fap-link/tsconfig.bun.json"
+    },
+    {
+      "path": "../hc/tsconfig.bun.json"
+    },
+    {
+      "path": "../protocol/tsconfig.bun.json"
+    }
+  ],
+  "include": [
+    "**/*.ts"
+  ]
+}

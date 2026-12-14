@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import installGjcIntegration, { GJC_INTEGRATION_OWNERSHIP_BANNER } from "./install-gjc-integration.ts";
+import { stageServerArtifact } from "./server-artifact.ts";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -90,8 +91,26 @@ it("bundles the extension's internal modules into the installed standalone JavaS
   const output = readFileSync(result.path, "utf8");
   expect(result.action).toBe("installed");
   expect(output).toContain("session_start");
-  expect(output).not.toMatch(/from ["']\.\.\/(?:server|shared)\//);
+  expect(output).not.toMatch(/from ["'](?:\.\.\/)+(?:server|shared|packages)\//);
   expect(output.split("\n").slice(0, 2)).toEqual(["// @bun", GJC_INTEGRATION_OWNERSHIP_BANNER]);
+});
+
+it("installs the shipped integrations from the staged server without a source checkout", async () => {
+  const home = agentDir();
+  const dir = join(home, "stage"), dist = join(home, "dist"), pi = join(home, "pi");
+  mkdirSync(dist);
+  writeFileSync(join(dist, "index.html"), "<title>fixture</title>");
+  await stageServerArtifact({ platform: "linux-x64", dir, dist, build: async (_, out) => writeFileSync(out, "") });
+  for (const [installer, extension, agent] of [
+    ["gjc", "gjc", join(home, ".gjc", "agent")], ["pi", "pi-ask", pi],
+  ] as const) {
+    const result = Bun.spawnSync([process.execPath, join(dir, "scripts", `install-${installer}-integration.js`)], {
+      cwd: dir, env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: pi },
+    });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    const shipped = readFileSync(join(dir, "integrations", `${extension}.js`), "utf8").replace(/^\/\/ @bun\r?\n/, "");
+    expect(readFileSync(join(agent, "extensions", "herdr-web-ui.js"), "utf8")).toContain(shipped.trimEnd());
+  }
 });
 
 it("preserves the Bun pragma when replacing an extension with a second-line ownership banner", async () => {

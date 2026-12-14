@@ -4,4 +4,4 @@
 * text=auto eol=lf
 
 # raw terminal output recorded from real CLIs: kept byte for byte, carriage returns included
-server/fixtures/**/*.pty -text
+apps/host/fixtures/**/*.pty -text

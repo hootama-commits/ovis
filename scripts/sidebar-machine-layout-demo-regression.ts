@@ -8,6 +8,7 @@ import { chromePath } from "./chrome-path.ts";
 import { openPcMenu, pcMenuItems } from "./pc-menu.ts";
 import { prepareMachineControlsDemo } from "./sidebar-machine-controls-fixture.ts";
 import { serveDemo } from "./demo-server.ts";
+import { drawsNoDroplet } from "./draws-no-droplet.ts";
 
 const app = mkdtempSync(join(tmpdir(), "herdr-sidebar-machine-layout-"));
 const evidenceDir = process.env.UI_EVIDENCE_DIR;
@@ -175,13 +176,35 @@ async function offRow(page: Page, group: Locator, scenario: Scenario): Promise<v
   // a 240 px sidebar has no room beside the words: Check again goes under them
   if (scenario.desktopSidebar && (scenario.sidebarWidth ?? 240) === 240) assert.ok(fit.button.top >= fit.words.bottom - 1, `${scenario.name} Check again wraps under the words in a narrow sidebar: ${JSON.stringify(fit)}`);
   if (scenario.screenshots && evidenceDir) await page.screenshot({ path: join(evidenceDir, `sidebar-machine-layout-${scenario.name}-off.png`) });
-  const reads = await getHook(page, "calls.sessionReads") as number;
+  // Check again is held RECHECK_HOLD_MS (MachineOffLine.tsx) from its press, whatever the read answers, and a loaded runner
+  // can outlast that before it looks. So the page catches the hold as it is drawn and presses again there: the timer that
+  // ends the hold is set only after that drawing, and cannot run before it. (Playwright waits for an aria-disabled button
+  // to be enabled, which would press it after the hold.) The PC's group stays while its row is drawn again, so the button
+  // is looked up anew in it each time; a press counts its read as it asks (the fixture's fetch), so the counts on either
+  // side of the second press tell the two presses apart.
+  const held = await group.evaluateHandle((pc) => {
+    const calls = (window as unknown as { machineControlsFixture: { calls: { sessionReads: number } } }).machineControlsFixture.calls;
+    const current = () => pc.querySelector<HTMLElement>(".machine-off .machine-recheck");
+    const seen: { free: boolean; reads: number; before: number | null; after: number | null } = { free: current()?.getAttribute("aria-disabled") === null, reads: calls.sessionReads, before: null, after: null };
+    new MutationObserver((_, observer) => {
+      const button = current();
+      if (button?.getAttribute("aria-disabled") !== "true") return;
+      observer.disconnect();
+      seen.before = calls.sessionReads;
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      seen.after = calls.sessionReads;
+    }).observe(pc, { subtree: true, childList: true, attributes: true, attributeFilter: ["aria-disabled"] });
+    return seen;
+  });
+  const { free, reads } = await held.evaluate((seen) => ({ free: seen.free, reads: seen.reads }));
+  assert.equal(free, true, `${scenario.name} Check again is free before a press`);
   await press(button, scenario);
-  await page.waitForFunction((count) => (window as unknown as { machineControlsFixture: { calls: { sessionReads: number } } }).machineControlsFixture.calls.sessionReads === count, reads + 1);
-  assert.equal(await button.getAttribute("aria-disabled"), "true", `${scenario.name} Check again is held after a press`);
-  // Playwright waits for an aria-disabled button to be enabled, which would press it after the hold: the click is sent now
-  await button.dispatchEvent("click");
-  assert.equal(await getHook(page, "calls.sessionReads"), reads + 1, `${scenario.name} a second press while held asks nothing`);
+  await page.waitForFunction((seen) => seen.after !== null, held, { timeout: 10_000 })
+    .catch((cause: unknown) => { throw new Error(`${scenario.name} Check again is held after a press`, { cause }); });
+  const counts = await held.evaluate((seen) => ({ before: seen.before, after: seen.after }));
+  assert.equal(counts.before, reads + 1, `${scenario.name} the press asks once, before its hold is drawn`);
+  assert.equal(counts.after, reads + 1, `${scenario.name} a second press while held asks nothing`);
+  assert.equal(await getHook(page, "calls.sessionReads"), reads + 1, `${scenario.name} nothing asks again later`);
   await button.focus();
   await setRemote({ state: "connected", error: null });
   await row.waitFor({ state: "detached" });
@@ -234,6 +257,8 @@ async function withScenario(browser: Awaited<ReturnType<typeof chromium.launch>>
   });
   const errors: string[] = [];
   try {
+    // the demo's Done droplet comes over the drawer's first PC at a phone's width: a held touch on it keeps it up
+    await drawsNoDroplet(context);
     await context.addInitScript((setting) => {
       localStorage.setItem("ovis:settings", JSON.stringify({ language: setting.language, theme: setting.theme, density: setting.density, defaultView: "chat" }));
       if (setting.sidebarWidth !== null) localStorage.setItem("ovis:sidebar-width", String(setting.sidebarWidth));
@@ -399,6 +424,6 @@ try {
   console.log(`PASS sidebar machine layout regression${geometryOnly ? " (geometry-only)" : ""}`);
 } finally {
   await browser?.close();
-  server?.stop(true);
+  await server?.stop(true);
   rmSync(app, { recursive: true, force: true });
 }

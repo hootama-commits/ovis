@@ -1,0 +1,34 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "exactOptionalPropertyTypes": true,
+    "lib": [
+      "ES2022",
+      "ES2024.Promise",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [],
+    "composite": true,
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": ".",
+    "outDir": "../../.tsbuild/crypto-web",
+    "tsBuildInfoFile": "../../.tsbuild/crypto-web.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "./vendor/paseo-e2ee"
+    }
+  ],
+  "include": [
+    "**/*.ts"
+  ],
+  "exclude": [
+    "**/*.test.ts",
+    "**/*test-helpers.ts",
+    "vendor/**",
+    "fixtures/**"
+  ]
+}

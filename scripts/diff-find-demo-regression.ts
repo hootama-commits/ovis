@@ -46,7 +46,7 @@ async function shot(page: Page, name: string, state: string): Promise<void> {
 }
 /**
  * The page's clock is Playwright's (installed before the load, it runs on its own): run past the demo's
- * one-shot turn completion (site/demo/transport.ts, 4500 ms after load), so every shot shows its
+ * one-shot turn completion (apps/web/site/demo/transport.ts, 4500 ms after load), so every shot shows its
  * finished status, and its finish droplet is not drawn, as in terminal-keyboard-demo-regression.ts.
  */
 async function pastDemoTurn(page: Page): Promise<void> {

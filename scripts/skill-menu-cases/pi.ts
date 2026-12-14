@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { SlashCommand } from "../../shared/protocol.ts";
+import type { SlashCommand } from "../../packages/protocol/protocol.ts";
 import { agentBuiltins, type CaseRun } from "../skill-menu-case.ts";
 
 // pi's `/` menu and its skill chips: pi's own builtins, one of the person's prompt templates and
@@ -33,12 +33,12 @@ export const expect = async ({ page, width, box, menu, scenario, log, clear, row
     await menu.locator(".menu-item").filter({ hasText: "/compact" }).waitFor();
     assert.equal(await box.getAttribute("aria-expanded"), "true", "the same pane's own / menu opens");
     const rows = await rowNames();
-    assert.ok(rows.includes("tree"), `the menu lists tree, a terminal command: ${rows.join(" ")}`);
+    assert.ok(!rows.includes("tree"), `the menu omits terminal-only tree: ${rows.join(" ")}`);
     // /debug and the other builtins pi's own menu hides stay out of it, though pi runs them when typed
     assert.deepEqual([...rows].sort(), commands.filter((command) => command.visibility !== "agent-hidden").map((command) => command.name).sort(), "every pi command but those pi hides is offered, once");
     assert.ok(commands.some((command) => command.name === "debug" && command.visibility === "agent-hidden"), "pi's hidden builtins are still in its command list");
     const headings = await menu.locator(".menu-heading").allTextContents();
-    assert.deepEqual(headings, ["Built in", "User", "Your skills", "Terminal commands"], "pi's builtins, the person's template, their skills and the terminal commands under their own headings");
+    assert.deepEqual(headings, ["Built in", "User", "Your skills"], "pi's builtins, the person's template and their skills under their own headings");
     await menuFits("E");
     await rowsBrief("E");
     await menu.evaluate((node) => { node.scrollTop = node.scrollHeight; });

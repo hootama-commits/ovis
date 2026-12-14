@@ -1,0 +1,24 @@
+{
+  "skill": "skills/ovis-setup/SKILL.md",
+  "commands": [
+    { "name": "ovis status", "help": ["bun", "scripts/plugin.ts", "status", "--help"], "expect": ["Usage: ovis status"] },
+    { "name": "ovis add", "help": ["bun", "scripts/plugin.ts", "add", "--help"], "expect": ["Usage: ovis add"] },
+    { "name": "ovis logout", "help": ["bun", "scripts/plugin.ts", "logout", "--help"], "expect": ["Usage: ovis logout"] },
+    { "name": "install.sh", "help": ["sh", "install.sh", "--help"], "expect": ["usage: curl -fsSL https://ovis.sh/install.sh"] }
+  ],
+  "system": ["sh", "uname", "curl", "nohup", "tail"],
+  "files": ["INSTALL.md", "docs/agent-setup.md", "install.sh", "install.ps1"],
+  "facts": [
+    { "file": "install.ps1", "contains": "[-Add] [-Account <id>] [-NoService] [-Headless] [-Help]" },
+    { "file": "install.sh", "contains": "this PC was not added to your Ovis account" },
+    { "file": "install.ps1", "contains": "this PC was not added to your Ovis account" },
+    { "file": "install.sh", "contains": "the app is not running" },
+    { "file": "install.sh", "contains": "herdr did not start" },
+    { "file": "install.sh", "contains": "this Ovis release does not check the account" },
+    { "file": "install.sh", "contains": "Ovis runs now at" },
+    { "file": "install.ps1", "contains": "this PC is in another Ovis account" },
+    { "file": "apps/cli/plugin-link-local.ts", "contains": "the account service did not answer" },
+    { "file": "apps/cli/plugin.ts", "contains": "waiting_for_add" },
+    { "file": "apps/cli/plugin.ts", "contains": "account_known" }
+  ]
+}

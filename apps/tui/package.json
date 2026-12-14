@@ -1,0 +1,14 @@
+{
+  "name": "@ovis/tui",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "ovis tui: the terminal screen",
+  "purpose": "The terminal screen: it runs in a terminal, not a browser, so it has its own entry and renderer.",
+  "dependencies": {
+    "@ovis/hc": "workspace:*",
+    "@ovis/ghostty-wasm": "workspace:*",
+    "@ovis/protocol": "workspace:*"
+  }
+}

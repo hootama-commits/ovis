@@ -1,0 +1,30 @@
+{
+  "name": "@ovis/desktop",
+  "productName": "Ovis",
+  "desktopName": "ovis.desktop",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Run your coding agents and follow them from this computer, a browser or your phone",
+  "purpose": "The Electron app, with its own build and installers per platform.",
+  "author": "devswha",
+  "license": "MIT",
+  "homepage": "https://ovis.sh",
+  "main": "out/main.js",
+  "scripts": {
+    "stage": "bun scripts/build.ts stage",
+    "start": "bun scripts/build.ts bundle && electron .",
+    "dist": "bun scripts/build.ts",
+    "typecheck": "tsc --noEmit -p .",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@ovis/hc": "workspace:*",
+    "@ovis/host": "workspace:*",
+    "@ovis/protocol": "workspace:*",
+    "@types/bun": "1.4.5",
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0",
+    "electron-updater": "6.8.11",
+    "typescript": "7.0.2"
+  }
+}

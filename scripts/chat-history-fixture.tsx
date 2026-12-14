@@ -1,19 +1,24 @@
 import React, { Profiler, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { HISTORY_PROMPTS, SettingsProvider } from "../src/lib/settings.ts";
-import { terminalColors } from "../src/lib/themes.ts";
-import { PaneTerminal } from "../src/components/PaneTerminal.tsx";
-import { ChatView } from "../src/components/ChatView.tsx";
-import { useWholeOutput } from "../src/lib/useWholeOutput.ts";
-import { MachineContext } from "../src/lib/machineContext.tsx";
-import { useUpdates } from "../src/lib/updates.ts";
-import { observePaneSessions, paneSessionKey, prefetchPaneConversation } from "../src/lib/api.ts";
-import { UpdateNotice } from "../src/components/UpdateControls.tsx";
-import "../src/styles.css";
+import { HISTORY_PROMPTS, SettingsProvider } from "../apps/web/src/lib/settings.ts";
+import { terminalColors } from "../apps/web/src/lib/themes.ts";
+import { PaneTerminal } from "../apps/web/src/components/PaneTerminal.tsx";
+import { ChatView } from "../apps/web/src/components/ChatView.tsx";
+import { useWholeOutput } from "../apps/web/src/lib/useWholeOutput.ts";
+import { MachineContext } from "../apps/web/src/lib/machineContext.tsx";
+import { useUpdates } from "../apps/web/src/lib/updates.ts";
+import { observePaneSessions } from "../apps/web/src/lib/liveSessions.ts";
+import { paneSessionKey } from "../packages/protocol/live-session.ts";
+import { prefetchPaneConversation } from "../apps/web/src/lib/api.ts";
+import { UpdateNotice } from "../apps/web/src/components/UpdateControls.tsx";
+import { loadKatex } from "../apps/web/src/components/Markdown.tsx";
+import "../apps/web/src/styles.css";
 
-declare global { interface Window { qa: { requests: { url: string; signal: AbortSignal; resolve: (text: string) => void; reject: () => void }[]; commits: string[][]; answered: string[]; target: (url: string, scope: string) => void; chat: (pane: string, machine?: string) => void; select: (pane: string, machine: string, agent?: string) => void; refresh: () => void; session: (pane: string, value: string) => void; press: (pane: string) => void; visible: (visible: boolean) => void } } }
+declare global { interface Window { qa: { requests: { url: string; signal: AbortSignal; resolve: (text: string) => void; reject: () => void }[]; commits: string[][]; answered: string[]; target: (url: string, scope: string) => void; chat: (pane: string, machine?: string) => void; select: (pane: string, machine: string, agent?: string) => void; refresh: () => void; session: (pane: string, value: string) => void; press: (pane: string) => void; visible: (visible: boolean) => void; katex: () => Promise<"loaded" | "failed"> } } }
 const nativeFetch = window.fetch;
-window.qa = { requests: [], commits: [], answered: [], target: () => {}, chat: () => {}, select: () => {}, refresh: () => {}, session: () => {}, press: () => {}, visible: () => {} };
+window.qa = { requests: [], commits: [], answered: [], target: () => {}, chat: () => {}, select: () => {}, refresh: () => {}, session: () => {}, press: () => {}, visible: () => {},
+  // how the page's one KaTeX load ended: call it once an expression has started that load
+  katex: () => loadKatex().then(() => "loaded" as const, () => "failed" as const) };
 const rosterSessions = new Map<string, string>();
 let rosterChanged = () => {};
 window.qa.session = (pane, value) => {

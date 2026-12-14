@@ -1,0 +1,45 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "exactOptionalPropertyTypes": true,
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [
+      "bun"
+    ],
+    "composite": true,
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": "../..",
+    "outDir": "../../.tsbuild/cli",
+    "tsBuildInfoFile": "../../.tsbuild/cli.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "../../tsconfig.server.json"
+    },
+    {
+      "path": "../tui/tsconfig.json"
+    },
+    {
+      "path": "../../packages/account/tsconfig.web.json"
+    },
+    {
+      "path": "../../packages/sdk/tsconfig.bun.json"
+    }
+  ],
+  "include": [
+    "**/*.ts"
+  ],
+  "exclude": [
+    "**/*.test.ts",
+    "plugin-port.ts",
+    "plugin-settings.ts",
+    "plugin-tui-waiter.ts",
+    "plugin-tui.ts"
+  ]
+}

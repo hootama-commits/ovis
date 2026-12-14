@@ -1,0 +1,5 @@
+{
+  "limit": 1500,
+  "roles": ["web", "host", "shared", "tui", "hc", "scripts", "site"],
+  "files": {}
+}

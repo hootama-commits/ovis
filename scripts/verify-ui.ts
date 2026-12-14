@@ -12,7 +12,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { BrowserContext, BrowserContextOptions } from "playwright-core";
-import { bindScope } from "../server/access.ts";
+import { bindScope } from "../apps/host/services/access/access.ts";
 import { LIVE_HERDR, changedFiles, findBrowserChecks } from "./browser-checks.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 import { withLiveBrowser } from "./verify-ui-live.ts";
@@ -76,7 +76,7 @@ function ownTailnetSuffix(): string | null {
 }
 
 /**
- * Validates that a preview URL stays on loopback or within this PC's tailnet (`bindScope` in `server/access.ts`,
+ * Validates that a preview URL stays on loopback or within this PC's tailnet (`bindScope` in `apps/host/services/access/access.ts`,
  * or this machine's own MagicDNS `.ts.net` suffix), never a wildcard/LAN bind, credentialed URL, or external origin.
  */
 export function assertSafeVerifyUrl(raw: string, options: { readonly tailnetSuffix?: string | null } = {}): URL {
@@ -100,7 +100,7 @@ export function assertSafeVerifyUrl(raw: string, options: { readonly tailnetSuff
   if (suffix !== null && (host === suffix || host.endsWith(`.${suffix}`))) return parsed;
 
   if (host === "0.0.0.0" || host === "[::]" || host === "::" || host.startsWith("[::ffff:0:")) {
-    throw new Error(`Refusing wildcard host ${parsed.hostname} (bind 127.0.0.1 for tests or the Tailscale IP for previews, never 0.0.0.0; see AGENTS.md).`);
+    throw new Error(`Refusing wildcard host ${parsed.hostname}: it opens the server to every network. Bind 127.0.0.1 for tests or the Tailscale IP for previews.`);
   }
   throw new Error(`Refusing non-local/non-tailnet host ${parsed.hostname}; pass a loopback (127.0.0.1) or own-tailnet URL.`);
 }
@@ -138,7 +138,7 @@ export function resolveTargetUrl(baseUrl: string, suffix: string, options: { rea
 
 /**
  * Strips live `HERDR_*` / `HC_*` session variables so QA commands never attach to or mutate the user's running
- * session, and validates `HOST` through `bindScope` (`server/access.ts`).
+ * session, and validates `HOST` through `bindScope` (`apps/host/services/access/access.ts`).
  */
 export function sanitizedVerifyEnv(
   source: Readonly<Record<string, string | undefined>>,
@@ -153,7 +153,7 @@ export function sanitizedVerifyEnv(
   Object.assign(env, overrides);
   const host = env["HOST"]?.trim();
   if (host && bindScope(host) === "other") {
-    throw new Error(`Refusing HOST=${host} (bind 127.0.0.1 or the Tailscale IP, never 0.0.0.0 or LAN; see AGENTS.md).`);
+    throw new Error(`Refusing HOST=${host}: bind 127.0.0.1 or the Tailscale IP, never 0.0.0.0 or a LAN address, which open the server beyond this PC and the tailnet.`);
   }
   return env;
 }

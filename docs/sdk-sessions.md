@@ -1,0 +1,210 @@
+# Control an agent in an Ovis pane
+
+Use `sessions` for an agent already running in a terminal. Chat and Terminal address the same
+pane. Reading the conversation or opening its terminal does not restart the agent. The SDK needs
+an Ovis host and no separate agent service.
+
+## Find a live agent
+
+Set `OVIS_URL` to your host and supply the usual `OVIS_TOKEN` or `OVIS_DEVICE_TOKEN`.
+Use the pane ID from the list in subsequent commands. Add `--machine-id` to target a connected PC.
+
+```sh
+ovis sdk call sessions.list
+ovis sdk call sessions.read --pane-id w1:p1 --prompts 3
+ovis sdk call sessions.commands --pane-id w1:p1
+ovis sdk call sessions.model --pane-id w1:p1
+```
+
+The list uses the sidebar's agent selection rules and a passive roster read. An ordinary shell
+stays in `terminals.list`. A pane ID always addresses its current occupant, even after a session
+switch. A saved conversation has its own ID.
+
+Use the SDK in a Bun script in this workspace to read both views of one pane.
+
+```ts
+import { createNativeClient } from "@ovis/sdk/core"
+
+const pc = createNativeClient({ url: process.env.OVIS_URL!, token: process.env.OVIS_TOKEN })
+const live = pc.sessions.get("w1:p1")
+console.log(await live.read({ prompts: 3 }))
+console.log((await live.terminal.read()).text)
+```
+
+Pass a machine ID as the second argument to `createNativeClient` for another PC. The full
+`createOvisClient` also exposes `client.sessions` and `client.machine(id).sessions`.
+Close each stream you open with `pc.events()` when you finish reading.
+
+## Send a message or change a setting
+
+Use `live.commands()` to find the [commands and skills](agent-commands.md) the agent offers.
+Send the agent's own syntax with `live.send(message)`. Some commands need interaction in
+Terminal. Model and effort changes use the pane's existing Chat controls.
+
+```sh
+ovis sdk call sessions.send --pane-id w1:p1 --message 'Review the last commit'
+ovis sdk call sessions.set_model --pane-id w1:p1 --model MODEL_ID
+ovis sdk call sessions.set_reasoning --pane-id w1:p1 --effort EFFORT_ID
+```
+
+Choose IDs from `sessions.model`. Check `applied` on the reply. A host without model control
+for that pane asks you to use Terminal. A send requires the host's agent-only submit feature.
+The host refuses the message if the agent has left the pane for a shell. The receipt confirms
+submission. Read the conversation for the answer. If you get `outcome_unknown`, inspect the
+pane before trying again.
+
+## Keep a selection across a delay
+
+If a person chooses a pane before a send, pass the selected row's `target`. The SDK checks
+the machine and pane. The host checks the runtime, terminal and reported conversation again
+after waiting for input. A target is a check against a stale selection. It grants no access.
+
+```ts
+const row = (await pc.sessions.list()).find(item => item.paneId === "w1:p1")
+if (!row?.target) throw new Error("No confirmed conversation for this pane")
+const selected = pc.sessions.get(row.paneId)
+await selected.send("Review the last commit", { target: row.target })
+```
+
+A missing runtime identity or an unconfirmed session gives `target: null`. This includes
+terminals where the runtime only knows the last conversation it saw. A targeted send requires
+the `session-target` feature and a driver that can address the selected conversation directly.
+Examples include a Codex turn on a verified thread and commands bound to a specific session.
+
+If the host or driver cannot enforce the target, the SDK returns `session_target_unsupported`
+without typing into the pane. Do not automatically retry without the target. If the target
+has changed, list sessions again and ask the user to pick. A send without a target addresses
+the current agent.
+
+For a model picker, pass the `binding` returned by `model()` with the chosen model or effort.
+The CLI and MCP tools take the same optional `target` and `binding` fields. In the CLI,
+`--target` takes the complete JSON target from `sessions.list` and `--binding` takes the string
+from `sessions.model`. Keep each with the selection that produced it.
+
+```ts
+const choices = await selected.model()
+const next = choices.models.find(choice => choice.id !== choices.current.model)
+if (next && choices.binding) {
+	const result = await selected.setModel(next.id, { binding: choices.binding })
+	console.log(result.applied)
+}
+```
+
+A stale pick fails with HTTP 409. Refresh the choices before trying again. Older clients
+can still submit a model or effort without a binding.
+
+## Follow Codex in an interactive shell
+
+Set `OVIS_CODEX_SHELL=1` in the environment of the Ovis host to try direct Codex launches.
+Open a new local Bash or zsh terminal on herdr-core and run `codex`. Existing shells keep their
+original setup. Ovis leaves the user's startup files, aliases, and shell functions alone.
+An unsupported Codex version, an unrecognized argument, a redirected command, or a shell
+that replaces the startup hook can still run Codex without this integration.
+
+For a supported launch, the terminal runs a private Codex app server and a local helper.
+The helper observes which conversation the terminal actually selects, including after
+`/new` and `/resume`. It keeps the current thread ID and a selection token in the launch's
+private temporary directory. It stores no prompts or replies there. The launcher removes
+that directory when the terminal program exits.
+
+Use the complete `target` from `sessions.list()`. A return to the same conversation can
+give it a new target. After a switch, discard old choices, fetch the current prompt, and
+confirm the intended recipient before sending again. If the host cannot confirm the
+selection, use Terminal. A visible transcript alone cannot authorize a targeted send.
+
+## Answer a question in Chat
+
+Run `ovis sdk call sessions.prompt --pane-id w1:p1` to read the current card.
+Show the question and its options to the person making the choice. When they choose
+an option, pass its zero-based index and the ID of the card they saw.
+
+```ts
+async function choose(promptId: string, optionIndex: number) {
+    await live.answer({ prompt_id: promptId, option_index: optionIndex })
+}
+```
+
+The CLI and MCP take the same fields inside `answer`. For example, this call sends
+the second option. Replace `CARD_ID` with the ID from `prompt.id`.
+
+```sh
+ovis sdk call sessions.answer --pane-id w1:p1 --answer '{"prompt_id":"CARD_ID","option_index":1}'
+```
+
+On `prompt_changed`, fetch the new card and ask for a fresh choice. On
+`outcome_unknown`, inspect the pane before taking any further action. Both prompt tools
+require a driving client. Use Terminal when the agent displays an unsupported menu.
+
+## Watch one pane
+
+`live.events()` observes the selected PC and pane. It starts with a snapshot. A missing
+pane appears as `null`. When the host supports detached watches, the stream also receives
+conversation and prompt changes without attaching a terminal. After a `missed` event,
+use the next snapshot and read the conversation again. A move refreshes the original
+address. Select the new pane ID to follow the move. If the socket closes during recovery,
+the stream raises `resync_failed`. A close before the first snapshot raises
+`snapshot_failed`. A status update with no reliable order relative to a snapshot
+counts as missed. If the host ends the prompt watch, the stream raises
+`prompt_watch_ended`. Reselect the session, reopen its stream and read the current prompt.
+
+```ts
+await using events = live.events({ signal: AbortSignal.timeout(30_000) })
+for await (const event of events) {
+	if (event.kind === "snapshot" && !event.pane) break
+	if (event.kind === "frame" && event.frame.type === "conversation-changed") {
+		console.log(await live.read({ prompts: 1 }))
+	}
+}
+```
+
+Closing a machine handle stops its own event streams. Closing the full client also stops
+the streams on child handles.
+
+## Resume a saved session
+
+```sh
+ovis sdk call sessions.history --workspace-id w1 --agent codex
+ovis sdk call sessions.resume --workspace-id w1 --agent codex --session-id SESSION_ID
+```
+
+Pick a row with resume data. For Claude Code, pass the source pane to history and use
+`--pane-id` and `--store-key` from that row's `resume.source` for resume. The SDK checks the
+listing again. It returns a matching open pane or requests a new tab using the listed launch
+arguments. On a new tab, check `agent_started` and `error`. Resume leaves the original pane open.
+
+## Connect another tool
+
+`ovis mcp --stdio --only 'sessions.*'` exposes session tools except the two prompt tools.
+Add `--read-only` to expose only `sessions.list` and `sessions.read`.
+MCP requires each prompt tool by its exact name in `--only`, even when a wildcard
+matches. To let a client show questions and send a person's chosen answer, run
+
+```sh
+ovis mcp --stdio --only 'sessions.list,sessions.read,sessions.prompt,sessions.answer'
+```
+
+Grant `sessions.answer` only to clients you trust to submit approvals. A prompt ID
+identifies the displayed card. It cannot tell the host who made the choice.
+
+For background FAP threads, keep using `client.agents` and the `agents.*` tools. An orchestrator
+that uses the FAP Link interface can opt into the SDK's Ovis extensions on a host with FAP enabled.
+
+```ts
+import { createOvisLink } from "@ovis/sdk/fap"
+
+const link = createOvisLink({ url: process.env.OVIS_URL!, token: process.env.OVIS_TOKEN })
+try {
+	console.log(await link.hello())
+	console.log(await link.call("thread_list", {}))
+	console.log(await link.call("ovis_session_list", {}))
+} finally {
+	await link.close()
+}
+```
+
+The adapter defaults to read access. Request `fapMode: "operate"` for writes. Check the
+operations returned by `hello()`. Supported `sessions.NAME` tools appear as `ovis_session_NAME`.
+Prompt cards and pane events are available through the native SDK. Use the link's tools
+without `machineId`. The result contains the native reply under `value`. The adapter translates
+these extensions locally. The host's raw `/ws/fap` operations stay unchanged. Standard thread
+calls and subscriptions still use the FAP host.

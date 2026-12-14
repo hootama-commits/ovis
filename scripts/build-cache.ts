@@ -35,16 +35,16 @@ export function cacheKey(root: string, env: Record<string, string | undefined>, 
   const status = git(root, ["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"]);
   if (status === null) return { bypass: "git status failed" };
   if (status !== "") return { bypass: "the checkout has uncommitted changes" };
-  // files git ignores where Vite reads (public/ is copied whole): not the commit's either
-  const read = ["index.html", "vite.config.ts", "public", "scripts", "src", "shared"];
+  // files git ignores where Vite reads (apps/web/public/ is copied whole): not the commit's either
+  const read = ["apps/web/index.html", "apps/web/vite.config.ts", "apps/web/public", "scripts", "apps/web/src", "packages/protocol", "packages/crypto", "packages/mux", "packages/ghostty-wasm", "packages/account"];
   // a link git tracks is unchanged to git when what it points at changes, and Vite follows it
   const staged = git(root, ["ls-files", "-s", "--", ...read]);
   if (staged === null) return { bypass: "git ls-files failed" };
   if (staged.split("\n").some((line) => line.startsWith("120000 "))) return { bypass: "a tracked link where the build reads" };
   const ignored = git(root, ["ls-files", "--others", "--ignored", "--exclude-standard", "--", ...read]);
   if (ignored === null) return { bypass: "git ls-files failed" };
-  // the type declarations typecheck emits (shared/vendor/paseo-e2ee/dist) are never bundled
-  if (ignored.split("\n").some((path) => path !== "" && !/^shared\/vendor\/[^/]+\/dist\/.+(?:\.d\.ts(?:\.map)?|\.tsbuildinfo)$/.test(path))) return { bypass: "ignored files where the build reads" };
+  // the type declarations typecheck emits (packages/crypto/vendor/paseo-e2ee/dist) are never bundled
+  if (ignored.split("\n").some((path) => path !== "" && !/^packages\/crypto\/vendor\/[^/]+\/dist\/.+(?:\.d\.ts(?:\.map)?|\.tsbuildinfo)$/.test(path))) return { bypass: "ignored files where the build reads" };
   // vite.config.ts stamps the version of a release tag at HEAD, which a commit may get after it was built
   const tags = git(root, ["tag", "--points-at", "HEAD"]);
   if (tags === null) return { bypass: "git tag failed" };
@@ -270,13 +270,13 @@ export function mayWrite(env: Record<string, string | undefined>, writer: string
 }
 
 function viteBuild(args: readonly string[]): number {
-  const result = spawnSync(process.execPath, ["--bun", "vite", "build", ...args], { stdio: "inherit" });
+  const result = spawnSync(process.execPath, ["--bun", "vite", "build", "apps/web", ...args], { stdio: "inherit" });
   return result.status ?? 1;
 }
 
 /** `vite build` without blocking this process, so the lock's heartbeat keeps running meanwhile. */
 async function viteBuildAsync(args: readonly string[]): Promise<number> {
-  return Bun.spawn([process.execPath, "--bun", "vite", "build", ...args], { stdio: ["inherit", "inherit", "inherit"] }).exited;
+  return Bun.spawn([process.execPath, "--bun", "vite", "build", "apps/web", ...args], { stdio: ["inherit", "inherit", "inherit"] }).exited;
 }
 
 if (import.meta.main) {

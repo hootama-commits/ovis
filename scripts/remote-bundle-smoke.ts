@@ -3,9 +3,11 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { bridgeAdapter } from "../apps/host/services/machines/bridge-channel.ts";
+import { BRIDGE_ANSWER_MS } from "../apps/host/services/machines/machine-setup.ts";
 const windows = process.platform === "win32";
-// macOS's per-user TMPDIR is long enough to push herdr's socket names past the 104-byte sun_path limit
-const root = realpathSync(mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "herdr-bundle-smoke-")));
+// A CI TMPDIR can be in a Git checkout, bypassing the file worker, or too long for a macOS socket.
+const root = realpathSync(mkdtempSync(join(windows ? tmpdir() : "/tmp", "herdr-bundle-smoke-")));
 const bundle = join(root, "runtime");
 const home = join(root, "home");
 // herdr follows XDG_CONFIG_HOME; a value apart from ~/.config proves the bridge follows it too.
@@ -27,6 +29,7 @@ const path = (process.env["PATH"] ?? "").split(delimiter).filter((dir) => dir &&
 const env = { ...process.env, ...(windows ? {} : { SHELL: "/bin/sh" }), PATH: path, HOME: home, USERPROFILE: home, APPDATA: xdg, XDG_CONFIG_HOME: xdg, HERDR_REMOTE_SESSION: "smoke", OVIS_HERDR_BIN: herdr, CLAUDE_CONFIG_DIR: claudeConfig };
 if (!windows) assert.equal(Bun.which("node", { PATH: path }), null, "the smoke runs with no Node on PATH");
 let child: ReturnType<typeof Bun.spawn> | undefined;
+let adapter: ReturnType<typeof bridgeAdapter> | undefined;
 try {
   const archive = resolve(`remote-bundles/herdr-web-ui-${process.platform}-${process.arch}.tgz`);
   assert.equal(Bun.spawnSync(["tar", "xzf", archive, "-C", bundle]).exitCode, 0);
@@ -35,36 +38,53 @@ try {
     assert.equal(host.exitCode, 2, "the bundle's Rust PTY host runs and prints its usage");
     assert.match(host.stderr.toString(), /^pty-sidecar: usage:/);
   }
-  for (const sources of ["server", "shared"]) assert.equal(existsSync(join(bundle, sources)), false, `the bundle holds no ${sources}/`);
+  for (const sources of ["apps/host", "apps/cli", "server", "packages", "shared"]) assert.equal(existsSync(join(bundle, sources)), false, `the bundle holds no ${sources}/`);
   child = Bun.spawn([server, "remote"], { env, stdout: "inherit", stderr: "inherit" });
   const { createHash } = await import("node:crypto");
   const socket = join(xdg, "herdr/sessions/smoke/herdr.sock");
-  const described = join(home, ".config/herdr-web-ui/bridges", createHash("sha256").update(socket).digest("hex") + ".json");
-  let descriptor: { port: number; token: string } | undefined;
+  const described = join(home, ".ovis/bridges", createHash("sha256").update(socket).digest("hex") + ".json");
+  let descriptor: { port: number; token: string; bridge_key: string; channel_port: number } | undefined;
   for (let i = 0; i < 400; i++) { try { descriptor = JSON.parse(readFileSync(described, "utf8")); break; } catch { await Bun.sleep(100); } }
   if (!descriptor) {
-    for (const log of [join(home, ".config/herdr-web-ui/bridges/herdr.log"), join(xdg, "herdr/sessions/smoke/herdr-server.log")]) {
+    for (const log of [join(home, ".ovis/bridges/herdr.log"), join(xdg, "herdr/sessions/smoke/herdr-server.log")]) {
       console.error(`--- ${log}\n${existsSync(log) ? readFileSync(log, "utf8").slice(-4000) : "(missing)"}`);
     }
   }
   assert.ok(descriptor, "bundle starts a private daemon and bridge without system runtimes");
-  const response = await fetch(`http://127.0.0.1:${descriptor.port}/api/bridge`, { headers: { authorization: `Bearer ${descriptor.token}` } });
-  assert.equal(response.status, 200);
+  // The app reaches the bridge only through its protected channel, with the key its registration names: the product's own
+  // adapter (bridge-proof.ts provenTunnel), here straight to the channel's port, as an SSH forward would lead it. The
+  // adapter puts the bridge's token into each request inside the channel; a caller uses the adapter's own secret.
+  assert.equal(typeof descriptor.bridge_key, "string", "the registration names the channel's key");
+  assert.ok(Number.isInteger(descriptor.channel_port), "the registration names the channel's port");
+  adapter = bridgeAdapter(descriptor.channel_port, descriptor.bridge_key, descriptor.token, BRIDGE_ANSWER_MS);
+  const base = `http://127.0.0.1:${adapter.port}`;
+  const bearer = `Bearer ${adapter.secret}`;
+  const response = await fetch(`${base}/api/bridge`, { headers: { authorization: bearer } });
+  assert.equal(response.status, 200, "the bridge's token answers through the channel");
   const identity = await response.json() as { socket_path: string; herdr: { terminal_attach?: boolean } };
   assert.equal(identity.socket_path, socket);
   // a Windows herdr has no terminal attach (herdrdev/herdr#4821); the bridge must say so
   assert.equal(identity.herdr.terminal_attach, !windows);
   assert.equal((await fetch(`http://127.0.0.1:${descriptor.port}/api/session`)).status, 401);
-  console.log("Remote bundle startup, isolated socket and authentication passed");
+  // the bridge's token opens nothing on its plain port: only inside the channel
+  assert.equal((await fetch(`http://127.0.0.1:${descriptor.port}/api/bridge`, { headers: { authorization: `Bearer ${descriptor.token}` } })).status, 401, "the plain port refuses the bridge's token");
+  console.log("Remote bundle startup, isolated socket, protected channel and authentication passed");
 
   // A live terminal, not only what the bridge says of itself: herdr's own attach where the
   // bundle carries Node, a mirror of the pane's screen on Windows.
-  const headers = { authorization: `Bearer ${descriptor.token}`, "content-type": "application/json" };
-  const created = await fetch(`http://127.0.0.1:${descriptor.port}/api/workspace/create`, { method: "POST", headers, body: JSON.stringify({ cwd: home, label: "herdr-web-ui-test-bundle-smoke" }) });
+  const headers = { authorization: bearer, "content-type": "application/json" };
+  const created = await fetch(`${base}/api/workspace/create`, { method: "POST", headers, body: JSON.stringify({ cwd: home, label: "herdr-web-ui-test-bundle-smoke" }) });
   assert.equal(created.status, 200, await created.clone().text());
   const paneId = (await created.json() as { pane_id: string }).pane_id;
+  // Exercise the compiled worker on a directory outside Git before the terminal checks.
+  const sample = "ovis-bundle-fixture.txt";
+  writeFileSync(join(home, sample), "isolated file worker probe\n");
+  const listing = await fetch(`${base}/api/pane/files?${new URLSearchParams({ pane_id: paneId, q: sample })}`, { headers });
+  assert.equal(listing.status, 200, await listing.clone().text());
+  assert.ok(((await listing.json()) as { files: string[] }).files.includes(sample));
+  console.log("Remote bundle file worker passed");
   const frames: { type: string; pane_id?: string; data?: string; fixed?: boolean; code?: string; message?: string }[] = [];
-  const ws = new WebSocket(`ws://127.0.0.1:${descriptor.port}/ws`, { headers } as never);
+  const ws = new WebSocket(`ws://127.0.0.1:${adapter.port}/ws`, { headers } as never);
   ws.onmessage = (event) => { frames.push(JSON.parse(String(event.data))); };
   await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = () => reject(new Error("bridge websocket failed")); });
   const until = async (what: string, done: () => boolean): Promise<void> => {
@@ -92,13 +112,13 @@ try {
     record({ type: "user", uuid: prompt, parentUuid: null, message: { role: "user", content: "look at the screenshot" } })
     + record({ type: "assistant", uuid: call, parentUuid: prompt, message: { role: "assistant", content: [{ type: "tool_use", id: "toolu_smoke", name: "Read", input: { file_path: "shot.png" } }] } })
     + record({ type: "user", uuid: result, parentUuid: call, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_smoke", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: png.toString("base64") } }] }] } }));
-  const { herdrRpc } = await import("../server/herdr/client.ts");
+  const { herdrRpc } = await import("../apps/host/herdr/client.ts");
   await herdrRpc("pane.report_agent", { pane_id: paneId, source: "manual", agent: "claude", state: "idle" }, socket);
   await herdrRpc("pane.report_agent_session", { pane_id: paneId, source: "herdr:claude", agent: "claude", agent_session_id: session, session_start_source: "new", seq: 1 }, socket);
-  const image = `http://127.0.0.1:${descriptor.port}/api/pane/conversation/image?${new URLSearchParams({ pane_id: paneId, ref: `${result}:0:0` })}`;
+  const image = `${base}/api/pane/conversation/image?${new URLSearchParams({ pane_id: paneId, ref: `${result}:0:0` })}`;
   let fetched: Response | undefined;
   for (let i = 0; i < 100; i++) {
-    fetched = await fetch(image, { headers: { authorization: `Bearer ${descriptor.token}` } });
+    fetched = await fetch(image, { headers: { authorization: bearer } });
     if (fetched.status === 200) break;
     await Bun.sleep(100);
   }
@@ -107,6 +127,7 @@ try {
   assert.deepEqual(Buffer.from(await fetched.arrayBuffer()), png, "the picture's exact bytes");
   console.log("Remote bundle Claude picture passed");
 } finally {
+  adapter?.stop();
   child?.kill(); if (child) await child.exited;
   Bun.spawnSync([herdr, "--session", "smoke", "server", "stop"], { env });
   // Windows keeps the directory busy for a moment after the daemon lets go of its files

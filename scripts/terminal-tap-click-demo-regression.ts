@@ -4,7 +4,7 @@
  * terminal's size report gave the program (Textual reads them so), on a 3x screen.
  */
 import assert from "node:assert/strict";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { withDemoBrowser } from "./demo-browser.ts";
 
 interface Frame { type: string; pane_id?: string; text?: string }

@@ -3,12 +3,12 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Locator, Page } from "playwright-core";
 import { appFaces } from "./app-faces.ts";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { withDemoBrowser } from "./demo-browser.ts";
 import { openSettingsPage } from "./settings-page.ts";
 import { sheetEntryLeft } from "./sheets-settled.ts";
 import { shownRows } from "./shown-rows.ts";
-import { keyBarItemId, type KeyBarItem } from "../src/lib/keyBar.ts";
+import { keyBarItemId, type KeyBarItem } from "../apps/web/src/lib/keyBar.ts";
 
 // Editing and typing stay in this disposable, loopback-only app; no herdr session or user
 // terminal is opened.

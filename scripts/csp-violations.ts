@@ -1,7 +1,7 @@
 /**
  * Sees the Content-Security-Policy violations a browser reports.
  *
- * The app's policy rides on every static response (`CSP_DIRECTIVES` in server/static.ts), and
+ * The app's policy rides on every static response (`CSP_DIRECTIVES` in apps/host/routes/static.ts), and
  * a violation is invisible to everything else here: the browser logs it to the console and
  * fires a `securitypolicyviolation` event on the document, never an uncaught exception and
  * never a failed request. A blocked font is neither a page error nor a failed script, so a
@@ -68,7 +68,7 @@ const listen = () => {
  * where the policy says `script-src`, so it is the family of the directive that has to match.
  */
 function sameBlock(line: string, event: CspViolation): boolean {
-  const family = (event.effectiveDirective || event.violatedDirective).split(" ")[0].replace(/-(elem|attr)$/, "");
+  const family = ((event.effectiveDirective || event.violatedDirective).split(" ")[0] ?? "").replace(/-(elem|attr)$/, "");
   if (family && !line.includes(family)) return false;
   return !event.blockedURI || line.includes(event.blockedURI);
 }

@@ -4,11 +4,15 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "Runs one command on a pseudo-terminal for the Ovis server (same protocol as server/pty/pty-host.mjs)"
+description = "Runs one command on a pseudo-terminal for the Ovis server (same protocol as apps/host/pty/pty-host.mjs)"
 
 [[bin]]
 name = "ovis-pty-sidecar"
 path = "src/main.rs"
+
+[lints.clippy]
+# every unsafe block says why it is sound in a // SAFETY: comment above it
+undocumented_unsafe_blocks = "deny"
 
 [dependencies]
 libc = "0.2"

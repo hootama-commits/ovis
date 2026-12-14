@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { SlashCommand } from "../../shared/protocol.ts";
+import type { SlashCommand } from "../../packages/protocol/protocol.ts";
 import { agentBuiltins, type CaseRun } from "../skill-menu-case.ts";
 
 // An OpenCode v2 pane whose skills are `@skill-id` attachments: the rows carry the `@` trigger,

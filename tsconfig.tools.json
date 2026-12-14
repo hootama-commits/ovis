@@ -5,14 +5,21 @@
   },
   "references": [
     {
-      "path": "./shared/vendor/paseo-e2ee"
+      "path": "./packages/crypto/vendor/paseo-e2ee"
+    },
+    {
+      "path": "./apps/cli/tsconfig.json"
+    },
+    {
+      "path": "./apps/tui/tsconfig.json"
     }
   ],
   "include": [
     "scripts",
-    "integrations",
-    "site",
-    "app/scripts"
+    "apps/cli/**/*.test.ts",
+    "apps/host/integrations",
+    "apps/web/site",
+    "apps/mobile/scripts"
   ],
   "exclude": [
     "scripts/*.tmp.ts",
@@ -30,7 +37,6 @@
     "scripts/composer-send-demo-regression.ts",
     "scripts/compressed-assets.test.ts",
     "scripts/core-history-scroll-demo-regression.ts",
-    "scripts/csp-violations.ts",
     "scripts/deep-link-demo-regression.ts",
     "scripts/demo-file-preview.ts",
     "scripts/device-security-demo-regression.ts",
@@ -52,7 +58,6 @@
     "scripts/newtab-typeahead-regression.ts",
     "scripts/notification-startup-regression.ts",
     "scripts/omo-plan-browser-regression.ts",
-    "scripts/omp-store-layout-probe.ts",
     "scripts/ovis-site-platform.test.ts",
     "scripts/ovis-site.test.ts",
     "scripts/pages-gate.test.ts",
@@ -60,13 +65,8 @@
     "scripts/phone-glass-header-demo-regression.ts",
     "scripts/phone-safe-area-demo-regression.ts",
     "scripts/phone-setup.contract.test.ts",
-    "scripts/plugin-launch.test.ts",
-    "scripts/plugin-launch.ts",
-    "scripts/plugin-link.test.ts",
-    "scripts/plugin.test.ts",
     "scripts/portal-regression.ts",
     "scripts/prompt-dock-demo-regression.ts",
-    "scripts/pty-compare.ts",
     "scripts/push-health-demo-regression.ts",
     "scripts/recent-folders-regression.ts",
     "scripts/relay-e2e-regression.ts",
@@ -75,7 +75,6 @@
     "scripts/release-guards.test.ts",
     "scripts/render-crash-demo-regression.ts",
     "scripts/replay-clipboard-demo-regression.ts",
-    "scripts/roster-bench.ts",
     "scripts/self-hosted-runner.test.ts",
     "scripts/server-install.test.ts",
     "scripts/server-manifest.test.ts",
@@ -100,8 +99,8 @@
     "scripts/ui-access-regression.ts",
     "scripts/ui-contexts-checks.ts",
     "scripts/ui-contexts-layout-regression.ts",
-    "scripts/ui-contexts-regression.ts",
     "scripts/ui-contexts-run.ts",
+    "scripts/ui-contexts-settings-regression.ts",
     "scripts/ui-ime-regression.ts",
     "scripts/ui-regression.ts",
     "scripts/ui-terminal-regression.ts",

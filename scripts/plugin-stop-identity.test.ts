@@ -1,22 +1,22 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readProcessBirth } from "../server/process-owner.ts";
-import { terminateWindowsTree } from "../server/windows-processes.ts";
+import { readProcessBirth, windowsCimBirth } from "../apps/host/platform/process-owner.ts";
+import { terminateWindowsTree } from "../apps/host/platform/windows-processes.ts";
 
 /**
  * herdr plugin update builds the new version in a new installation folder while the server the old folder started
  * runs on. Stop, run from the new folder (HERDR_PLUGIN_ROOT) with the same plugin state folder, must stop that server
  * by the identity start recorded (pid and birth), and nothing else. Each case runs in a process of its own, as
- * scripts/plugin.ts reads its state folder once.
+ * apps/cli/plugin.ts reads its state folder once.
  */
 const root = join(import.meta.dir, "..");
 
 async function runStop(scratch: string, body: string, argv?: string[]): Promise<{ code: number; out: string; err: string }> {
   const script = join(scratch, "stop.ts");
-  writeFileSync(script, `const { stop } = await import(${JSON.stringify(join(root, "scripts", "plugin.ts"))});\n${body}`);
+  writeFileSync(script, `const { stop } = await import(${JSON.stringify(join(root, "apps", "cli", "plugin.ts"))});\n${body}`);
   const newFolder = join(scratch, "new installation", "checkout");
   mkdirSync(newFolder, { recursive: true });
   const child = Bun.spawn([process.execPath, ...argv ?? [script]], {
@@ -35,8 +35,8 @@ function scratchWithRecord(pid: number, birth?: { platform: string; value: strin
   return scratch;
 }
 
-const windowsCase = (rowStarted: number, commandLine: string) => `
-  const own = '"' + process.execPath + '" "' + ${JSON.stringify(join(root, "server", "managed.ts"))}.replace(${JSON.stringify(root)}, process.env.HERDR_PLUGIN_ROOT) + '"';
+const windowsCase = (rowStarted: number, commandLine: string, host = "apps/host") => `
+  const own = '"' + process.execPath + '" "' + ${JSON.stringify(join(root, host, "managed.ts"))}.replace(${JSON.stringify(root)}, process.env.HERDR_PLUGIN_ROOT) + '"';
   const pid = Number((await Bun.file(process.env.HERDR_PLUGIN_STATE_DIR + "/server.pid").text()).trim()), rows = [{ pid, parent: 0, path: process.execPath, commandLine: ${JSON.stringify(commandLine)} === "OWN" ? own : ${JSON.stringify(commandLine)}, started: ${rowStarted} }];
   let target = 0, checked, terminated = false;
   const result = await stop({ isWindows: true, isAlive: () => !terminated, processTable: async () => terminated ? [] : rows,
@@ -44,6 +44,32 @@ const windowsCase = (rowStarted: number, commandLine: string) => `
   // ended through the creation time it verified, which the kill checks again on the process's handle
   console.log(JSON.stringify({ result, stopped: target === pid && checked === rows[0].started }));`;
 const oldFolderServer = `"${process.execPath}" "${join(tmpdir(), "old installation", "checkout", "server", "managed.ts")}"`;
+
+it("waits for every snapshotted Windows tree member after termination returns", async () => {
+  const pid = process.pid;
+  const scratch = scratchWithRecord(pid);
+  try {
+    const { code, out, err } = await runStop(scratch, `
+      const { join } = await import("node:path");
+      const pid = ${pid}, child = pid + 100_000_000;
+      const own = '"' + process.execPath + '" "' + join(process.env.HERDR_PLUGIN_ROOT, "apps", "host", "managed.ts") + '"';
+      const rootRow = { pid, parent: 0, path: process.execPath, commandLine: own, started: 1 };
+      const childRow = { pid: child, parent: pid, path: process.execPath, commandLine: '"' + process.execPath + '" -e child', started: 2 };
+      let target = 0, polls = 0, childAlive = true;
+      const result = await stop({ isWindows: true,
+        isAlive: p => p === pid ? !target : p === child && childAlive,
+        processTable: async () => {
+          if (!target) return [rootRow, childRow];
+          if (++polls === 4) childAlive = false;
+          return childAlive ? [childRow] : [];
+        },
+        terminateTree: p => { target = p; return { status: 0, error: undefined, stderr: "" }; },
+      });
+      console.log(JSON.stringify({ result, target, childAlive, polls }));`);
+    expect(code, err).toBe(0);
+    expect(JSON.parse(out.trim().split("\n").at(-1)!), err).toEqual({ result: 0, target: pid, childAlive: false, polls: 4 });
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
+}, 15_000);
 
 it("stops, from a new installation folder, the server another folder started: by its recorded pid and birth", async () => {
   const scratch = scratchWithRecord(process.pid, { platform: "win32", value: "1700000000000" });
@@ -59,7 +85,7 @@ it("stops, from a new installation folder, the server another folder started: by
 
 // Ovis for Windows' Start goes on to start for this line alone (it exits 0), and reports every failed stop
 it("leaves alone a process that only holds the recorded pid, even one whose command line names this plugin's server, and says the pid is another process's", async () => {
-  for (const commandLine of [oldFolderServer, `"${process.execPath}" "${join(root, "server", "managed.ts")}"`]) {
+  for (const commandLine of [oldFolderServer, `"${process.execPath}" "${join(root, "apps", "host", "managed.ts")}"`]) {
     const scratch = scratchWithRecord(process.pid, { platform: "win32", value: "1700000000000" });
     try {
       const { code, out, err } = await runStop(scratch, windowsCase(1700000009999, commandLine));
@@ -72,7 +98,7 @@ it("leaves alone a process that only holds the recorded pid, even one whose comm
   }
 }, 60_000);
 
-// the cases scripts/plugin.ts recordedServer calls replaced, where the start goes on: Ovis for Windows' Start must not
+// the cases apps/cli/plugin.ts recordedServer calls replaced, where the start goes on: Ovis for Windows' Start must not
 // stop at the stop before it, also with herdr down
 it("says a record without a creation time names another process now, when that process started after the record or the record is from before this boot (#4006)", async () => {
   for (const [shape, rowStarted, aged] of [["started after the record", Date.now() + 60_000, false], ["record from before this boot", 1, true]] as const) {
@@ -130,6 +156,44 @@ it.skipIf(process.platform !== "win32")("ends a process only through a handle wh
   } finally { if (server.exitCode === null && server.signalCode === null) server.kill("SIGKILL"); }
 }, 30_000);
 
+// the start reads its own birth and its server's, and the supervisor and the server their own, before Ovis answers: a
+// PowerShell WMI query for each took seconds, up to its 10 s limit on a busy runner, and the start gave up (#6529). The
+// handle's time is the one CIM gave earlier versions (outside the hour repeated as daylight saving time ends, which
+// recordedBirthMatch covers), so a server an older start recorded is stopped, and the installer's read is the same
+it.skipIf(process.platform !== "win32")("reads a process's creation time through its handle, starting no PowerShell, and stops a server an older start recorded through CIM (#6529)", async () => {
+  const server = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { detached: true, stdio: "ignore", windowsHide: true });
+  let scratch = "";
+  try {
+    const exited = new Promise<void>((resolve) => server.once("exit", () => resolve()));
+    const pid = server.pid!;
+    const legacy = windowsCimBirth(pid);
+    expect(legacy, "the former CIM query reads the server's creation time").toMatch(/^\d+$/);
+    const spawned = spyOn(Bun, "spawnSync");
+    let birth: ReturnType<typeof readProcessBirth>;
+    let spawns: number;
+    try {
+      birth = readProcessBirth(pid);
+      spawns = spawned.mock.calls.length;
+    } finally { spawned.mockRestore(); }
+    expect(spawns, "regression (fails before #6529): the birth was read by a PowerShell WMI query").toBe(0);
+    expect(birth).toEqual({ state: "identified", birth: { platform: "win32", value: legacy!, source: "handle" } });
+    // install.ps1 Get-RecordedServer reads the handle's time as StartTime
+    const installer = Bun.spawn(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+      `[DateTimeOffset]::new((Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()`],
+    { stdout: "pipe", stderr: "pipe", windowsHide: true });
+    const [read, readError] = await Promise.all([new Response(installer.stdout).text(), new Response(installer.stderr).text(), installer.exited]);
+    expect(read.trim(), readError).toBe(legacy!);
+    scratch = scratchWithRecord(pid, { platform: "win32", value: legacy! });
+    const { code, out, err } = await runStop(scratch, "process.exitCode = await stop();");
+    expect(code, `${out}\n${err}`).toBe(0);
+    await exited;
+    expect(existsSync(join(scratch, "state", "server.pid"))).toBe(false);
+  } finally {
+    if (server.exitCode === null && server.signalCode === null) server.kill("SIGKILL");
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
+  }
+}, 60_000);
+
 it("stops a real process recorded the way start records it, from another folder, on this platform", async () => {
   const server = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { detached: true, stdio: "ignore", windowsHide: true });
   let scratch = "";
@@ -150,9 +214,9 @@ it("stops a real process recorded the way start records it, from another folder,
 }, 60_000);
 
 // install.ps1 decides whether the repair's stop stopped a server ($said -match '^stopped ') by this line, from the stop of
-// the checkout's sources and from the release binary's (`ovis-server plugin stop`, whose entry is server/main.ts)
+// the checkout's sources and from the release binary's (`ovis-server plugin stop`, whose entry is apps/cli/main.ts)
 it("says `stopped ` at the start of a stdout line for the server it stopped, and only then, from source and as the release binary runs it", async () => {
-  for (const entry of [[join(root, "scripts", "plugin.ts"), "stop"], [join(root, "server", "main.ts"), "plugin", "stop"]]) {
+  for (const entry of [[join(root, "apps", "cli", "plugin.ts"), "stop"], [join(root, "apps", "cli", "main.ts"), "plugin", "stop"]]) {
     const server = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { detached: true, stdio: "ignore", windowsHide: true });
     let scratch = "";
     try {
@@ -183,12 +247,12 @@ it("stops a server whose creation time matches exactly, though its pid record is
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }, 30_000);
 
-it("with no creation time recorded, stops this folder's server form only when its pid record is not older than its start", async () => {
+it.each(["server", "apps/host"])("with no creation time recorded, stops this folder's %s launcher only when its pid record is not older than its start", async (host) => {
   for (const aged of [false, true]) {
     const scratch = scratchWithRecord(process.pid);
     try {
       if (aged) utimesSync(join(scratch, "state", "server.pid"), new Date(0), new Date(0));
-      const { code, out, err } = await runStop(scratch, windowsCase(1700000000000, "OWN"));
+      const { code, out, err } = await runStop(scratch, windowsCase(1700000000000, "OWN", host));
       expect(code, err).toBe(0);
       expect(JSON.parse(out.trim().split("\n").at(-1)!), `aged: ${aged}\n${err}`).toEqual(aged ? { result: 1, stopped: false } : { result: 0, stopped: true });
       expect(existsSync(join(scratch, "state", "server.pid"))).toBe(aged);

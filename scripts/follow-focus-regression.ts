@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
-import { herdrRpc, tabClose } from "../server/herdr/client.ts";
+import { herdrRpc, tabClose } from "../apps/host/herdr/client.ts";
 import { openSettingsPage } from "./settings-page.ts";
 
 export interface FollowFocusFixture {
@@ -34,7 +34,7 @@ export async function checkFollowHerdrFocus(page: Page, fixture: FollowFocusFixt
   const before = await selectedPaneId();
   assert.ok(before, "a pane is selected before the check");
   // herdr sends its focus on a connection of its own, apart from its tab and pane events
-  // (server/collector.ts), so a tab listed here says nothing of the focus frame for it, which may
+  // (apps/host/herdr-host/collector.ts), so a tab listed here says nothing of the focus frame for it, which may
   // come later.
   await page.evaluate(() => {
     const read: string[] = [];

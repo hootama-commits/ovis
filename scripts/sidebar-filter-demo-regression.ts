@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Browser, BrowserContext, Locator, Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { appContext } from "./app-context.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 import { sheetRisen } from "./settings-page.ts";
@@ -20,6 +20,8 @@ const evidence = process.env["UI_EVIDENCE_DIR"];
 const LONG_LABEL = "release-candidate-verification-pipeline-with-an-unbroken-name-that-keeps-going";
 const LONG_TITLE = "Investigate_the_intermittent_timeout_in_the_nightly_settlement_reconciliation_job";
 const patch = `(() => {
+  // Start from the settled demo roster, before the client can queue completion alerts over the filter.
+  window.__ovisDemoFinishTurn();
   const fetchDemo = window.fetch.bind(window), EventSourceDemo = window.EventSource, SocketDemo = window.WebSocket;
   const params = new URLSearchParams(location.search);
   const calls = window.sidebarFilterCalls = { requests: [], frames: [], focus: 0, moves: 0 };
@@ -223,13 +225,20 @@ async function waitWorkspaceIds(page: Page, predicate: string): Promise<void> {
 
 interface Scene { phone: boolean; theme: Theme; language: Language }
 /**
- * The demo ends the api pane's turn 4.5 s after each load (site/demo/transport.ts), on both PCs' rows (the fixture
- * passes its status to the build PC's copy too) or already in the first roster when that comes later, and both rows
- * leave for the resting part. Every roster a step compares with another is taken after that, never across it.
+ * The fixture starts after the demo's opening turn. Wait until both PCs' copies of the row
+ * render as done before comparing rosters.
  */
 async function turnEnded(page: Page): Promise<void> {
   await page.waitForFunction((api) => ["local", "build"].every((machine) =>
     document.querySelector(`.agents-sidebar .agent-item[data-machine="${machine}"][data-pane="${api}"] [data-status="done"]`) !== null), panes.api);
+}
+
+async function waitForRoster(page: Page, scene: Scene): Promise<void> {
+  await page.locator(".conn-live").waitFor({ state: "attached" });
+  if (scene.phone) await openDrawer(page, scene.language);
+  await agentRows(page).first().waitFor({ state: "attached" });
+  await page.waitForFunction(() => document.querySelectorAll(".machine-list .machine-group").length >= 2);
+  await turnEnded(page);
 }
 
 async function newPage(browser: Browser, scene: Scene, search: string, stored: Record<string, string> = {}): Promise<{ context: BrowserContext; page: Page; errors: string[] }> {
@@ -245,11 +254,7 @@ async function newPage(browser: Browser, scene: Scene, search: string, stored: R
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto(`${url}?${search}`);
-  await page.locator(".conn-live").waitFor({ state: "attached" });
-  if (scene.phone) await openDrawer(page, scene.language);
-  await agentRows(page).first().waitFor({ state: "attached" });
-  await page.waitForFunction(() => document.querySelectorAll(".machine-list .machine-group").length >= 2);
-  await turnEnded(page);
+  await waitForRoster(page, scene);
   await page.evaluate(() => document.fonts.ready);
   return { context, page, errors };
 }
@@ -411,6 +416,13 @@ const repoKeyOf = (page: Page, workspaceId: string) => page.evaluate((id) => {
   return roster[0]!.snapshot.workspaces.find((workspace) => workspace.workspace_id === id)?.worktree?.repo_key ?? null;
 }, workspaceId);
 
+async function checkoutRepoKey(browser: Browser): Promise<string | null> {
+  const { context, page } = await newPage(browser, { phone: false, theme: "dark", language: "en" }, `pane=${encodeURIComponent(WEB)}`);
+  try {
+    return await repoKeyOf(page, "w1C");
+  } finally { await context.close(); }
+}
+
 /**
  * A phone is a touch screen: its shot hides the pointer by moving it away, and a held pointer moved over a list
  * that scrolls is a pan, which a touch screen never turns into a tap; so the pressed look is the browser's own
@@ -519,11 +531,8 @@ async function happyPath(browser: Browser, scene: Scene): Promise<void> {
   } finally { await context.close(); }
 }
 
-async function selectedNonMatch(browser: Browser, scene: Scene): Promise<void> {
+async function selectedNonMatch(browser: Browser, scene: Scene, repoKey: string | null): Promise<void> {
   const name = `${scene.phone ? "phone" : "desktop"} ${scene.theme}${scene.language === "ko" ? " ko" : ""}`;
-  const probe = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}`);
-  const repoKey = await repoKeyOf(probe.page, "w1C");
-  await probe.context.close();
   assert.ok(repoKey, `${name}: the demo's checkout-api is a repository`);
   const { context, page, errors } = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}`, { [`ovis:worktree-group-collapsed:local:${repoKey}`]: "1" });
   try {
@@ -572,11 +581,7 @@ async function selectedNonMatch(browser: Browser, scene: Scene): Promise<void> {
     const stored = await storageView(page);
     assert.ok(!JSON.stringify(stored).includes("zzqx"), `${name}: the query is in no storage`);
     await page.reload();
-    await page.locator(".conn-live").waitFor({ state: "attached" });
-    if (scene.phone) await openDrawer(page, scene.language);
-    await agentRows(page).first().waitFor({ state: "attached" });
-    await page.waitForFunction(() => document.querySelectorAll(".machine-list .machine-group").length >= 2);
-    await turnEnded(page);
+    await waitForRoster(page, scene);
     assert.equal(await filterInput(page).inputValue(), "", `${name}: a reload starts with an empty filter`);
     assert.equal(await page.locator(".sidebar-filter-empty").count(), 0, `${name}: nothing says no match after a reload`);
     assert.deepEqual(await rosterView(page), before, `${name}: the roster is back after a reload`);
@@ -586,11 +591,8 @@ async function selectedNonMatch(browser: Browser, scene: Scene): Promise<void> {
   } finally { await context.close(); }
 }
 
-async function openWorktreeUnderFilter(browser: Browser, scene: Scene): Promise<void> {
+async function openWorktreeUnderFilter(browser: Browser, scene: Scene, repoKey: string | null): Promise<void> {
   const name = `${scene.phone ? "phone" : "desktop"} ${scene.theme}`;
-  const probe = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}`);
-  const repoKey = await repoKeyOf(probe.page, "w1C");
-  await probe.context.close();
   const foldKey = `ovis:worktree-group-collapsed:local:${repoKey}`;
   const { context, page, errors } = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}`, { [foldKey]: "1" });
   try {
@@ -837,7 +839,7 @@ async function composition(browser: Browser, scene: Scene): Promise<void> {
   } finally { await context.close(); }
 }
 
-async function koreanShots(browser: Browser): Promise<void> {
+async function koreanShots(browser: Browser, repoKey: string | null): Promise<void> {
   const scene: Scene = { phone: true, theme: "dark", language: "ko" };
   for (const theme of ["dark", "light"] as const) {
     const current = { ...scene, theme };
@@ -858,7 +860,7 @@ async function koreanShots(browser: Browser): Promise<void> {
       await pressClear(page, current);
       assert.deepEqual(errors, []);
     } finally { await context.close(); }
-    await selectedNonMatch(browser, current);
+    await selectedNonMatch(browser, current, repoKey);
     {
       const pending = await newPage(browser, current, `pane=${encodeURIComponent(WEB)}&loading=1&error=1`);
       try {
@@ -874,21 +876,26 @@ async function koreanShots(browser: Browser): Promise<void> {
 }
 
 let url = "";
-await withDemoBrowser({ tempPrefix: "herdr-sidebar-filter-", prefix: "/", afterTransport: '<script src="./sidebar-filter.js"></script>' }, async ({ app, browser, baseUrl }) => {
+await withDemoBrowser({ tempPrefix: "herdr-sidebar-filter-", prefix: "/",
+  beforeTransport: "<script>window.__ovisDemoHoldTurn = true;</script>",
+  afterTransport: '<script src="./sidebar-filter.js"></script>',
+}, async ({ app, browser, baseUrl }) => {
   writeFileSync(join(app, "sidebar-filter.js"), patch);
   url = baseUrl;
   const only = process.env["SIDEBAR_FILTER_CASE"];
+  if (only && only !== "en" && only !== "ko") throw new Error(`SIDEBAR_FILTER_CASE must be "en" or "ko", got ${JSON.stringify(only)}`);
+  const repoKey = await checkoutRepoKey(browser);
   if (!only || only === "en") for (const phone of [false, true]) for (const theme of ["dark", "light"] as const) {
     const scene: Scene = { phone, theme, language: "en" };
     await happyPath(browser, scene);
-    await selectedNonMatch(browser, scene);
+    await selectedNonMatch(browser, scene, repoKey);
     await liveOfflineRoster(browser, scene);
     await foldTransitions(browser, scene);
-    await openWorktreeUnderFilter(browser, scene);
+    await openWorktreeUnderFilter(browser, scene, repoKey);
     await observeOnly(browser, scene);
     await composition(browser, scene);
   }
-  if (!only || only === "ko") await koreanShots(browser);
+  if (!only || only === "ko") await koreanShots(browser, repoKey);
 });
 if (evidence) writeFileSync(join(evidence, "manifest.json"), JSON.stringify(manifest, null, 2));
 if (evidence) writeFileSync(join(evidence, "measurements.json"), JSON.stringify(measurements, null, 2));

@@ -216,7 +216,8 @@ describe("Browser lane script lists", () => {
     const runs = [...sh.matchAll(/^run_script (\S+)/gm)].map((match) => match[1]).filter((script) => script !== "scripts/demo-build.ts");
     expect(serial).toEqual(runs);
     expect(serial).toContain("scripts/ui-regression.ts");
-    expect(serial).toContain("scripts/ui-contexts-regression.ts");
+    expect(serial).toContain("scripts/ui-contexts-settings-regression.ts");
+    expect(serial).toContain("scripts/ui-contexts-terminal-regression.ts");
     expect(serial).toContain("scripts/ui-contexts-layout-regression.ts");
     expect(serial).toContain("scripts/sidebar-spacing-demo-regression.ts");
     expect(new Set(serial).size).toBe(serial.length);
@@ -238,7 +239,8 @@ describe("Browser lane script lists", () => {
     const selected = selectBrowserScripts(serial, env(job, "BROWSER_SCRIPTS"), env(job, "BROWSER_EXCLUDE"));
     const timings = JSON.parse(readFileSync(new URL("./ci-browser-timings.json", import.meta.url), "utf8")) as Record<string, number>;
     const sizes = [...env(job, "shard")!.matchAll(/'\[([\d,]*)\]'/g)].map((match) => match[1]!.split(",").map(Number));
-    expect(sizes.map((list) => list.length).sort()).toEqual([3, 4, 5]);
+    // two labels may share a count (the VMs and the Linux runners' common label take six)
+    expect([...new Set(sizes.map((list) => list.length))].sort()).toEqual([3, 4, 6]);
     for (const list of sizes) {
       expect(list).toEqual(list.map((_, index) => index + 1));
       const parts = list.map((part) => shardScripts(selected, timings, `${part}/${list.length}`));
@@ -285,20 +287,22 @@ describe("Browser lane script lists", () => {
   it("runs both isolated UI flows in browser-main and keeps the local UI command complete", () => {
     const main = ciJob("browser-main");
     expect(selectBrowserScripts(serial, env(main, "BROWSER_SCRIPTS"))).toEqual([
-      "scripts/ui-regression.ts", "scripts/ui-terminal-regression.ts", "scripts/ui-ime-regression.ts", "scripts/ui-access-regression.ts", "scripts/ui-contexts-regression.ts", "scripts/ui-contexts-layout-regression.ts",
+      "scripts/ui-regression.ts", "scripts/ui-terminal-regression.ts", "scripts/ui-ime-regression.ts", "scripts/ui-access-regression.ts", "scripts/ui-contexts-settings-regression.ts", "scripts/ui-contexts-terminal-regression.ts", "scripts/ui-contexts-layout-regression.ts",
     ]);
     expect(env(main, "BROWSER_WORKERS")).toBe("2");
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-    for (const script of ["ui-regression.ts", "ui-terminal-regression.ts", "ui-ime-regression.ts", "ui-access-regression.ts", "ui-contexts-regression.ts", "ui-contexts-layout-regression.ts", "sticky-modifiers-regression.ts"]) {
+    for (const script of ["ui-regression.ts", "ui-terminal-regression.ts", "ui-ime-regression.ts", "ui-access-regression.ts", "ui-contexts-settings-regression.ts", "ui-contexts-terminal-regression.ts", "ui-contexts-layout-regression.ts", "sticky-modifiers-regression.ts"]) {
       expect(pkg.scripts["test:ui"]).toContain(`bun scripts/${script}`);
     }
   });
 
   it("uses existing isolated worker controls without increasing hosted integration concurrency", () => {
+    expect(env(ciJob("integration"), "INTEGRATION_SHARD"))
+      .toBe("${{ matrix.shard }}/${{ strategy.job-total }}");
     expect(env(ciJob("integration"), "HERDR_TEST_SHARDS"))
       .toBe("${{ runner.environment == 'self-hosted' && '4' || '1' }}");
     expect(env(ciJob("browser-other"), "BROWSER_WORKERS"))
-      .toBe("${{ runner.environment == 'self-hosted' && '6' || '3' }}");
+      .toBe("${{ runner.environment == 'self-hosted' && '6' || '2' }}");
     expect(env(ciJob("browser-other"), "BROWSER_SHARD")).toBe("${{ matrix.shard }}/${{ strategy.job-total }}");
   });
 });
@@ -326,7 +330,9 @@ describe("Extracted UI checks", () => {
   const calls = (source: string) => [...source.matchAll(/\b(check[A-Z]\w*)\(/g)].map((match) => match[1]!);
 
   it("moves all 24 existing checks exactly once, in order, without removing core input checks", () => {
-    const core = calls(readFileSync(new URL("./ui-regression.ts", import.meta.url), "utf8"));
+    // ui-regression.ts and the parts it runs from files of its own
+    const core = ["./ui-regression.ts", "./ui-composer-regression.ts", "./ui-workspaces-regression.ts", "./ui-parts-regression.ts"]
+      .flatMap((file) => calls(readFileSync(new URL(file, import.meta.url), "utf8")));
     const contexts = calls(readFileSync(new URL("./ui-contexts-checks.ts", import.meta.url), "utf8"));
     expect(contexts.filter((name) => moved.includes(name))).toEqual(moved);
     expect(core.filter((name) => moved.includes(name))).toEqual([]);
@@ -336,7 +342,7 @@ describe("Extracted UI checks", () => {
     }
   });
 
-  for (const [script, mode] of ["ui-contexts-regression.ts", "ui-contexts-layout-regression.ts", "ui-terminal-regression.ts", "ui-ime-regression.ts", "ui-access-regression.ts"].flatMap((script) => (["unit", "live"] as const).map((mode) => [script, mode] as const))) {
+  for (const [script, mode] of ["ui-contexts-settings-regression.ts", "ui-contexts-terminal-regression.ts", "ui-contexts-layout-regression.ts", "ui-terminal-regression.ts", "ui-ime-regression.ts", "ui-access-regression.ts"].flatMap((script) => (["unit", "live"] as const).map((mode) => [script, mode] as const))) {
     it(`${script} refuses ${mode} execution before touching a herdr daemon`, () => {
       const root = mkdtempSync(join(tmpdir(), "ui-context-guard-"));
       try {

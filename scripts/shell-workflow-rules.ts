@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync,
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 
-export interface Step { name?: string; id?: string; if?: string; run?: string; uses?: string; "working-directory"?: string; env?: Record<string, string>; with?: Record<string, string> }
-export interface Job { needs?: string | string[]; if?: string; env?: Record<string, string>; "runs-on"?: unknown; environment?: string | { name: string; url?: string }; permissions?: Record<string, string>; outputs?: Record<string, string>; "timeout-minutes"?: number; uses?: string; steps?: Step[] }
+export interface Step { name?: string; id?: string; if?: string; "continue-on-error"?: boolean | string; run?: string; uses?: string; "working-directory"?: string; env?: Record<string, string>; with?: Record<string, string> }
+export interface Job { needs?: string | string[]; if?: string; "continue-on-error"?: boolean | string; env?: Record<string, string>; "runs-on"?: unknown; environment?: string | { name: string; url?: string }; permissions?: Record<string, string>; outputs?: Record<string, string>; "timeout-minutes"?: number; uses?: string; steps?: Step[] }
 export interface Workflow { on: Record<string, unknown>; env?: Record<string, string>; permissions?: Record<string, string>; concurrency?: Record<string, string | boolean>; jobs: Record<string, Job> }
 
 export const root = join(dirname(new URL(import.meta.url).pathname), "..");
@@ -70,7 +70,27 @@ export function workflowFileProblems(base = root): string[] {
 }
 
 /** The GitHub-hosted runner labels the workflows may name for a job that must never reach a self-hosted runner. */
-export const GITHUB_HOSTED_LABELS = ["ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest", "windows-2025", "macos-15", "macos-15-intel", "macos-latest"];
+export const GITHUB_HOSTED_LABELS = ["ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest", "windows-2025", "macos-15", "macos-15-intel"];
+/**
+ * A trigger filter as GitHub reads it, which is not a shell glob: `*` is a run without `/`, `**` any run (and before a
+ * `/` also no folder at all), `?` and `+` make the character before them optional or repeatable, and `[...]` is a class.
+ */
+export function triggerFilter(pattern: string): RegExp {
+  let source = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i]!;
+    const end = c === "[" ? pattern.indexOf("]", i + 1) : -1;
+    if (c === "*" && pattern.startsWith("**/", i)) { source += "(?:.*/)?"; i += 2; }
+    else if (c === "*" && pattern[i + 1] === "*") { source += ".*"; i++; }
+    else if (c === "*") source += "[^/]*";
+    else if (c === "?" || c === "+") source += c;
+    else if (end > i) { source += pattern.slice(i, end + 1); i = end; }
+    else if (c === "\\" && i + 1 < pattern.length) source += `\\${pattern[++i]}`;
+    else source += c.replace(/[.^$|(){}[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${source}$`);
+}
+
 export const parseWorkflow = (path: string): Workflow => Bun.YAML.parse(readFileSync(path, "utf8")) as Workflow;
 
 /** The only actions a job holding the Cloudflare token may use, each at its full commit SHA. */
@@ -117,14 +137,18 @@ export function actionProblems(name: string, job: Job, allowed: string[]): strin
 }
 
 /** Where the Cloudflare secrets reach in `workflow`, other than the given step of `deployJob`; `!= ''` presence checks are fine. */
-export function secretProblems(workflow: Workflow, deployJob: string, deployStep: number): string[] {
+/**
+ * The places that hold a Cloudflare secret besides `deploySteps` of `deployJob`: only the steps that run the pinned
+ * wrangler may (a deploy, and a rollback's redeploy of the previous release), and each caller pins which they are.
+ */
+export function secretProblems(workflow: Workflow, deployJob: string, deploySteps: readonly number[]): string[] {
   const problems: string[] = [];
   const holds = (value: unknown): boolean => JSON.stringify(value ?? {}).replace(/secrets\.CLOUDFLARE_\w+ != ''/g, "").includes("secrets.CLOUDFLARE_");
   if (holds(workflow.env)) problems.push("workflow env");
   for (const [name, job] of Object.entries(workflow.jobs)) {
     if (holds(job.env)) problems.push(`${name} env`);
     steps(job).forEach((step, index) => {
-      if (holds(step) && !(name === deployJob && index === deployStep)) problems.push(label(name, step, index));
+      if (holds(step) && !(name === deployJob && deploySteps.includes(index))) problems.push(label(name, step, index));
     });
   }
   return problems;

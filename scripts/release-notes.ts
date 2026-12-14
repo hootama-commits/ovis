@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
-import { releaseSummaries, SUMMARIES_FILE } from "../server/release-notes.ts";
-import { SUMMARY_GROUPS, SUMMARY_LANGUAGES, type SummaryGroup } from "../shared/update.ts";
+import { releaseSummaries, SUMMARIES_FILE } from "../apps/host/services/updates/release-notes.ts";
+import { SUMMARY_GROUPS, SUMMARY_LANGUAGES, type SummaryGroup } from "../packages/protocol/update.ts";
 import { FRAGMENTS_DIR, fragmentFiles } from "./changelog-fold.ts";
 
 const GROUP_HEADINGS: Record<SummaryGroup, string> = { new: "New features", improved: "Improvements", fixed: "Bug fixes" };

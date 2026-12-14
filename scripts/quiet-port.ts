@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 
-import { DEFAULT_PORT } from "../shared/protocol.ts";
-import { FALLBACK_PORTS } from "./plugin-port.ts";
+import { DEFAULT_PORT } from "../packages/protocol/protocol.ts";
+import { FALLBACK_PORTS } from "../apps/cli/plugin-port.ts";
 
 /**
  * Ports a real Ovis on this PC may be on, which a test never hands to a program: the app's own and the ones it falls
@@ -22,7 +22,7 @@ function handedOut(): [number, number] {
   return [32768, 65535];
 }
 
-/** From 20000 up when that fits: server/updater.test.ts picks its own below it. */
+/** From 20000 up when that fits: apps/host/services/updates/updater.test.ts picks its own below it. */
 export function quietRange(first: number, last: number): [number, number] | null {
   const stretches: [number, number][] = [[20_000, first - 1], [last + 1, 65_535], [1024, Math.min(first - 1, 19_999)]];
   return stretches.find(([from, to]) => to - from + 1 >= 1000) ?? null;
@@ -34,7 +34,7 @@ const given = new Set<number>();
  * A loopback port for a test to hand to a program that opens it later, or never: free now, never
  * given twice in one process, and outside the ports the system hands out for port 0. A port taken
  * with port 0 and let go can be handed to another test's server before the program gets to it, and
- * what the program then sends there (scripts/plugin.ts asks its PORT for /api/health, with no
+ * what the program then sends there (apps/cli/plugin.ts asks its PORT for /api/health, with no
  * token) arrives in that test instead.
  */
 export function quietPort(): number {

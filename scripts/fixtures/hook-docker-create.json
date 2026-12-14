@@ -1,0 +1,107 @@
+{
+ "Hostname": "",
+ "Domainname": "",
+ "User": "hooktest",
+ "AttachStdin": false,
+ "AttachStdout": false,
+ "AttachStderr": false,
+ "Tty": false,
+ "OpenStdin": false,
+ "StdinOnce": false,
+ "Env": null,
+ "Cmd": [
+  "-c",
+  "echo hi"
+ ],
+ "Image": "ovis-hook-test:ci",
+ "Volumes": {},
+ "WorkingDir": "",
+ "Entrypoint": [
+  "bash"
+ ],
+ "Labels": {},
+ "HostConfig": {
+  "Binds": [
+   "/var/lib/ovis-hookjob/src:/src:ro",
+   "/var/lib/ovis-hookjob/out:/out"
+  ],
+  "ContainerIDFile": "",
+  "LogConfig": {
+   "Type": "",
+   "Config": {}
+  },
+  "NetworkMode": "none",
+  "PortBindings": {},
+  "RestartPolicy": {
+   "Name": "no",
+   "MaximumRetryCount": 0
+  },
+  "AutoRemove": true,
+  "VolumeDriver": "",
+  "VolumesFrom": null,
+  "ConsoleSize": [
+   0,
+   0
+  ],
+  "CapAdd": null,
+  "CapDrop": [
+   "ALL"
+  ],
+  "CgroupnsMode": "",
+  "Dns": null,
+  "DnsOptions": [],
+  "DnsSearch": [],
+  "ExtraHosts": null,
+  "GroupAdd": null,
+  "IpcMode": "",
+  "Cgroup": "",
+  "Links": null,
+  "OomScoreAdj": 0,
+  "PidMode": "",
+  "Privileged": false,
+  "PublishAllPorts": false,
+  "ReadonlyRootfs": false,
+  "SecurityOpt": [
+   "no-new-privileges"
+  ],
+  "UTSMode": "",
+  "UsernsMode": "",
+  "ShmSize": 0,
+  "Isolation": "",
+  "CpuShares": 0,
+  "Memory": 0,
+  "NanoCpus": 0,
+  "CgroupParent": "",
+  "BlkioWeight": 0,
+  "BlkioWeightDevice": [],
+  "BlkioDeviceReadBps": [],
+  "BlkioDeviceWriteBps": [],
+  "BlkioDeviceReadIOps": [],
+  "BlkioDeviceWriteIOps": [],
+  "CpuPeriod": 0,
+  "CpuQuota": 0,
+  "CpuRealtimePeriod": 0,
+  "CpuRealtimeRuntime": 0,
+  "CpusetCpus": "",
+  "CpusetMems": "",
+  "Devices": [],
+  "DeviceCgroupRules": null,
+  "DeviceRequests": null,
+  "MemoryReservation": 0,
+  "MemorySwap": 0,
+  "MemorySwappiness": -1,
+  "OomKillDisable": false,
+  "PidsLimit": 2048,
+  "Ulimits": [],
+  "CpuCount": 0,
+  "CpuPercent": 0,
+  "IOMaximumIOps": 0,
+  "IOMaximumBandwidth": 0,
+  "MaskedPaths": null,
+  "ReadonlyPaths": null,
+  "Init": true
+ },
+ "NetworkingConfig": {
+  "EndpointsConfig": {}
+ }
+}

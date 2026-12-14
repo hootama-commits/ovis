@@ -7,8 +7,9 @@ import { chromium, type Locator, type Page } from "playwright-core";
 import { chromePath } from "./chrome-path.ts";
 import { openPcMenu } from "./pc-menu.ts";
 import { prepareMachineControlsDemo } from "./sidebar-machine-controls-fixture.ts";
-import { SUPPORTED_ENTRIES } from "../src/lib/themes.ts";
+import { SUPPORTED_ENTRIES } from "../apps/web/src/lib/themes.ts";
 import { serveDemo } from "./demo-server.ts";
+import { drawsNoDroplet } from "./draws-no-droplet.ts";
 
 const app = mkdtempSync(join(tmpdir(), "herdr-sidebar-machine-removal-"));
 const evidenceDir = process.env.UI_EVIDENCE_DIR;
@@ -200,6 +201,7 @@ async function withScenario(browser: Awaited<ReturnType<typeof chromium.launch>>
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "en-US", deviceScaleFactor: 1 });
   const errors: string[] = [];
   try {
+    await drawsNoDroplet(context);
     await context.addInitScript((theme) => {
       localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme, density: "comfortable", defaultView: "chat" }));
       localStorage.setItem("ovis:sidebar-width", "520");
@@ -297,6 +299,6 @@ try {
   console.log("PASS sidebar machine removal visual and behavior regression");
 } finally {
   await browser?.close();
-  server?.stop(true);
+  await server?.stop(true);
   rmSync(app, { recursive: true, force: true });
 }

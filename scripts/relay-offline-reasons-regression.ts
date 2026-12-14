@@ -16,7 +16,7 @@ import { visitPcList } from "./relay-qa-list.ts";
  *
  * The shell is dist-shell/ (`bun run build:shell`), or the folder given as the first argument, served as Cloudflare Pages
  * serves it on https://app.ovis.sh (routed here); the account service is the in-memory fake with the directory answered
- * from this file; the relay is relay/bun.ts and the PCs are real createServers. A server finds herdr by its environment,
+ * from this file; the relay is apps/relay/bun.ts and the PCs are real createServers. A server finds herdr by its environment,
  * so this refuses to start outside `bun run check run`, which gives it a herdr of its own:
  *
  *   bun run build:shell && UI_EVIDENCE_DIR=<dir> bun run check run bun scripts/relay-offline-reasons-regression.ts [shell dir]
@@ -25,24 +25,24 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
-import { startBunRelay } from "../relay/bun.ts";
-import { MAX_PENDING } from "../relay/core.ts";
-import { liveSessionsRefused } from "../server/herdr/test-session.ts";
-import { createServer } from "../server/index.ts";
-import { RelayService } from "../server/relay/service.ts";
-import { bounded } from "../server/relay/test-helpers.ts";
-import { FakeAccountService } from "../shared/account-service-fake.ts";
-import { importPublicKey } from "../shared/relay-e2ee.ts";
-import { decodeOffer, type RelayOffer } from "../shared/relay-offer.ts";
-import { loadLanguage, translate, type Language } from "../src/lib/i18n.ts";
-import { CHECK_GAP_MS } from "../src/lib/relay/pcSweep.ts";
+import { startBunRelay } from "../apps/relay/bun.ts";
+import { MAX_PENDING } from "../apps/relay/core.ts";
+import { liveSessionsRefused } from "../packages/hc/test-session.ts";
+import { createServer } from "../apps/host/index.ts";
+import { RelayService } from "../apps/host/relay/service.ts";
+import { bounded } from "../apps/host/relay/test-helpers.ts";
+import { FakeAccountService } from "../packages/mux/account-service-fake.ts";
+import { importPublicKey } from "../packages/mux/relay-e2ee.ts";
+import { decodeOffer, type RelayOffer } from "../packages/mux/relay-offer.ts";
+import { loadLanguage, translate, type Language } from "../apps/web/src/lib/i18n.ts";
+import { CHECK_GAP_MS } from "../apps/web/src/lib/relay/pcSweep.ts";
 import { saveEvidence } from "./browser-page.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
-import { loadPagesSite, pagesResponse, type PagesSite } from "./pages-static.ts";
+import { fulfillFromPages, loadPagesSite, type PagesSite } from "./pages-static.ts";
 import { relayBrowserSocket } from "./relay-browser-bridge.ts";
 import { closeMarked, whileOpen } from "./relay-qa-teardown.ts";
 
-// the page shows Korean in some runs: its dictionary loads on demand (src/lib/i18n.ts)
+// the page shows Korean in some runs: its dictionary loads on demand (apps/web/src/lib/i18n.ts)
 await loadLanguage("ko");
 
 const APP = "https://app.ovis.sh";
@@ -165,7 +165,7 @@ try {
       const stopped = allArrived.promise.then(() => pcA.stop());
       /**
        * A connection to stopped pc-a waits at the relay for it, and the relay turns the oldest away past MAX_PENDING waiting
-       * (relay/core.ts): the walks side by side wait in turn, so each check and Open meets the PC's absence, not that crowd.
+       * (apps/relay/core.ts): the walks side by side wait in turn, so each check and Open meets the PC's absence, not that crowd.
        */
       let waitingForA = 0;
       const turns: (() => void)[] = [];
@@ -192,17 +192,7 @@ try {
           colorScheme: run.theme, locale: run.language === "ko" ? "ko-KR" : "en-US", serviceWorkers: "block" });
         cleanup.push(() => closeMarked(context));
         const fake = new FakeAccountService();
-        await context.route(/^https:\/\/app\.ovis\.sh\//, whileOpen(context, async (route) => {
-          const url = new URL(route.request().url());
-          // answered in this process: route.fetch's pooled sockets to a local server can hang up mid-load and leave the page waiting
-          let answer = await pagesResponse(site, new Request(url));
-          // a redirect within the shell (`/s/<id>` to `/s/<id>/`) is followed here too, as route.fetch followed it: fulfilled as
-          // a 3xx, the browser would follow it past this route to the real host
-          for (let location = answer.headers.get("location"); answer.status >= 300 && answer.status < 400 && location?.startsWith("/"); location = answer.headers.get("location")) {
-            answer = await pagesResponse(site, new Request(new URL(location, url)));
-          }
-          await route.fulfill({ status: answer.status, headers: Object.fromEntries(answer.headers), body: Buffer.from(await answer.arrayBuffer()) });
-        }));
+        await context.route(/^https:\/\/app\.ovis\.sh\//, whileOpen(context, (route) => fulfillFromPages(route, site)));
         await context.route(/^https:\/\/account\.ovis\.sh\//, async (route) => {
           const request = route.request();
           const cors = { "access-control-allow-origin": APP, "access-control-allow-headers": "authorization, content-type", "access-control-allow-methods": "GET, POST, PUT, DELETE" };
@@ -225,11 +215,11 @@ try {
         /** a socket to the relay for this PC opened from now on: a check of it that began after this call */
         const sockets: { readonly id: string; readonly opened: () => void }[] = [];
         const nextSocket = (id: string): Promise<void> => new Promise((opened) => { sockets.push({ id, opened }); });
-        await context.routeWebSocket(/^wss:\/\/relay\.test\//, (ws) => {
+        await context.routeWebSocket(/^wss:\/\/relay\.test\//, async (ws) => {
           const id = new URL(ws.url()).searchParams.get("server_id");
           for (const [index, waiting] of [...sockets.entries()].reverse()) if (waiting.id === id) { sockets.splice(index, 1); waiting.opened(); }
           if (relayReachable) { relayBrowserSocket(ws, () => relayUrl(ws.url())); return; }
-          ws.close({ code: 1011, reason: "out of reach" });
+          await ws.close({ code: 1011, reason: "out of reach" });
         });
         await context.addInitScript(({ app, language, theme }) => {
           // about:blank, which each load of the front page passes through (toFront), has no storage to read

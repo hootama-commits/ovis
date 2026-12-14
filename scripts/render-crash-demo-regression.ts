@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { Browser, Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
-import { SHEET_HISTORY_KEY } from "../src/lib/historyKeys.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import { SHEET_HISTORY_KEY } from "../apps/web/src/lib/historyKeys.ts";
 import { appContext } from "./app-context.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 import { DEMO_FILE_PREVIEW_SCRIPT } from "./demo-file-preview.ts";

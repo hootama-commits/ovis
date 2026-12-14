@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { SlashCommand } from "../../shared/protocol.ts";
+import type { SlashCommand } from "../../packages/protocol/protocol.ts";
 import { agentBuiltins, type CaseRun } from "../skill-menu-case.ts";
 
 // omo's `/` and `$` skill menu and its skill chips: its own builtins with three of its skills and
@@ -28,7 +28,7 @@ export const expect = async ({ page, width, box, menu, scenario, log, clear, row
     await menu.locator(".menu-item").filter({ hasText: "/compact" }).waitFor();
     const rows = await rowNames();
     assert.ok(rows.includes("skill:mass-ulw") && rows.includes("compact"), `the menu lists skill:mass-ulw and compact: ${rows.join(" ")}`);
-    assert.ok(rows.includes("tree"), `the menu lists tree, a terminal command: ${rows.join(" ")}`);
+    assert.ok(!rows.includes("tree"), `the menu omits terminal-only tree: ${rows.join(" ")}`);
     assert.deepEqual([...rows].sort(), commands.filter((row) => !row.chatPaletteHidden).map(({ name }) => name).sort(), "every offered OmO command and skill is listed once");
     const headings = await menu.locator(".menu-heading").allTextContents();
     assert.ok(headings.includes("Your skills") && headings.includes("Built-in skills") && !headings.includes("Skills"), `yours and omo's stand under their own headings: ${headings.join(" | ")}`);

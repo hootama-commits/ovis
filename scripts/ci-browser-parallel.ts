@@ -8,7 +8,10 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { QUARANTINE, QUARANTINE_MAX_DAYS, type QuarantineEntry } from "./ci-browser-quarantine.ts";
-import { flakeRecord, passesOnRetry, reportFlakes, workflowData } from "./queue-flakes.ts";
+import { flakeRecord, passesOnRetry, recordLines, recordsFlakes, reportFlakes, soakRun, workflowData } from "./queue-flakes.ts";
+import { refuseHeavyHere } from "./no-heavy-here.ts";
+import { ensureBuiltClient } from "./built-client.ts";
+import { reportResources, resourceClock, type Resources } from "./runner-resources.ts";
 
 const repo = join(import.meta.dir, "..");
 const FAILURE_TAIL_LINES = 400;
@@ -54,6 +57,9 @@ const isFile = (path: string): boolean => existsSync(path) && statSync(path).isF
 const COMPUTED_IMPORT = /\b(?:import|require)\s*(?:\/\*[\s\S]*?\*\/\s*)*\(\s*(?!["'][^"'\n]*["']\s*[),]|`data:)[^\s)]|import\.meta\.glob|new URL\(\s*(?!["'`][^"'`$\n]+["'`]\s*,\s*import\.meta\.url)[^;]*?,\s*import\.meta\.url\s*\)/;
 const CODE = /\.(?:[cm]?[jt]sx?)$/;
 
+/** A file's imports importClosure could follow, and whether they are all it loads. */
+export interface FileImports { readonly imports: string[]; readonly whole: boolean }
+
 /**
  * The repository files `entry` loads, itself included, by its static and dynamic imports and the
  * files it names with `new URL("…", import.meta.url)` (a worker, an entry it bundles), followed
@@ -61,23 +67,24 @@ const CODE = /\.(?:[cm]?[jt]sx?)$/;
  * followed. `unresolved` is true when an import names a file that is not there, a code file
  * does not parse, or a file loads one whose name it works out as it runs (import() or require() of
  * anything but a plain string, import.meta.glob, a `new URL` entry that is not a plain string): no caller may take the set as proof of what the
- * entry does not load then.
+ * entry does not load then. The imports such a file names plainly are still followed: what it does load is in the set.
  */
-export function importClosure(root: string, entry: string, cache = new Map<string, string[] | null>()): { files: Set<string>; unresolved: boolean } {
+export function importClosure(root: string, entry: string, cache = new Map<string, FileImports>()): { files: Set<string>; unresolved: boolean } {
   const files = new Set([entry]);
   const next = [entry];
   let unresolved = false;
   while (next.length > 0) {
     const file = next.pop()!;
-    let found = cache.get(file);
-    if (found === undefined) {
-      found = [];
+    let known = cache.get(file);
+    if (known === undefined) {
+      const found: string[] = [];
+      let whole = true;
       const text = readFileSync(join(root, file), "utf8");
       let imports: { path: string }[] = [];
       if (CODE.test(file)) {
-        try { imports = new Bun.Transpiler({ loader: /\.[jt]sx$/.test(file) ? "tsx" : "ts" }).scanImports(text); } catch { imports = []; found = null; }
+        try { imports = new Bun.Transpiler({ loader: /\.[jt]sx$/.test(file) ? "tsx" : "ts" }).scanImports(text); } catch { whole = false; }
       }
-      if (found === null || COMPUTED_IMPORT.test(text)) { cache.set(file, null); unresolved = true; continue; }
+      if (COMPUTED_IMPORT.test(text)) whole = false;
       const urls = [...text.matchAll(/new URL\(\s*["'`]([^"'`$]+)["'`]\s*,\s*import\.meta\.url\s*\)/g)].map((match) => ({ path: match[1]! }));
       for (const { path: written } of [...imports, ...urls]) {
         const path = written.replace(/[?#].*$/, "");
@@ -86,34 +93,35 @@ export function importClosure(root: string, entry: string, cache = new Map<strin
         const target = [base, `${base}.ts`, `${base}.tsx`, join(base, "index.ts"), join(base, "index.tsx"), base.replace(/\.js$/, ".ts")].find(isFile);
         // a URL may name a folder (vite.config.ts's own, the shared folder's), which loads nothing by itself
         if (target === undefined && urls.some((url) => url.path === written) && existsSync(base) && statSync(base).isDirectory()) continue;
-        if (target === undefined) { found = null; break; }
+        if (target === undefined) { whole = false; continue; }
         found.push(relative(root, target));
       }
-      cache.set(file, found);
+      known = { imports: found, whole };
+      cache.set(file, known);
     }
-    if (found === null) { unresolved = true; continue; }
-    for (const dependency of found) if (!files.has(dependency)) { files.add(dependency); next.push(dependency); }
+    if (!known.whole) unresolved = true;
+    for (const dependency of known.imports) if (!files.has(dependency)) { files.add(dependency); next.push(dependency); }
   }
   return { files, unresolved };
 }
 
 /** What scripts/demo-build.ts builds the demo from: the client's entries and the demo transport. */
-const DEMO_APP = ["scripts/demo-build.ts", "vite.config.ts", "src/main.tsx", "src/pwa.ts", "site/demo/transport.ts"];
-/** A string with server as one of its path's names: "server", "server/…", `${root}/server/…`, "cat server/x", "//server/share". */
-const NAMES_SERVER = /(["'`])(?:(?:[^"'`\n]*\/)?server|(?:[^"'`\n]*[\s/])?server\/[^"'`\n]*)\1/;
+const DEMO_APP = ["scripts/demo-build.ts", "apps/web/vite.config.ts", "apps/web/src/main.tsx", "apps/web/src/pwa.ts", "apps/web/site/demo/transport.ts"];
+/** A string with server as one of its path's names: "server", "server/…", `${root}/server/…`, "cat apps/host/x", "//server/share". */
+const NAMES_SERVER = /(["'`])(?:(?:[^"'`\n]*\/)?(?:server|apps\/(?:host|cli)|packages\/hc)|(?:[^"'`\n]*[\s/])?(?:server|apps\/(?:host|cli)|packages\/hc)\/[^"'`\n]*)\1/;
 
 /**
  * The scripts of `scripts` that check the static demo alone (named *-demo-regression.ts) and load
  * no file of server/: none of the files they import, through any chain, is under server/, none of
  * those outside the client and the demo names a server path, and every import resolves. A change to server/ alone
- * cannot reach them. None at all when the demo app itself loads a file of server/.
+ * cannot reach them. None at all when the demo app itself loads a file of apps/host/.
  */
 export function demoOnlyScripts(scripts: string[], root = repo): string[] {
-  const cache = new Map<string, string[] | null>();
+  const cache = new Map<string, FileImports>();
   const loadsServer = (entry: string): boolean => {
     const { files, unresolved } = importClosure(root, entry, cache);
     // the client and the demo run in the browser, where a server path names no file; anything else may read one
-    return unresolved || [...files].some((file) => file.startsWith("server/") || (!/^(src|shared|site)\//.test(file) && NAMES_SERVER.test(readFileSync(join(root, file), "utf8"))));
+    return unresolved || [...files].some((file) => /^(?:server|apps\/(?:host|cli)|packages\/hc)\//.test(file) || (!/^(apps\/web\/(?:src|site)|packages\/(?:protocol|crypto|mux|ghostty-wasm))\//.test(file) && NAMES_SERVER.test(readFileSync(join(root, file), "utf8"))));
   };
   if (DEMO_APP.some((entry) => !isFile(join(root, entry)) || loadsServer(entry))) return [];
   return scripts.filter((script) => script.endsWith("-demo-regression.ts") && isFile(join(root, script)) && !loadsServer(script));
@@ -141,12 +149,12 @@ function timingEstimate(timings: Record<string, number>): (script: string) => nu
  * (at least a second a script, so an empty table still deals them out in turn), so the shards end
  * near the same time.
  */
-export function shardScripts(scripts: string[], timings: Record<string, number>, shard: string | undefined): string[] {
+export function shardScripts(scripts: string[], timings: Record<string, number>, shard: string | undefined, setting = "BROWSER_SHARD"): string[] {
   if (shard === undefined || shard.trim() === "") return scripts;
   const match = shard.trim().match(/^(\d+)\/(\d+)$/);
   const index = Number(match?.[1]);
   const total = Number(match?.[2]);
-  if (!match || !(total >= 1 && index >= 1 && index <= total)) throw new Error(`BROWSER_SHARD must be "k/n" with 1 <= k <= n, not "${shard}"`);
+  if (!match || !(total >= 1 && index >= 1 && index <= total)) throw new Error(`${setting} must be "k/n" with 1 <= k <= n, not "${shard}"`);
   const estimate = timingEstimate(timings);
   const loads = new Array<number>(total).fill(0);
   const mine = new Set<string>();
@@ -175,6 +183,7 @@ interface ScriptResult {
   code: number;
   log: string;
   firstLog?: string;
+  firstResources?: Resources;
   site?: string;
   message?: string;
   stopped?: boolean;
@@ -226,7 +235,8 @@ export function quarantineNote(status: QuarantineStatus): string {
 }
 
 /** What a script that passed only on its second run means for the lane: in a merge queue run it never fails it (scripts/queue-flakes.ts). */
-export function secondRunNote(status: QuarantineStatus, queueRun: boolean): string {
+export function secondRunNote(status: QuarantineStatus, queueRun: boolean, soak = false): string {
+  if (soak) return "A soak run of main excuses nothing, quarantined or not: it fails the lane, and it is recorded so that it gets fixed.";
   if (!queueRun || status.state === "quarantined") return quarantineNote(status);
   return "In a merge queue run that does not fail the lane: it is recorded so that it gets fixed (scripts/queue-flakes.ts).";
 }
@@ -259,6 +269,32 @@ export async function buildShell(command = [process.execPath, "run", "build:shel
   console.log(`[setup] Hosted shell build completed in ${((Date.now() - started) / 1000).toFixed(1)}s`);
 }
 
+/**
+ * The demo build the scripts copy (HERDR_DEMO_BUILD): one already built when the caller names it and it holds the demo
+ * (several lanes at once share one, so that their builds do not meet: scripts/soak-part.ts's zoom card), else one built
+ * here for this run, which it removes when done.
+ */
+/**
+ * The web client the lane's scripts serve, prepared once before any worker starts (scripts/built-client.ts) and handed
+ * to every one as OVIS_TEST_CLIENT_DIR, so no worker builds its own: Vite builds one project at a time. None when no
+ * script serves it. A folder the run made goes when this process ends, after every worker has.
+ */
+export async function prepareClient(scripts: readonly string[], ensure: () => Promise<string> = () => ensureBuiltClient("the browser lane"), root = repo): Promise<Record<string, string>> {
+  const cache = new Map<string, FileImports>();
+  const serves = scripts.some((script) => importClosure(root, script, cache).files.has("scripts/built-client.ts"));
+  return serves ? { OVIS_TEST_CLIENT_DIR: await ensure() } : {};
+}
+
+export function givenDemoBuild(env: Record<string, string | undefined>): string | null {
+  // absolute, as the scripts read it from the repository, not from where this run was started
+  const given = env["HERDR_DEMO_BUILD"] ? resolve(env["HERDR_DEMO_BUILD"]) : null;
+  if (!given) return null;
+  for (const file of ["index.html", "demo-transport.js"]) {
+    if (!existsSync(join(given, file))) throw new Error(`HERDR_DEMO_BUILD=${given} holds no ${file}: build it with \`bun scripts/demo-build.ts ${given}\`, or unset it`);
+  }
+  return given;
+}
+
 async function buildDemo(dir: string): Promise<void> {
   console.log("[setup] Building demo app...");
   const started = Date.now();
@@ -289,7 +325,7 @@ const RUN_MARK = "CI_BROWSER_PARALLEL_RUN";
  * not exited (after that its pid may belong to another process), the script and its tree in `ps`
  * (Chromium and the servers a script starts are its children's children).
  */
-async function runProcesses(child: { pid: number; exitCode: number | null; signalCode: string | null }, mark: string): Promise<number[]> {
+async function runProcesses(child: { pid: number; exitCode: number | null; signalCode: string | number | null }, mark: string): Promise<number[]> {
   const running = () => child.exitCode === null && child.signalCode === null;
   const tree = running() ? [child.pid, ...(await descendants(child.pid))] : [];
   const found = new Set(running() ? tree : []);
@@ -488,6 +524,8 @@ async function runScript(script: string, env: Record<string, string>, log: strin
 }
 
 async function main(): Promise<void> {
+  // from the lane's start, Chromium's and the build's setup included (scripts/runner-resources.ts)
+  const clock = resourceClock();
   const startedAt = Date.now();
   const timings = readTimings();
   const shard = process.env.BROWSER_SHARD?.trim();
@@ -501,6 +539,7 @@ async function main(): Promise<void> {
     // only a part the demo-only scripts alone would have filled passes empty
     if (shardScripts(selected, timings, shard).length === 0) throw new Error(`No browser scripts selected${shard ? ` for shard ${shard}` : ""}`);
     console.log(`Browser lane: no script left for this part${shard ? ` (shard ${shard})` : ""} once the demo-only ones are left out`);
+    reportResources("browser", clock.since());
     return;
   }
 
@@ -516,8 +555,17 @@ async function main(): Promise<void> {
 
   const chromePath = installChromium();
   if (process.env.BROWSER_BUILD_SHELL === "1") await buildShell();
-  const demoBuild = mkdtempSync(join(tmpdir(), "herdr-demo-parallel-"));
-  await buildDemo(demoBuild);
+  const givenDemo = givenDemoBuild(process.env);
+  const demoBuild = givenDemo ?? mkdtempSync(join(tmpdir(), "herdr-demo-parallel-"));
+  if (givenDemo === null) await buildDemo(demoBuild);
+  let client: Record<string, string>;
+  try {
+    client = await prepareClient(scripts);
+  } catch (error) {
+    // what this run made goes with it; a demo build the caller named stays
+    if (givenDemo === null) rmSync(demoBuild, { recursive: true, force: true });
+    throw error;
+  }
 
   const checkDir = process.env.CHECK_DIR;
   const baseEvidenceDir = checkDir ? join(checkDir, "browser-evidence") : process.env.CI ? ".ci/browser-evidence" : undefined;
@@ -527,7 +575,7 @@ async function main(): Promise<void> {
   const queueRun = passesOnRetry();
   const today = new Date().toISOString().slice(0, 10);
   const quarantine = (script: string): QuarantineStatus => quarantineStatus(script, QUARANTINE, today);
-  const note = (script: string): string => secondRunNote(quarantine(script), queueRun);
+  const note = (script: string): string => secondRunNote(quarantine(script), queueRun, soakRun());
   const timeoutSeconds = scriptTimeoutSeconds(process.env.BROWSER_SCRIPT_TIMEOUT_SECONDS);
   const queue = process.env.BROWSER_ORDER === "listed" ? [...scripts] : longestFirst(scripts, timings);
   const untimed = scripts.filter((script) => !Number.isFinite(timings[script]));
@@ -551,7 +599,8 @@ async function main(): Promise<void> {
         script === "scripts/ui-terminal-regression.ts" ||
         script === "scripts/ui-ime-regression.ts" ||
         script === "scripts/ui-access-regression.ts" ||
-        script === "scripts/ui-contexts-regression.ts" ||
+        script === "scripts/ui-contexts-settings-regression.ts" ||
+        script === "scripts/ui-contexts-terminal-regression.ts" ||
         script === "scripts/ui-contexts-layout-regression.ts" ||
         script === "scripts/key-bar-customization-demo-regression.ts"
       );
@@ -560,6 +609,7 @@ async function main(): Promise<void> {
       const env = {
         CHROME_PATH: chromePath,
         HERDR_DEMO_BUILD: demoBuild,
+        ...client,
         UI_EVIDENCE_DIR: shouldDisableEvidence ? "" : (evidenceDir ?? ""),
         CHECK_BROWSER_EVIDENCE_DIR: evidenceDir ?? "",
       };
@@ -570,8 +620,9 @@ async function main(): Promise<void> {
         const firstLog = join(logDir, `${scriptName}.attempt-1.log`);
         renameSync(log, firstLog);
         console.log(`[worker-${workerId}] FAIL ${script} (${result.seconds.toFixed(1)}s) exit=${result.code}, log ${firstLog}; running it once more`);
+        const firstResources = clock.since();
         const second = await runScript(script, env, log, timeoutSeconds);
-        result = { ...second, seconds: result.seconds + second.seconds, firstLog };
+        result = { ...second, seconds: result.seconds + second.seconds, firstLog, firstResources };
       }
       if (result.stopped) {
         // Said now, not only in the summary: a hang is what the job's own timeout would otherwise end.
@@ -588,7 +639,12 @@ async function main(): Promise<void> {
       }
       results.push(result);
       const failure = outcome === "fail" ? ` exit=${result.code}, log ${log}`
-        : outcome === "flaky" ? `, failed once: ${result.firstLog}; ${quarantine(script).state === "quarantined" ? "quarantined" : queueRun ? "a merge queue run, so it does not fail the lane" : "not quarantined, so the lane fails"}` : "";
+        : outcome === "flaky" ? `, failed once: ${result.firstLog}; ${soakRun() ? "a soak run, so the lane fails" : quarantine(script).state === "quarantined" ? "quarantined" : queueRun ? "a merge queue run, so it does not fail the lane" : "not quarantined, so the lane fails"}` : "";
+      // a soak's record goes in the log as soon as the script is settled, so that a later one running the job out of
+      // time cannot keep it from the flake ledger (the warnings come at the end, with every record)
+      if (outcome !== "pass" && soakRun() && recordsFlakes() && process.env.GITHUB_ACTIONS) {
+        for (const line of recordLines(flakeRecord("browser", script, [], process.env, result.firstResources ?? null, outcome === "flaky" ? "passed" : result.firstLog === undefined ? "not-rerun" : "failed"))) console.log(line);
+      }
       console.log(`[worker-${workerId}] ${outcome.toUpperCase()} ${script} (${result.seconds.toFixed(1)}s)${failure}`);
       lock.active--;
     }
@@ -596,7 +652,7 @@ async function main(): Promise<void> {
 
   await Promise.all(Array.from({ length: workers }, (_, i) => work(i)));
 
-  rmSync(demoBuild, { recursive: true, force: true });
+  if (givenDemo === null) rmSync(demoBuild, { recursive: true, force: true });
 
   console.log("\n" + "=".repeat(80));
   console.log("Browser script summary");
@@ -607,7 +663,8 @@ async function main(): Promise<void> {
   const ordered = scripts.map((s) => results.find((r) => r.script === s)!).filter(Boolean);
   const flaky = ordered.filter((r) => scriptOutcome(r.code, r.firstLog !== undefined) === "flaky");
   const notQuarantined = flaky.filter((r) => quarantine(r.script).state !== "quarantined");
-  const unexcused = queueRun ? [] : notQuarantined;
+  // a soak run of main excuses nothing, quarantined or not: finding these is what it is for
+  const unexcused = soakRun() ? flaky : queueRun ? [] : notQuarantined;
   for (const result of ordered) {
     const outcome = scriptOutcome(result.code, result.firstLog !== undefined);
     const status = outcome === "flaky" && unexcused.includes(result) ? "!" : { pass: " ", flaky: "~", fail: "!" }[outcome];
@@ -619,7 +676,7 @@ async function main(): Promise<void> {
   const failed = results.filter((r) => r.code !== 0);
 
   console.log("-".repeat(80));
-  const flakyNote = flaky.length === 0 ? "" : `, ${flaky.length} only on a second run (~)${unexcused.length > 0 ? `, ${unexcused.length} of them not quarantined (!), which fails the lane` : ""}`;
+  const flakyNote = flaky.length === 0 ? "" : `, ${flaky.length} only on a second run (~)${unexcused.length > 0 ? `, ${unexcused.length} of them ${soakRun() ? "in a soak run, which excuses none" : "not quarantined"} (!), which fails the lane` : ""}`;
   console.log(`Total: ${passed}/${results.length} passed in ${totalSeconds.toFixed(1)}s with ${workers} workers${flakyNote}`);
 
   writeFileSync(join(logDir, "summary.json"), JSON.stringify({
@@ -644,7 +701,13 @@ async function main(): Promise<void> {
   };
 
   // first: GitHub keeps only a step's first 10 warnings, and the records are what the tracking issue reads
-  if (queueRun) reportFlakes("browser", notQuarantined.map((r) => flakeRecord("browser", r.script, [])));
+  if (recordsFlakes()) {
+    reportFlakes("browser", [
+      ...flaky.map((r) => flakeRecord("browser", r.script, [], process.env, r.firstResources ?? null)),
+      ...(soakRun() ? failed.map((r) => flakeRecord("browser", r.script, [], process.env, r.firstResources ?? null, r.firstLog === undefined ? "not-rerun" : "failed")) : []),
+    ], process.env, console.log, failed.length > 0 || unexcused.length > 0);
+  }
+  reportResources("browser", clock.since());
   for (const result of flaky) {
     const detail = failureDetail(result);
     console.log(`\n${"=".repeat(80)}\nFLAKY ${result.script}: failed, then passed when run again; first log: ${result.firstLog}${detail ? `; ${detail}` : ""}. ${note(result.script)}`);
@@ -670,6 +733,7 @@ async function main(): Promise<void> {
 }
 
 if (import.meta.main) {
+  refuseHeavyHere("bun scripts/ci-browser-parallel.ts");
   main().catch((error) => {
     console.error(error);
     process.exit(error instanceof ChromiumSetupError ? error.exitCode : 1);

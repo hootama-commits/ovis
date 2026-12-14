@@ -8,14 +8,14 @@ import { sheetsSettled } from "./sheets-settled.ts";
 async function checkLayout(): Promise<void> {
   const fixture = mkdtempSync(join(tmpdir(), "ovis-viewer-layout-"));
   const repo = join(import.meta.dir, "..");
-  const sharedCss = readFileSync(join(repo, "src/styles.css"), "utf8");
-  const viewerCss = readFileSync(process.env["FILE_VIEWER_CSS"] ?? join(repo, "src/components/FileViewer.css"), "utf8");
+  const sharedCss = readFileSync(join(repo, "apps", "web", "src", "styles.css"), "utf8");
+  const viewerCss = readFileSync(process.env["FILE_VIEWER_CSS"] ?? join(repo, "apps", "web", "src", "components", "FileViewer.css"), "utf8");
   const entry = join(fixture, "entry.ts");
   writeFileSync(entry, `
     import React from ${JSON.stringify(join(repo, "node_modules/react/index.js"))};
     import { createRoot } from ${JSON.stringify(join(repo, "node_modules/react-dom/client.js"))};
-    import { FileViewer } from ${JSON.stringify(join(repo, "src/components/FileViewer.tsx"))};
-    import { SettingsProvider } from ${JSON.stringify(join(repo, "src/lib/settings.ts"))};
+    import { FileViewer } from ${JSON.stringify(join(repo, "apps", "web", "src", "components", "FileViewer.tsx"))};
+    import { SettingsProvider } from ${JSON.stringify(join(repo, "apps", "web", "src", "lib", "settings.ts"))};
     const query = new URLSearchParams(location.search);
     const name = query.get("kind") === "text" ? "notes-" + "very-long-unbroken-name-".repeat(30) + ".ts" : "image-" + "very-long-unbroken-name-".repeat(30) + ".svg";
     const path = "/workspace/" + "long-directory/".repeat(40) + name;
@@ -208,7 +208,7 @@ async function checkLayout(): Promise<void> {
       });
     });
   } finally {
-    server?.stop();
+    await server?.stop();
     rmSync(fixture, { recursive: true, force: true });
   }
 }

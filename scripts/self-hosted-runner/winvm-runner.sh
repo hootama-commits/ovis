@@ -36,6 +36,9 @@ IDLE_LIMIT=6000
 LISTEN_LIMIT=600
 # ci-runner-route.sh takes a mark up to this old; a route's Detect changes job ends within five minutes (DRAIN)
 MARK_AGE=180
+# the merge queue groups winvm may run, as this PC's Linux pool launcher lists them (run.sh queue_heads_loop; its cache
+# directory): copied into the VM every 15 s while the runner session runs, for winvm-job-started.ps1
+QUEUE_HEADS=${XDG_CACHE_HOME:-$HOME/.cache}/ovis-ci-runner/$REPO/queue-heads
 DRAIN=330
 once=0
 failed=0
@@ -177,8 +180,19 @@ heartbeat() {
   done
 }
 
+queue_heads_copy() {
+  local ssh_pid=$1
+  while kill -0 "$ssh_pid" 2>/dev/null; do
+    if [ -r "$QUEUE_HEADS" ]; then
+      vm "pwsh -NoProfile -Command \"[Console]::In.ReadToEnd() | Set-Content -NoNewline -LiteralPath '$VM_DIR\\queue-heads.new'; Move-Item -Force -LiteralPath '$VM_DIR\\queue-heads.new' -Destination '$VM_DIR\\queue-heads'\"" \
+        < "$QUEUE_HEADS" || log "could not copy the merge queue list into winvm"
+    fi
+    sleep 15
+  done
+}
+
 round() {
-  local version token ssh_pid beat_pid busy rc desktop=0
+  local version token ssh_pid beat_pid copy_pid busy rc desktop=0
   until busy=$(winvm lease "$LEASE"); do
     log "$busy"
     (( once )) && return 0
@@ -217,6 +231,8 @@ round() {
   ssh_pid=$!
   heartbeat "$ssh_pid" &
   beat_pid=$!
+  queue_heads_copy "$ssh_pid" &
+  copy_pid=$!
   while IFS= read -r line; do
     echo "winvm| $line"
     case $line in
@@ -230,8 +246,8 @@ round() {
   wait "$ssh_pid"
   rc=$?
   log "runner $NAME ended ($rc)"
-  kill "$beat_pid" 2>/dev/null
-  wait "$beat_pid" 2>/dev/null
+  kill "$beat_pid" "$copy_pid" 2>/dev/null
+  wait "$beat_pid" "$copy_pid" 2>/dev/null
   mark 0
   # a session the drain ended went well; any other failure (one that never listened, a dropped ssh) is a failed round
   (( rc == 0 )) || { [ -e "$RUN/drained" ] && [ ! -e "$RUN/job" ]; }

@@ -1,7 +1,8 @@
 import { describe, expect, it, onTestFinished } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { herdrRpc, ping } from "../server/herdr/client.ts";
+import { herdrRpc, ping, workspaceCreate, worktreeCreate } from "../apps/host/herdr/client.ts";
+import { committedRepo } from "./test-git.ts";
 
 const answers = (socket: string): Promise<boolean> => ping(socket).then(() => true, () => false);
 const pluginIds = async (socket: string): Promise<string[]> =>
@@ -12,7 +13,7 @@ const pluginIds = async (socket: string): Promise<string[]> =>
  * with it as XDG_CONFIG_HOME. The session's herdr is stopped and the folder removed after the test; a herdr that
  * does not stop keeps its folder, and the test fails naming it.
  */
-function userWithPlugin() {
+function userWithPlugin(installed = true) {
   // a short root: the session socket lives under it (104 bytes on macOS, 108 on Linux)
   const root = mkdtempSync(join("/tmp", "herdr-test-plugins-"));
   const user = join(root, "config");
@@ -30,13 +31,15 @@ function userWithPlugin() {
     if (await answers(socket) && stop().exitCode !== 0) throw new Error(`the test herdr at ${socket} did not stop; ${root} is kept`);
     rmSync(root, { recursive: true, force: true });
   });
-  mkdirSync(plugin);
-  writeFileSync(join(plugin, "herdr-plugin.toml"), [
-    'id = "example.user-plugin"', 'name = "User plugin"', 'version = "0.0.0"', 'min_herdr_version = "0.9.0"', 'platforms = ["linux", "macos"]',
-    "[[startup]]", `command = ${JSON.stringify(["sh", "-c", `: > '${ran}'`])}`, "",
-  ].join("\n"));
-  const linked = Bun.spawnSync([herdr, "plugin", "link", plugin], { env, stdout: "pipe", stderr: "pipe" });
-  if (linked.exitCode !== 0) throw new Error(`herdr plugin link failed: ${linked.stderr}`);
+  if (installed) {
+    mkdirSync(plugin);
+    writeFileSync(join(plugin, "herdr-plugin.toml"), [
+      'id = "example.user-plugin"', 'name = "User plugin"', 'version = "0.0.0"', 'min_herdr_version = "0.9.0"', 'platforms = ["linux", "macos"]',
+      "[[startup]]", `command = ${JSON.stringify(["sh", "-c", `: > '${ran}'`])}`, "",
+    ].join("\n"));
+    const linked = Bun.spawnSync([herdr, "plugin", "link", plugin], { env, stdout: "pipe", stderr: "pipe" });
+    if (linked.exitCode !== 0) throw new Error(`herdr plugin link failed: ${linked.stderr}`);
+  }
   // what every test run does first: the preload starts the session's herdr, which outlives it
   const preload = () => {
     const started = Bun.spawnSync([process.execPath, join(import.meta.dir, "test-herdr.ts")], { env, cwd: root, stdout: "pipe", stderr: "pipe" });
@@ -49,7 +52,7 @@ function userWithPlugin() {
       await Bun.sleep(50);
     }
   };
-  return { herdr, env, session, socket, ran, stopped, preload };
+  return { root, herdr, env, session, socket, ran, stopped, preload };
 }
 
 // herdr runs every plugin the user installed (its plugins.json) in each server it starts: an installed Ovis's
@@ -79,5 +82,23 @@ describe.skipIf(process.platform === "win32" || process.env["HERDR_TEST_MODE"] =
     preload();
     expect(await pluginIds(socket)).toEqual([]);
     expect(await older.exited).toBe(0);
+  }, 30_000);
+
+  it("starts the session's herdr with the tests' git config, so its git runs none of the account's hooks", async () => {
+    const { root, env, socket, preload } = userWithPlugin(false);
+    // the account's git config: a post-checkout hook that leaves a file, which `git worktree add` runs
+    const home = join(root, "home"), hooks = join(home, "hooks"), hooked = join(root, "hook-ran");
+    mkdirSync(hooks, { recursive: true });
+    writeFileSync(join(hooks, "post-checkout"), `#!/bin/sh\n: > '${hooked}'\n`, { mode: 0o755 });
+    writeFileSync(join(home, ".gitconfig"), `[core]\n\thooksPath = ${hooks}\n`);
+    env["HOME"] = home;
+    preload();
+
+    const { repo } = committedRepo("ovis-session-git-");
+    onTestFinished(() => rmSync(repo, { recursive: true, force: true }));
+    const workspace = await workspaceCreate({ cwd: repo, label: "ovis-test-session-git" }, socket);
+    const checkout = join(root, "checkout");
+    await worktreeCreate({ workspaceId: workspace.workspace.workspace_id, branch: "ovis-test-session-git", path: checkout }, socket);
+    expect({ checkout: existsSync(join(checkout, "README.md")), hook: existsSync(hooked) }).toEqual({ checkout: true, hook: false });
   }, 30_000);
 });

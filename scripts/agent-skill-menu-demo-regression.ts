@@ -3,7 +3,8 @@ import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
 import { appFaces } from "./app-faces.ts";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import { SPECS } from "../apps/web/site/demo/fixtures.ts";
 import { appContext } from "./app-context.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 import { caseRun, type ColorScheme, type SkillMenuCase } from "./skill-menu-case.ts";
@@ -13,33 +14,35 @@ import { openLens } from "./header-lens.ts";
 const repo = join(import.meta.dir, "..");
 const caseDir = join(import.meta.dir, "skill-menu-cases");
 const evidenceRoot = join(process.env.UI_EVIDENCE_DIR || join(repo, "evidence"), "agent-skill-menu");
-const TARGET = panes.hermes;
 const WIDTHS = [1280, 390] as const;
 
 const named = process.argv.slice(2);
 const names = named.length > 0 ? named : readdirSync(caseDir).filter((file) => file.endsWith(".ts")).map((file) => file.slice(0, -".ts".length)).sort();
-const cases: (SkillMenuCase & { name: string })[] = [];
+// a case runs in the demo's hermes pane, shown as its agent, or in a pane it names whose demo agent is its own
+const cases: (SkillMenuCase & { name: string; target: string; transcript: string })[] = [];
 for (const name of names) {
   const loaded = await import(`./skill-menu-cases/${name}.ts`) as SkillMenuCase;
   assert.equal(name.split("-")[0], loaded.agent, `scripts/skill-menu-cases/${name}.ts is ${loaded.agent}'s case`);
-  cases.push({ ...loaded, name });
+  const key = loaded.pane ?? "hermes";
+  const demoAgent = SPECS.find((spec) => spec.key === key)?.agent;
+  if (loaded.pane !== undefined) assert.equal(demoAgent, loaded.agent, `scripts/skill-menu-cases/${name}.ts names the demo's ${key} pane, which runs ${demoAgent}`);
+  cases.push({ ...loaded, name, target: panes[key], transcript: `${demoAgent}-transcript` });
 }
 
 const failures: string[] = [];
 let screenshots = 0;
 
 const patch = `<script>(() => {
-  const TARGET = ${JSON.stringify(TARGET)};
   const fix = (value) => {
     if (!value || typeof value !== "object") return value;
     if (Array.isArray(value)) { value.forEach(fix); return value; }
-    const { agent, commands, turnText } = window.skillCase;
+    const { agent, commands, turnText, target, transcript } = window.skillCase;
     // the pane, in a snapshot's panes and agents: the case's agent
-    if (value.pane_id === TARGET && "agent_status" in value && "agent" in value) value.agent = agent;
+    if (value.pane_id === target && "agent_status" in value && "agent" in value) value.agent = agent;
     // GET /api/pane/commands: the case's list
     if (Array.isArray(value.commands)) value.commands = commands.map((command) => ({ ...command }));
     // GET /api/pane/conversation of the chat: one more user turn, half a minute after the last
-    if (value.source === "hermes-transcript" && Array.isArray(value.turns) && !value.turns.some((turn) => turn.role === "user" && turn.parts.some((part) => part.kind === "text" && part.text === turnText))) {
+    if (value.source === transcript && Array.isArray(value.turns) && !value.turns.some((turn) => turn.role === "user" && turn.parts.some((part) => part.kind === "text" && part.text === turnText))) {
       const last = value.turns[value.turns.length - 1];
       const at = last ? Date.parse(last.end_ts ?? last.ts) + 30_000 : Date.now();
       value.turns.push({ role: "user", ts: new Date(at).toISOString(), parts: [{ kind: "text", text: turnText }] });
@@ -56,9 +59,7 @@ const patch = `<script>(() => {
 })();</script>`;
 
 await withDemoBrowser({ tempPrefix: "herdr-agent-skill-menu-demo-", beforeTransport: `${patch}\n    ` }, async ({ browser, baseUrl }) => {
-  const url = `${baseUrl}?pane=${encodeURIComponent(TARGET)}`;
-
-  const withPane = async (browser: Browser, width: number, scheme: ColorScheme, skillCase: SkillMenuCase, run: (page: Page) => Promise<void>): Promise<void> => {
+  const withPane = async (browser: Browser, width: number, scheme: ColorScheme, skillCase: (typeof cases)[number], run: (page: Page) => Promise<void>): Promise<void> => {
     const touch = width <= 480;
     const context = await appContext(browser, { viewport: { width, height: touch ? 844 : 800 }, hasTouch: touch, isMobile: touch, colorScheme: scheme });
     try {
@@ -83,11 +84,11 @@ await withDemoBrowser({ tempPrefix: "herdr-agent-skill-menu-demo-", beforeTransp
             } as unknown as typeof WebSocket;
           },
         });
-      }, { agent: skillCase.agent, commands: skillCase.commands, turnText: skillCase.turnText, scheme, enterSends: skillCase.enterSendsAt?.includes(width) ?? false });
+      }, { agent: skillCase.agent, commands: skillCase.commands, turnText: skillCase.turnText, target: skillCase.target, transcript: skillCase.transcript, scheme, enterSends: skillCase.enterSendsAt?.includes(width) ?? false });
       const page = await context.newPage();
       const errors: string[] = [];
       page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(url);
+      await page.goto(`${baseUrl}?pane=${encodeURIComponent(skillCase.target)}`);
       if (await page.locator(".terminal-stack.is-chat").count() === 0) await openLens(page, "chat");
       await page.locator(".terminal-stack.is-chat").waitFor();
       await page.locator(".terminal-stack.is-chat .composer-attach:enabled").waitFor();

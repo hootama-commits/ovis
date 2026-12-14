@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { Browser } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
-import { searchPattern, searchTurns } from "../shared/conversation-search.ts";
-import type { ConversationTurn } from "../shared/protocol.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import { searchPattern, searchTurns } from "../packages/protocol/conversation-search.ts";
+import type { ConversationTurn } from "../packages/protocol/protocol.ts";
 import { appFaces } from "./app-faces.ts";
 import { appContext } from "./app-context.ts";
 import { withDemoBrowser } from "./demo-browser.ts";

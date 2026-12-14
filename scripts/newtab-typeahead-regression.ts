@@ -8,8 +8,9 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, Page, Route, WebSocketRoute } from "playwright-core";
-import { paneRead, sessionSnapshot, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import { paneRead, sessionSnapshot, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { chromePath } from "./chrome-path.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
 type Way = "plus" | "sheet" | "dialog";
 type Sent = { type: string; pane_id: string; text?: string; keys?: string[] };
@@ -51,7 +52,7 @@ async function watch(page: Page): Promise<{ sent: Sent[]; ready: Set<string>; he
     const qa = window as unknown as { sentByPage: number };
     qa.sentByPage = 0;
     const send = WebSocket.prototype.send;
-    WebSocket.prototype.send = function (this: WebSocket, data: string | ArrayBufferLike | Blob | ArrayBufferView) {
+    WebSocket.prototype.send = function (this: WebSocket, data: Parameters<WebSocket["send"]>[0]) {
       // only a frame that leaves is counted: a send on a socket still connecting throws, and one on a closing or closed
       // socket is dropped, and neither ever reaches the browser's frame events the check counts against
       const open = this.readyState === WebSocket.OPEN;
@@ -358,8 +359,7 @@ async function secretAfterComposition(browser: Browser, origin: string): Promise
     await page.locator(`[data-layout-pane=${JSON.stringify(second!)}] .secret-input`).waitFor();
     receipts.held = true;
     if (await page.evaluate(() => document.activeElement?.className) === "type-ahead") await cdp.send("Input.insertText", { text: "한" });
-    let composed: Sent | undefined;
-    await until(() => (composed = sent.find((message) => message.pane_id === second && /[하한]/.test(message.text ?? ""))) !== undefined, "the composed text reaches the prompt");
+    await until(() => sent.some((message) => message.pane_id === second && /[하한]/.test(message.text ?? "")), "the composed text reaches the prompt");
     // typed into a masked prompt it goes as a password: the connection ends before its receipt, and the terminal says a
     // key may not have arrived and keeps nothing of it, where a key typed as usual would come back in a draft
     await receipts.socket!.close();
@@ -383,13 +383,14 @@ export async function checkNewTabTypeAhead(browser: Browser, origin: string): Pr
 }
 
 if (import.meta.main) {
+  await ensureBuiltClient("newtab-typeahead-regression");
   await import("./test-herdr.ts");
   const { chromium } = await import("playwright-core");
-  const { createServer } = await import("../server/index.ts");
-  const { UsageService } = await import("../server/usage.ts");
+  const { createServer } = await import("../apps/host/index.ts");
+  const { UsageService } = await import("../apps/host/services/usage/usage.ts");
   const state = mkdtempSync(join(tmpdir(), "ovis-newtab-typeahead-state-"));
-  const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []) });
+  const server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []) });
   const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
   try { await checkNewTabTypeAhead(browser, `http://127.0.0.1:${server.port}`); }
-  finally { await browser.close(); server.stop(); rmSync(state, { recursive: true, force: true }); }
+  finally { await browser.close(); await server.stop(); rmSync(state, { recursive: true, force: true }); }
 }

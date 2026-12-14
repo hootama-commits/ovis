@@ -203,19 +203,20 @@ exec '${real}' "$@"
     let out = "";
     let answered = false;
     let again: ReturnType<typeof setInterval> | undefined;
+    /** what the repeating Ctrl-C typed, awaited once the run is over */
+    const typing: Promise<void>[] = [];
     // The installer can end before what is typed reaches it (Ctrl-C is pressed until it lands). As
     // script(1) exits it closes its end of the pipe, and until it is reaped a write there throws
     // EPIPE: nobody is left to read the keys, and the test's own checks tell whether that was right.
-    const type = (text: string) => {
+    const type = async (text: string): Promise<void> => {
       try {
-        child.stdin.write(text);
-        child.stdin.flush();
+        await Promise.all([child.stdin.write(text), child.stdin.flush()]);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EPIPE") throw error;
       }
     };
     const ended = deadline(child);
-    if (typedAhead) type(typedAhead);
+    if (typedAhead) await type(typedAhead);
     const decoder = new TextDecoder();
     try {
       if (observeAfterExit) await child.exited;
@@ -223,16 +224,17 @@ exec '${real}' "$@"
         out += decoder.decode(chunk, { stream: true });
         if (answered || typed === null || !out.includes(QUESTION)) continue;
         answered = true;
-        type(typed);
+        await type(typed);
         // The question is on the terminal a moment before the installer reads the answer. Typed text
         // waits in the terminal for that; Ctrl-C is a signal and does not, so it is pressed until it lands.
-        if (typed === CTRL_C) again = setInterval(() => type(CTRL_C), 100);
+        if (typed === CTRL_C) again = setInterval(() => typing.push(type(CTRL_C)), 100);
       }
       await child.exited;
     } finally {
       clearInterval(again);
     }
-    child.stdin.end();
+    await Promise.all(typing);
+    await child.stdin.end();
     if (ended()) throw new Error(`install.sh did not end within ${RUN_ENDS_WITHIN_MS} ms at a terminal; it printed:\n${out}`);
     return { out, exitCode: Number(/exit=(\d+)/.exec(out)?.[1] ?? -1), asked: out.includes(QUESTION) };
   }

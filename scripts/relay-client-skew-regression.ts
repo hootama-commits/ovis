@@ -1,12 +1,12 @@
 /**
  * An older client against this checkout's server, the reverse of `relay-e2e-regression.ts --skew`. The phone app
- * carries its own copy of the client (docs/native-app.md, "The app carries its client"), so a PC must keep working
- * with every app build at or above the oldest client it supports (server/relay/client-floor.ts). This builds the
+ * carries its own copy of the client (docs/development.md#the-phone-apps-client), so a PC must keep working
+ * with every app build at or above the oldest client it supports (apps/host/relay/client-floor.ts). This builds the
  * hosted shell of a release tag in a worktree of its own, serves it as Cloudflare Pages would (pages-static.ts) with
  * the app's contract set on the page (lib/appShell.ts), and opens this checkout's PC through the Bun relay: it pairs,
  * attaches a terminal, types, and reads the output back in the page and in herdr's own pane.
  *
- * The tag is by default the oldest client a store build carries (server/relay/store-app-versions.json) at or above the
+ * The tag is by default the oldest client a store build carries (apps/host/relay/store-app-versions.json) at or above the
  * floor; while no store build carries one, the latest release at or below this checkout's version, which the first store
  * build to carry the client will hold. A checkout without the tag (CI's shallow one) fetches it from the public repository.
  * The browser lane runs it (scripts/ci-browser.sh).
@@ -21,13 +21,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { $ } from "bun";
-import { startBunRelay } from "../relay/bun.ts";
-import { paneRead } from "../server/herdr/client.ts";
-import { createServer } from "../server/index.ts";
-import { MIN_SUPPORTED_CLIENT_VERSION } from "../server/relay/client-floor.ts";
-import { RelayService } from "../server/relay/service.ts";
-import { decodeOffer, encodeOffer } from "../shared/relay-offer.ts";
-import { compareVersions, parseVersion } from "../src/lib/relay/skew.ts";
+import { startBunRelay } from "../apps/relay/bun.ts";
+import { paneRead } from "../apps/host/herdr/client.ts";
+import { createServer } from "../apps/host/index.ts";
+import { MIN_SUPPORTED_CLIENT_VERSION } from "../apps/host/relay/client-floor.ts";
+import { RelayService } from "../apps/host/relay/service.ts";
+import { decodeOffer, encodeOffer } from "../packages/mux/relay-offer.ts";
+import { compareVersions, parseVersion } from "../apps/web/src/lib/relay/skew.ts";
 import { waitUntil, withBrowserPage } from "./browser-page.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 import { servePagesSite } from "./pages-static.ts";
@@ -40,7 +40,7 @@ const RELAY = "wss://relay.test";
 interface StoreBuild { readonly client: string | null }
 
 async function defaultTag(): Promise<{ tag: string; why: string }> {
-  const stores = JSON.parse(readFileSync(join(repo, "server/relay/store-app-versions.json"), "utf8")) as Record<string, readonly StoreBuild[]>;
+  const stores = JSON.parse(readFileSync(join(repo, "apps", "host", "relay", "store-app-versions.json"), "utf8")) as Record<string, readonly StoreBuild[]>;
   const floor = parseVersion(MIN_SUPPORTED_CLIENT_VERSION)!;
   const supported = Object.values(stores).flat().flatMap((build) => build.client === null || compareVersions(parseVersion(build.client)!, floor) < 0 ? [] : [build.client]);
   const oldest = [...supported].sort((a, b) => compareVersions(parseVersion(a)!, parseVersion(b)!))[0];
@@ -152,9 +152,9 @@ async function smoke(shellDir: string, label: string): Promise<string[]> {
         }
       });
     } finally {
-      site.stop(true);
+      await site.stop(true);
       await service.shutdown();
-      app.stop();
+      await app.stop();
       await relay.stop();
     }
     if (evidence) writeFileSync(join(evidence, "client-skew-report.txt"), `${report.join("\n")}\n`);

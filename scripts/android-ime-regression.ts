@@ -1,15 +1,17 @@
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { _android } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { workspaceCreate, workspaceClose, paneSendText } from "../server/herdr/client.ts";
-import { KEY_BAR_LEAN_ITEMS } from "../src/lib/keyBar.ts";
+import { createServer } from "../apps/host/index.ts";
+import { workspaceCreate, workspaceClose, paneSendText } from "../apps/host/herdr/client.ts";
+import { KEY_BAR_LEAN_ITEMS } from "../apps/web/src/lib/keyBar.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
 const serial = process.env.ANDROID_IME_SERIAL;
 assert(serial && /^emulator-\d+$/.test(serial), "Set ANDROID_IME_SERIAL to an owned emulator (physical devices are deliberately refused)");
+await ensureBuiltClient("android-ime-regression");
+await import("./test-herdr.ts");
 const adb = process.env.ANDROID_ADB ?? "adb";
 const evidence = process.env.UI_EVIDENCE_DIR;
 const device = (await _android.devices()).find((candidate) => candidate.serial() === serial);
@@ -21,7 +23,7 @@ const script = join(root, "capture.cjs");
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 writeFileSync(received, "");
 writeFileSync(script, `const fs=require('node:fs'); process.stdin.setRawMode(true); process.stdout.write('Native IME capture ready\\r\\n'); fs.writeFileSync(${JSON.stringify(ready)},'ready'); process.stdin.on('data',b=>fs.appendFileSync(${JSON.stringify(received)},b));`);
-const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state") });
+const server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state") });
 let workspace: string | undefined;
 let context: Awaited<ReturnType<typeof device.launchBrowser>> | undefined;
 const results: Array<{ name: string; text: string }> = [];
@@ -149,7 +151,7 @@ try {
   await device.close().catch(() => {});
   await adbRun("reverse", "--remove", `tcp:${server.port}`).catch(() => {});
   try {
-    server.stop();
+    await server.stop();
   } finally {
     try {
       if (workspace) await workspaceClose(workspace).catch((error) => { if (error?.code !== "workspace_not_found") throw error; });

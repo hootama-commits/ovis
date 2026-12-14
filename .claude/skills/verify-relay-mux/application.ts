@@ -1,7 +1,7 @@
-import type { HttpStream, MuxEngine, WsStream } from "../../../shared/relay-mux-engine.ts";
+import type { HttpStream, MuxEngine, WsStream } from "../../../packages/mux/relay-mux-engine.ts";
 import { Violation } from "./oracle.ts";
 
-export type Scenario = "http" | "ws" | "mixed" | "stop" | "reset" | "timeout" | "pressure" | "credit" | "ws-window";
+export type Scenario = "http" | "ws" | "mixed" | "stop" | "reset" | "timeout" | "pressure" | "credit" | "ws-window" | "resume";
 export type Side = "client" | "server";
 export const sides = ["client", "server"] as const;
 export const peer = (side: Side): Side => side === "client" ? "server" : "client";
@@ -25,7 +25,7 @@ class Actor {
   closeCalls = 0;
   clean = false;
   error: unknown;
-  releaseCleanup?: () => void;
+  releaseCleanup?: (() => void) | undefined;
 
   attachHttp(stream: HttpStream): void {
     this.http = stream;
@@ -62,13 +62,13 @@ export class Application {
   constructor(readonly scenario: Scenario) {}
 
   open(client: MuxEngine): void {
-    if (!["ws", "timeout", "ws-window"].includes(this.scenario)) {
+    if (!["ws", "timeout", "ws-window", "resume"].includes(this.scenario)) {
       const upload = this.scenario === "stop";
       this.actors.client.attachHttp(client.openHttp({
         method: upload ? "POST" : "GET", body: upload ? "stream" : "none", headers: [], target: "/file",
       }));
     }
-    if (["ws", "mixed", "pressure", "timeout", "ws-window"].includes(this.scenario)) {
+    if (["ws", "mixed", "pressure", "timeout", "ws-window", "resume"].includes(this.scenario)) {
       this.actors.client.attachWs(client.openWs({ target: "/ws", headers: [], protocols: [] }));
     }
   }

@@ -2,9 +2,9 @@ import { describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ISSUE_AUTHOR } from "./ci-flakes-issue.ts";
-import { ISSUE_TITLE, commentBody, morePastWarnings, newFlakes, oldestIssue, recordsInLog, recordsOf, seenKeys } from "./queue-flakes-issue.ts";
-import { FLAKE_TITLE, MAX_MESSAGE, MAX_WARNINGS, cutName, failedTests, flakeRecord, flakeWarnings, passed, reportFlakes, type FlakeRecord } from "./queue-flakes.ts";
+import { morePastWarnings, recordsInLog, recordsOf } from "./flake-runs.ts";
+import { FLAKE_TITLE, MAX_LINE_TESTS, consequence, MAX_MESSAGE, MAX_NAME, MAX_STRICT_RERUNS, MAX_WARNINGS, cutName, failedTests, flakeRecord, flakeWarnings, passed, recordLines, reportFlakes, retryAlone, type FlakeRecord } from "./queue-flakes.ts";
+import { parseStat } from "./test-leftovers.ts";
 
 const CI_TESTS = join(import.meta.dir, "ci-tests.ts");
 
@@ -21,13 +21,40 @@ function annotationsIn(output: string): { title: string; message: string }[] {
  * after, `broken` always fails, `fine` always passes. The PTY host it checks for first is a stand-in that answers that
  * check; none of these files starts a terminal.
  */
-async function unitRun(event: string, names: readonly ("flaky" | "broken" | "fine")[], workers = "2") {
+/** The planted children a file recorded (`<pid> <start time>` lines), each with its start time. */
+const plantedChildren = (planted: string): { pid: number; started: string }[] => existsSync(planted)
+  ? readFileSync(planted, "utf8").split("\n").slice(0, -1).map((line) => ({ pid: Number(line.split(" ")[0]), started: line.split(" ")[1] ?? "" }))
+  : [];
+
+const stillRunning = (pid: number, started: string): boolean => {
+  let stat: string | null = null;
+  try { stat = readFileSync(`/proc/${pid}/stat`, "utf8"); } catch { return false; }
+  const proc = parseStat(pid, stat);
+  return proc !== null && proc.started === started && proc.state !== "Z" && proc.state !== "X";
+};
+
+/** The planted children still running once the runner has ended, each waited for within 5 s, as it may still be exiting. */
+async function plantedSurvivors(planted: string): Promise<number[]> {
+  const deadline = Date.now() + 5_000;
+  let alive = plantedChildren(planted).filter(({ pid, started }) => stillRunning(pid, started));
+  while (alive.length > 0 && Date.now() < deadline) {
+    await Bun.sleep(25);
+    alive = alive.filter(({ pid, started }) => stillRunning(pid, started));
+  }
+  return alive.map(({ pid }) => pid);
+}
+
+async function unitRun(event: string, names: readonly ("flaky" | "broken" | "fine" | "leaky")[], workers = "2") {
   const dir = mkdtempSync(join(tmpdir(), "queue-flakes-test-"));
   const mark = join(dir, "flaky-ran");
+  // where the planted child writes its pid and start time, the harness's own record of it: its cleanup does not hang on
+  // the runner's output reaching it
+  const planted = join(dir, "planted");
   const bodies = {
     flaky: `import { describe, expect, test } from "bun:test";\nimport { existsSync, writeFileSync } from "node:fs";\ndescribe("grp", () => {\n  test("races", () => {\n    const first = !existsSync(${JSON.stringify(mark)});\n    if (first) writeFileSync(${JSON.stringify(mark)}, "");\n    expect(first).toBe(false);\n  });\n});\n`,
     broken: `import { expect, test } from "bun:test";\ntest("always fails", () => { expect(1).toBe(2); });\n`,
     fine: `import { expect, test } from "bun:test";\ntest("passes", () => { expect(1).toBe(1); });\n`,
+    leaky: `import { appendFileSync, readFileSync } from "node:fs";\nimport { expect, test } from "bun:test";\ntest("leaves a detached child", () => {\n  const child = Bun.spawn(["sleep", "300"], { detached: true, stdin: "ignore", stdout: "ignore", stderr: "ignore" });\n  child.unref();\n  const stat = readFileSync(\`/proc/\${child.pid}/stat\`, "utf8");\n  appendFileSync(${JSON.stringify(planted)}, \`\${child.pid} \${stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]}\\n\`);\n  console.log(\`LEAKED \${child.pid}\`);\n  expect(child.pid).toBeGreaterThan(0);\n});\n`,
   };
   mkdirSync(join(dir, "scripts"));
   for (const name of names) writeFileSync(join(dir, "scripts", `${name}.test.ts`), bodies[name]);
@@ -48,19 +75,25 @@ async function unitRun(event: string, names: readonly ("flaky" | "broken" | "fin
     const [text, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     const record = join(dir, ".ci", "queue-flakes", "unit.json");
     return {
-      code, text: text + err,
+      code, text: text + err, survivors: await plantedSurvivors(planted),
       records: existsSync(record) ? (JSON.parse(readFileSync(record, "utf8")) as { records: FlakeRecord[] }).records : null,
       summary: existsSync(summary) ? readFileSync(summary, "utf8") : "",
     };
   } finally {
+    // a planted child the runner missed is this harness's to end, after it was counted: by its pid, only while its start
+    // time is the one recorded
+    for (const { pid, started } of plantedChildren(planted)) if (stillRunning(pid, started)) try { process.kill(pid, "SIGKILL"); } catch {}
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
-const FLAKY_RECORD: FlakeRecord = {
-  suite: "unit", file: "scripts/flaky.test.ts", tests: ["grp > races"],
-  run: "https://github.com/owner/repo/actions/runs/7/attempts/1", runner: "runner-1", job: "fast",
+const FLAKY_RECORD: Omit<FlakeRecord, "resources"> = {
+  suite: "unit", file: "scripts/flaky.test.ts", tests: ["grp > races"], retry: "passed",
+  run: "https://github.com/owner/repo/actions/runs/7/attempts/1", attempt: 1, event: "merge_group", sha: null, runner: "runner-1", job: "fast",
 };
+/** The records without the runner's resources, which hold this host's own numbers. */
+const bare = (records: readonly FlakeRecord[] | null) =>
+  records?.map((record) => Object.fromEntries(Object.entries(record).filter(([key]) => key !== "resources"))) ?? null;
 
 describe("a unit test file that passes only when run again", () => {
   it("does not fail a merge queue run, and is recorded in a file, a warning and the job summary", async () => {
@@ -68,16 +101,18 @@ describe("a unit test file that passes only when run again", () => {
     expect(run.code).toBe(0);
     expect(run.text).toContain("--- scripts/flaky.test.ts (run again alone,");
     expect(run.text).toContain("FLAKY scripts/flaky.test.ts: failed, then passed when run again alone (failed first: grp > races)");
-    expect(run.records).toEqual([FLAKY_RECORD]);
-    expect(annotationsIn(run.text).flatMap((annotation) => recordsOf(annotation).records)).toEqual([FLAKY_RECORD]);
+    expect(bare(run.records)).toEqual([FLAKY_RECORD]);
+    expect(run.records![0]!.resources).toMatchObject({ seconds: expect.any(Number), infraSuspect: expect.any(Boolean) });
+    expect(annotationsIn(run.text).flatMap((annotation) => recordsOf(annotation).records)).toEqual(run.records!);
     expect(run.summary).toContain(`### ${FLAKE_TITLE}`);
     expect(run.summary).toContain("`scripts/flaky.test.ts`: `grp > races`");
+    expect(run.summary).toContain("### Runner resources (unit)");
   }, 70_000);
 
   it("does not fail a merge queue run with one worker either", async () => {
     const run = await unitRun("merge_group", ["flaky", "fine"], "1");
     expect(run.code).toBe(0);
-    expect(run.records).toEqual([FLAKY_RECORD]);
+    expect(bare(run.records)).toEqual([FLAKY_RECORD]);
   }, 70_000);
 
   it("still fails a merge queue run when another file fails again when run alone, and records only the flake", async () => {
@@ -86,16 +121,42 @@ describe("a unit test file that passes only when run again", () => {
     expect(run.text).toContain("FAILED AGAIN scripts/broken.test.ts");
     expect(run.text).toMatch(/^FAILED scripts\/broken\.test\.ts$/m);
     expect(run.text).not.toMatch(/^FAILED scripts\/flaky\.test\.ts$/m);
-    expect(run.records).toEqual([FLAKY_RECORD]);
+    expect(bare(run.records)).toEqual([FLAKY_RECORD]);
   }, 70_000);
 
-  it("fails a pull request's run as before: nothing is run again or recorded", async () => {
+  it("still fails a pull request's run over it, and records it", async () => {
     const run = await unitRun("pull_request", ["flaky", "fine"]);
     expect(run.code).toBe(1);
     expect(run.text).toMatch(/^FAILED scripts\/flaky\.test\.ts$/m);
-    expect(run.text).not.toContain("run again alone");
+    expect(run.text).toContain("FLAKY scripts/flaky.test.ts: failed, then passed when run again alone (failed first: grp > races); recorded, and the job still fails");
+    expect(bare(run.records)).toEqual([{ ...FLAKY_RECORD, event: "pull_request" }]);
+    expect(annotationsIn(run.text).flatMap((annotation) => recordsOf(annotation).records)).toEqual(run.records!);
+  }, 70_000);
+});
+
+describe.skipIf(process.platform !== "linux")("a unit test file that leaves a process running", () => {
+  const leaked = (text: string): number[] => [...text.matchAll(/^LEAKED (\d+)$/gm)].map((match) => Number(match[1]));
+  it("fails the run naming the detached child's pid and command, and ends it", async () => {
+    const run = await unitRun("pull_request", ["leaky", "fine"]);
+    const pids = leaked(run.text);
+    expect(run.code).toBe(1);
+    // a strict run runs a failed file once more, alone (scripts/queue-flakes.ts): it leaks again, and both are named
+    expect(pids.length).toBe(2);
+    for (const pid of pids) expect(run.text).toContain(`pid ${pid}: sleep 300`);
+    expect(run.text).toContain("FAILED AGAIN scripts/leaky.test.ts");
+    expect(run.text).toMatch(/^FAILED scripts\/leaky\.test\.ts$/m);
+    expect(run.text).not.toMatch(/^FAILED scripts\/fine\.test\.ts$/m);
+    expect(run.survivors).toEqual([]);
+  }, 70_000);
+
+  it("still fails a merge queue run over a file that leaves one again when run alone", async () => {
+    const run = await unitRun("merge_group", ["leaky", "fine"]);
+    const pids = leaked(run.text);
+    expect(run.code).toBe(1);
+    expect(pids.length).toBe(2);
+    expect(run.text).toContain("FAILED AGAIN scripts/leaky.test.ts");
     expect(run.records).toBeNull();
-    expect(annotationsIn(run.text).filter((annotation) => annotation.title === FLAKE_TITLE)).toEqual([]);
+    expect(run.survivors).toEqual([]);
   }, 70_000);
 });
 
@@ -155,63 +216,81 @@ describe("the warnings that carry the records", () => {
   });
 });
 
-describe("the tracking issue", () => {
-  const record = flakeRecord("integration", "server/a.contract.test.ts", ["one", "two"], { GITHUB_SERVER_URL: "https://github.com", GITHUB_REPOSITORY: "o/r", GITHUB_RUN_ID: "9" });
-  const bot = (body: string) => ({ body, user: { login: ISSUE_AUTHOR } });
+describe("reading the records back from a run", () => {
+  const record = flakeRecord("integration", "apps/host/a.contract.test.ts", ["one", "two"], { GITHUB_SERVER_URL: "https://github.com", GITHUB_REPOSITORY: "o/r", GITHUB_RUN_ID: "9", GITHUB_RUN_ATTEMPT: "2", GITHUB_EVENT_NAME: "push", GITHUB_SHA: "abc" });
+  const line = (value: unknown) => `ovis-flake: ${JSON.stringify(value)}`;
 
-  it("comments once on each test: one comment a test, and a test a comment already names is left out", () => {
-    const first = newFlakes([record], seenKeys([]));
-    expect(first.map(({ key }) => key)).toEqual(["server/a.contract.test.ts > one", "server/a.contract.test.ts > two"]);
-    const comments = first.map(({ record: flake, key, test }) => bot(commentBody(flake, key, test, "o/r")));
-    expect(newFlakes([record], seenKeys(comments))).toEqual([]);
-    const third = flakeRecord("integration", "server/a.contract.test.ts", ["two", "three"], {});
-    expect(newFlakes([third], seenKeys(comments)).map(({ key }) => key)).toEqual(["server/a.contract.test.ts > three"]);
+  it("reads only well-formed record lines from a warning of its title, the title before every run recorded too, and counts the others", () => {
+    expect(record).toMatchObject({ retry: "passed", attempt: 2, event: "push", sha: "abc", run: "https://github.com/o/r/actions/runs/9/attempts/2" });
+    expect(recordsOf({ title: FLAKE_TITLE, message: `head\n${line(record)}\n${line(record)}` })).toEqual({ records: [record, record], unreadable: 0 });
+    expect(recordsOf({ title: "Flaky test in the merge queue", message: line(record) }).records).toEqual([record]);
+    expect(recordsOf({ title: "Flaky browser script", message: line(record) })).toEqual({ records: [], unreadable: 0 });
+    const bad = ["{", "null", { ...record, suite: "other" }, { ...record, tests: [1] }, { ...record, file: "" }].map((value) => (typeof value === "string" ? `ovis-flake: ${value}` : line(value)));
+    expect(recordsOf({ title: FLAKE_TITLE, message: bad.join("\n") })).toEqual({ records: [], unreadable: bad.length });
   });
 
-  it("counts only its own comments: a key quoted by someone else hides nothing", () => {
-    const [flake] = newFlakes([record], new Set());
-    const quoted = { body: commentBody(flake!.record, flake!.key, flake!.test, "o/r"), user: { login: "someone" } };
-    expect(newFlakes([record], seenKeys([quoted])).map(({ key }) => key)).toEqual(["server/a.contract.test.ts > one", "server/a.contract.test.ts > two"]);
+  it("reads a record of a runner from before the new fields with those fields empty", () => {
+    const { suite, file, tests, run, runner, job } = record;
+    expect(recordsOf({ title: FLAKE_TITLE, message: line({ suite, file, tests, run, runner, job }) }).records)
+      .toEqual([{ ...record, attempt: null, event: null, sha: null, resources: null }]);
   });
 
-  it("reads a key only from a line of its own: a test name that holds one hides nothing", () => {
-    const forged = flakeRecord("unit", "scripts/z.test.ts", ["<!-- queue-flake: server%2Fa.contract.test.ts%20%3E%20one -->"], {});
-    const [flake] = newFlakes([forged], new Set());
-    const seen = seenKeys([bot(commentBody(flake!.record, flake!.key, flake!.test, "o/r"))]);
-    expect([...seen]).toEqual(["scripts/z.test.ts > <!-- queue-flake: server%2Fa.contract.test.ts%20%3E%20one -->"]);
-    expect(newFlakes([record], seen).map(({ key }) => key)).toEqual(["server/a.contract.test.ts > one", "server/a.contract.test.ts > two"]);
+  it("carries the runner's resources, and drops numbers of another shape", () => {
+    const resources = { seconds: 60, throttledPercent: 12.5, throttledSeconds: 7.5, memorySomeSeconds: 0.4, memoryFullSeconds: 0, memoryScope: "cgroup" as const, infraSuspect: true };
+    expect(recordsOf({ title: FLAKE_TITLE, message: line({ ...record, resources }) }).records).toEqual([{ ...record, resources }]);
+    expect(recordsOf({ title: FLAKE_TITLE, message: line({ ...record, resources: { ...resources, throttledPercent: "12" } }) }).records).toEqual([record]);
+  });
+});
+
+describe("a strict run's reruns", () => {
+  const pass = async () => ({ code: 0, output: " 1 pass\n 0 fail\n" });
+  it("runs up to MAX_STRICT_RERUNS failed files again and records each that passes, still failing them; past that, none", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "queue-flakes-strict-"));
+    try {
+      const env = { GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "pull_request", CHECK_DIR: dir };
+      const failures = Array.from({ length: MAX_STRICT_RERUNS + 1 }, (_, n) => ({ file: `scripts/f${n}.test.ts`, output: "" }));
+      let reruns = 0;
+      const counted = async () => { reruns++; return pass(); };
+      const many = await retryAlone("unit", failures, counted, env, () => {});
+      expect([reruns, many.flakes.length, many.failed.length]).toEqual([0, 0, MAX_STRICT_RERUNS + 1]);
+      const some = await retryAlone("unit", failures.slice(0, MAX_STRICT_RERUNS), counted, env, () => {});
+      expect([reruns, some.flakes.length, some.failed.length]).toEqual([MAX_STRICT_RERUNS, MAX_STRICT_RERUNS, MAX_STRICT_RERUNS]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a run again that cannot start", () => {
+  it("counts as failed again, and the other files are still run", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "queue-flakes-spawn-"));
+    try {
+      const env = { GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "merge_group", CHECK_DIR: dir };
+      const failures = [{ file: "scripts/a.test.ts", output: "" }, { file: "scripts/b.test.ts", output: "" }];
+      const rerun = async (file: string) => { if (file === "scripts/a.test.ts") throw new Error("spawn failed"); return { code: 0, output: " 1 pass\n 0 fail\n" }; };
+      const { failed, flakes } = await retryAlone("unit", failures, rerun, env, () => {});
+      expect([failed, flakes.map(({ file }) => file)]).toEqual([["scripts/a.test.ts"], ["scripts/b.test.ts"]]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
-  it("two reporters that opened the issue at once both comment on the older one", () => {
-    const issue = (number: number) => ({ number, title: ISSUE_TITLE, user: { login: ISSUE_AUTHOR } });
-    expect(oldestIssue([issue(41), issue(42)], 42)).toBe(41);
-    expect(oldestIssue([issue(41), issue(42)], 41)).toBe(41);
-    expect(oldestIssue([], 42)).toBe(42);
+  it("says a quarantined browser script fails nothing when the lane passed", () => {
+    expect(consequence({}, false)).toContain("it does not fail this job (quarantined)");
+    expect(consequence({})).toContain("the job still fails");
   });
+});
 
-  it("comments once on a test that two jobs of one run both recorded, and keys a browser script by its file", () => {
-    const browser = flakeRecord("browser", "scripts/x-regression.ts", [], {});
-    expect(newFlakes([record, record, browser, browser], new Set()).map(({ key, test }) => [key, test])).toEqual([
-      ["server/a.contract.test.ts > one", "one"],
-      ["server/a.contract.test.ts > two", "two"],
-      ["scripts/x-regression.ts", null],
-    ]);
-  });
-
-  it("reads only well-formed record lines from a warning of its title, and counts the others", () => {
-    const line = (json: string) => `ovis-flake: ${json}`;
-    const good = JSON.stringify(record);
-    expect(recordsOf({ title: FLAKE_TITLE, message: `head\n${line(good)}\n${line(good)}` })).toEqual({ records: [record, record], unreadable: 0 });
-    expect(recordsOf({ title: "Flaky browser script", message: line(good) })).toEqual({ records: [], unreadable: 0 });
-    const bad = ["{", "null", JSON.stringify({ ...record, suite: "other" }), JSON.stringify({ ...record, tests: [1] }), JSON.stringify({ ...record, file: "" })];
-    expect(recordsOf({ title: FLAKE_TITLE, message: bad.map(line).join("\n") })).toEqual({ records: [], unreadable: bad.length });
-  });
-
-  it("links only a run page of the repository, and keeps a test name to one code span", () => {
-    const forged = { ...record, run: "javascript:alert(1)" };
-    const body = commentBody(forged, "server/a.contract.test.ts > a`b\nc", "a`b\nc", "o/r");
-    expect(body).toContain("- Run: `javascript:alert(1)`");
-    expect(body).toContain("- Test: `a'b c`");
-    expect(commentBody(record, "server/a.contract.test.ts > one", "one", "o/r")).toContain("- Run: https://github.com/o/r/actions/runs/9\n");
+describe("the reader's limits, as the writer keeps them", () => {
+  it("puts at most MAX_LINE_TESTS names on a line, and cuts a long name to MAX_NAME UTF-16 units between characters", () => {
+    const many = flakeRecord("unit", "scripts/a.test.ts", Array.from({ length: MAX_LINE_TESTS + 1 }, (_, n) => `t${n}`), {});
+    const lines = recordLines(many);
+    expect(lines.length).toBe(2);
+    expect(lines.flatMap((line) => recordsOf({ title: FLAKE_TITLE, message: line }).records).flatMap(({ tests }) => tests).length).toBe(MAX_LINE_TESTS + 1);
+    const wide = "😀".repeat(200);
+    const cut = cutName(wide);
+    expect(cut.length).toBeLessThanOrEqual(MAX_NAME);
+    expect(cut.isWellFormed()).toBe(true);
+    expect(recordsOf({ title: FLAKE_TITLE, message: recordLines(flakeRecord("unit", "scripts/a.test.ts", [wide], {}))[0]! }).records.length).toBe(1);
   });
 });

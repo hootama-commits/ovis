@@ -20,14 +20,18 @@
  *
  * `bun scripts/direct-contexts.ts` prints the current counts of direct contexts, `--launches` those of demo launches.
  */
-import { posix } from "node:path";
+import { readFileSync } from "node:fs";
+import { join, posix } from "node:path";
 import ts from "typescript-api";
-import { files, read } from "./source-scan.ts";
+import { HOME, read, repo, under } from "./source-scan.ts";
+
+// The scripts by their role (ratchets/roots.json), so a move of one of its folders changes roots.json and nothing here.
+const { scripts } = HOME;
 
 /** The factory and the harness make the one call of each kind the scripts share. */
-const SHARED = ["scripts/app-context.ts", "scripts/demo-browser.ts"];
+const SHARED = [`${scripts}/app-context.ts`, `${scripts}/demo-browser.ts`];
 
-export const browserScriptFiles = (): string[] => files("scripts/**/*.{ts,tsx,mjs,js}").filter((file) => !SHARED.includes(file));
+export const browserScriptFiles = (root: string = repo): string[] => under([scripts], "**/*.{ts,tsx,mjs,js}", undefined, root).filter((file) => !SHARED.includes(file));
 
 /** `node` without the parentheses, `!`, `as` and `await` around it. */
 function inner(node: ts.Expression): ts.Expression {
@@ -54,16 +58,37 @@ const imported = (file: string, specifier: string): string | null =>
   specifier.startsWith(".") ? posix.normalize(posix.join(posix.dirname(file), specifier.replace(/\?.*$/, ""))) : null;
 
 const isDemoSetup = (file: string, specifier: string): boolean =>
-  ["scripts/demo-build.ts", "scripts/demo-browser.ts"].includes(imported(file, specifier) ?? "");
+  [`${scripts}/demo-build.ts`, `${scripts}/demo-browser.ts`].includes(imported(file, specifier) ?? "");
 
 /** The harnesses that launch a browser of their own, by the module that exports them. */
 const LAUNCHERS: Readonly<Record<string, readonly string[]>> = {
-  "scripts/browser-page.ts": ["launchBrowser", "withBrowser"],
-  "scripts/fixture-browser-harness.ts": ["withBunFixtureBrowser", "withViteFixtureBrowser"],
-  "scripts/live-browser-harness.ts": ["withLiveBrowser"],
+  [`${scripts}/browser-page.ts`]: ["launchBrowser", "withBrowser"],
+  [`${scripts}/fixture-browser-harness.ts`]: ["withBunFixtureBrowser", "withViteFixtureBrowser"],
+  [`${scripts}/live-browser-harness.ts`]: ["withLiveBrowser"],
 };
 
-interface Found { contexts: string[]; launches: string[] }
+interface Found { contexts: string[]; launches: string[]; contextKeys: string[] }
+
+/**
+ * A call's text with each line's indentation trimmed outside its string and template literals, whose text stays as
+ * written: a move may indent the call anew, and any other change (inside a literal too) makes it another call.
+ */
+function callKey(call: ts.CallExpression, source: ts.SourceFile): string {
+  const literals: ts.Node[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateExpression(node)) literals.push(node);
+    else ts.forEachChild(node, visit);
+  };
+  visit(call);
+  const trimmed = (text: string): string => text.split("\n").map((line) => line.trim()).join("\n");
+  let key = "";
+  let at = call.getStart(source);
+  for (const literal of literals) {
+    key += trimmed(source.text.slice(at, literal.getStart(source))) + literal.getText(source);
+    at = literal.end;
+  }
+  return key + trimmed(source.text.slice(at, call.end));
+}
 const scanned = new Map<string, { text: string; found: Found }>();
 
 function scan(file: string, text: string): Found {
@@ -77,7 +102,7 @@ function scan(file: string, text: string): Found {
     const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
     return `${file}:${line + 1}: ${lines[line]!.trim().slice(0, 160)}`;
   };
-  const found: Found = { contexts: [], launches: [] };
+  const found: Found = { contexts: [], launches: [], contextKeys: [] };
   let setsUpDemo = false;
   // the names a launcher is bound to here, however it was imported: `{ launchBrowser as open }`, `* as page`, `await import(…)`
   const launchers = new Set<string>();
@@ -113,7 +138,10 @@ function scan(file: string, text: string): Found {
       if (called !== null && on !== null && ts.isIdentifier(on) && namespaces.get(on.text)?.includes(called.name)) found.launches.push(where(called.at));
       if (called !== null) {
         const { name } = called;
-        if (name === "newContext" || name === "launchPersistentContext" || (name === "newPage" && isBrowser(called.on))) found.contexts.push(where(called.at));
+        if (name === "newContext" || name === "launchPersistentContext" || (name === "newPage" && isBrowser(called.on))) {
+          found.contexts.push(where(called.at));
+          found.contextKeys.push(callKey(node, source));
+        }
         if (name === "launch" || name === "launchPersistentContext") found.launches.push(where(called.at));
       }
     }
@@ -128,19 +156,44 @@ function scan(file: string, text: string): Found {
 
 export const directContexts = (file: string, text = read(file)): string[] => scan(file, text).contexts;
 
+/**
+ * The move key of each direct context in `code`: the whole call, arguments and all, each of its lines trimmed, so that
+ * one cut out of a file into another (scripts/conventions.test.ts tells such a move) keeps its key however the new file
+ * indents it, and a call changed on the way is another call.
+ */
+export const directContextKeys = (code: string, file: string): string[] => scan(file, code).contextKeys;
+
+/**
+ * The files the count of direct contexts reads in a tree whose files `text` gives (a checkout or a commit; null for a
+ * missing one), by that tree's own ratchets/roots.json: every folder of the scripts role, less the shared factory and
+ * harness. Null when the tree has no roots.json.
+ */
+export function directContextScopeOf(text: (file: string) => string | null): ((file: string) => boolean) | null {
+  const table = text(`${scripts}/ratchets/roots.json`);
+  if (table === null) return null;
+  const roots = JSON.parse(table) as Record<string, string | string[]>;
+  const role = Object.keys(HOME).find((name) => HOME[name as keyof typeof HOME] === scripts)!;
+  const roleFolders = [roots[role] ?? scripts].flat();
+  const shared = SHARED.map((file) => file.replace(`${scripts}/`, `${roleFolders[0]}/`));
+  const code = new Bun.Glob("**/*.{ts,tsx,mjs,js}");
+  return (file) => roleFolders.some((folder) => file.startsWith(`${folder}/`)) && code.match(file)
+    && !file.split("/").includes("node_modules") && !shared.includes(file);
+}
+
 export const demoLaunches = (file: string, text = read(file)): string[] => scan(file, text).launches;
 
-function countsOf(find: (file: string) => string[]): Record<string, number> {
+/** Each browser script's count of what `find` finds in it, in the checkout at `root`, a script with none left out. */
+function countsOf(find: (file: string, text: string) => string[], root: string): Record<string, number> {
   const counts: Record<string, number> = {};
-  for (const file of browserScriptFiles()) {
-    const count = find(file).length;
+  for (const file of browserScriptFiles(root)) {
+    const count = find(file, readFileSync(join(root, file), "utf8")).length;
     if (count) counts[file] = count;
   }
   return counts;
 }
 
-export const directContextCounts = (): Record<string, number> => countsOf(directContexts);
+export const directContextCounts = (root: string = repo): Record<string, number> => countsOf(directContexts, root);
 
-export const demoLaunchCounts = (): Record<string, number> => countsOf(demoLaunches);
+export const demoLaunchCounts = (root: string = repo): Record<string, number> => countsOf(demoLaunches, root);
 
 if (import.meta.main) console.log(JSON.stringify(process.argv.includes("--launches") ? demoLaunchCounts() : directContextCounts(), null, 2));

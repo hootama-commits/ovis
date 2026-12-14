@@ -1,0 +1,23 @@
+{
+  "alerts": [
+    {
+      "id": "main-red-after-rerun",
+      "what": "The newest finished CI run on a push to main failed again after a rerun",
+      "attempts": 2,
+      "fix": "Open the run, read the failed job: a test failure goes to the lane that owns it, a runner fault to the CI lane"
+    },
+    {
+      "id": "runner-offline",
+      "what": "A self-hosted runner has been offline for 15 minutes",
+      "minutes": 15,
+      "fix": "Check the runner's host and its service; remove the runner from GitHub if the host is gone on purpose"
+    },
+    {
+      "id": "queue-wait",
+      "what": "A job has waited more than 10 minutes for a runner, hosted or self-hosted",
+      "minutes": 10,
+      "maxAgeHours": 6,
+      "fix": "Look at the pool the job's labels name: a self-hosted wait means no free runner with those labels, a hosted wait means GitHub's own queue"
+    }
+  ]
+}

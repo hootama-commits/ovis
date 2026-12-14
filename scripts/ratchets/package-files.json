@@ -1,0 +1,26 @@
+{
+  "packages/hc": [
+    "packages/hc/agent-identity.ts",
+    "packages/hc/config-file.ts",
+    "packages/hc/connection.ts",
+    "packages/hc/core-model.ts",
+    "packages/hc/core-socket.ts",
+    "packages/hc/core.fake.ts",
+    "packages/hc/errors.ts",
+    "packages/hc/event-stream.ts",
+    "packages/hc/hc-api.generated.ts",
+    "packages/hc/layout-doc.ts",
+    "packages/hc/layout-ops.ts",
+    "packages/hc/line-reader.ts",
+    "packages/hc/record.ts",
+    "packages/hc/seen-label.ts",
+    "packages/hc/snapshot.ts",
+    "packages/hc/socket-transport.ts",
+    "packages/hc/test-session.ts",
+    "packages/hc/worktree-info.ts",
+    "packages/hc/worktrees.ts"
+  ],
+  "packages/protocol": [
+    "packages/protocol/user-home.ts"
+  ]
+}

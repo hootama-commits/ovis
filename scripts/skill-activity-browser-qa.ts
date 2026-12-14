@@ -4,9 +4,9 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
-import { parseClaudeTranscript } from "../server/conversation.ts";
-import { parseCodexTranscript } from "../server/codex.ts";
+import { parseClaudeTranscript } from "../apps/host/panes/conversation.ts";
 import { chromePath } from "./chrome-path.ts";
+import { parseCodexTranscript } from "../apps/host/agents/codex/codex-transcript-parser.ts";
 
 const root = mkdtempSync(join(tmpdir(), "herdr-skill-browser-"));
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
@@ -73,5 +73,5 @@ try {
   assert.deepEqual(errors, []);
   console.log("PASS Codex hidden instructions, expandable provenance, Korean/light/mobile layout and pane reset; no browser errors");
 } finally {
-  await browser?.close(); server?.stop(true); rmSync(root, { recursive: true, force: true });
+  await browser?.close(); await server?.stop(true); rmSync(root, { recursive: true, force: true });
 }

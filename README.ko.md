@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="public/icons/icon-192.png" alt="Ovis" width="100">
+  <img src="apps/web/public/icons/icon-192.png" alt="Ovis" width="100">
 </p>
 
 <h1 align="center">Ovis</h1>
@@ -39,17 +39,11 @@ Ovis는 에이전트가 돌아가는 바로 그 컴퓨터에서 실행되고, �
 
 **데스크톱 앱:** [Mac](https://ovis.sh/Ovis-mac-arm64.dmg) ([Intel](https://ovis.sh/Ovis-mac-x64.dmg)) · [Windows](https://ovis.sh/Ovis-win-x64.exe) · [Linux](https://ovis.sh/Ovis-linux-x64.deb) ([모든 빌드](docs/guide.md#the-desktop-app)). 따로 설치할 것이 없습니다. 터미널은 이 앱이 직접 띄운 것만 보입니다. herdr나 Herdr 앱에서 쓰던 터미널을 보려면 데스크톱 앱 대신 아래 명령으로 설치하세요.
 
-**herdr나 Herdr 앱을 쓰고 있다면:** 명령 한 줄로 Ovis를 함께 설치합니다. Linux나 macOS에서:
+**터미널에서,** 세 단계로:
 
-```bash
-curl -fsSL https://ovis.sh/install.sh | sh
-```
-
-Windows에서는 PowerShell에서:
-
-```powershell
-irm https://ovis.sh/install.ps1 | iex
-```
+1. **설치:** Linux나 macOS에서는 `curl -fsSL https://ovis.sh/install.sh | sh`, Windows에서는 PowerShell에서 `irm https://ovis.sh/install.ps1 | iex`.
+2. **열기:** http://127.0.0.1:7317 (화면이 있는 PC라면 설치 프로그램이 대신 열어 줍니다).
+3. **런타임:** Linux와 macOS에 새로 설치하면 herdr-core를 설치해 씁니다(Herdr 앱이 있으면 그 앱의 것을 씁니다). herdr나 예전에 설치한 Ovis 플러그인이 있으면 herdr를 그대로 씁니다. Herdr 앱이 있어도 그 herdr-core가 응답하지 않으면 herdr를 쓰고, herdr-core를 내려받지 않습니다. Windows에서는 herdr-core만 있고 herdr가 없을 때를 빼고 herdr를 쓰며, 다른 방법으로 시작한 Ovis도 herdr를 씁니다. 어느 쪽인지는 **설정 > 런타임**에서 보고, 지원하는 릴리스에서는 바꿀 수 있습니다.
 
 **휴대폰에서:** iPhone 앱은 [App Store](https://apps.apple.com/app/id6824664162)에, Android 앱은 [Google Play](https://play.google.com/store/apps/details?id=sh.ovis.app)에 있습니다(또는 서명된 [GitHub APK / Obtainium](docs/guide.md#android-apk-without-google-play)). 앱을 열면 **PC 연결** 화면이 나옵니다. [휴대폰 설정 →](docs/guide.md#on-your-phone)
 
@@ -71,7 +65,7 @@ GitHub, Google, Apple 중 하나로 Ovis 계정에 로그인하세요(처음 로
 - **클릭 한 번이면 실제 터미널.** 휴대폰에는 키 바가 붙습니다.
 - **어디서든 새 에이전트 시작.** 데스크톱에서든 휴대폰에서든 폴더만 고르면 됩니다.
 - **모든 워크스페이스를 한 목록에.** 릴레이나 SSH로 연결한 내 다른 PC까지.
-- **원하는 브라우저로.** **설정 → 브라우저**에서 Claude Code, Codex, GitHub Copilot에 브라우저 도구(Chrome DevTools MCP 또는 Playwright MCP)를 붙이고, 데스크톱 앱이 링크를 내가 고른 브라우저로 열게 할 수 있습니다.
+- **원하는 브라우저로 링크 열기.** 데스크톱 앱에서 웹 링크를 내가 고른 브라우저로 열 수 있습니다(**설정 → 채팅 → 파일**).
 
 [전체 기능 →](docs/guide.md#features)
 
@@ -90,15 +84,16 @@ GitHub, Google, Apple 중 하나로 Ovis 계정에 로그인하세요(처음 로
 
 ## 문서
 
-- **[사용자 가이드](docs/guide.md):** [빠른 시작](docs/guide.md#quick-start) · [지원 에이전트](docs/guide.md#supported-agents) · [휴대폰](docs/guide.md#on-your-phone) · [원격 PC](docs/remote-pcs.md) · [설정](docs/guide.md#configuration) · [자주 묻는 질문](docs/guide.md#faq)
-- **[INSTALL.md](INSTALL.md):** 모든 설치 방법을 단계별로.
+- **[사용자 가이드](docs/guide.md):** [빠른 시작](docs/guide.md#quick-start) · [지원 에이전트](docs/guide.md#supported-agents) · [휴대폰](docs/guide.md#on-your-phone) · [원격 PC](docs/remote-pcs.md) · [터미널 화면(`ovis tui`)](docs/tui.md) · [설정](docs/guide.md#configuration) · [자주 묻는 질문](docs/guide.md#faq)
+- **[INSTALL.md](INSTALL.md):** 한 줄 설치를 단계별로.
+- **[코딩 에이전트로 PC 설정하기](docs/agent-setup.md):** 붙여 넣을 문장 하나와, 에이전트가 Ovis를 설치하고 PC를 내 계정에 추가할 때 따르는 [스킬](skills/ovis-setup/SKILL.md).
 - **[데모](https://ovis.sh/demo/)** · **[변경 기록](CHANGELOG.md)**
 
 문서는 영어로 쓰여 있습니다.
 
 ## 기여
 
-준비 과정과 검사는 [CONTRIBUTING.md](CONTRIBUTING.md)에 있고, [개발 문서](docs/development.md), [DESIGN.md](DESIGN.md), [SECURITY.md](SECURITY.md)도 참고하세요. 코딩 에이전트는 누군가의 설치를 도울 때 [INSTALL.md](INSTALL.md)를, 저장소를 바꿀 때 [AGENTS.md](AGENTS.md)와 [리뷰 규칙](.github/REVIEW.md)을 따릅니다.
+준비 과정과 검사는 [CONTRIBUTING.md](CONTRIBUTING.md)에 있고, [개발 문서](docs/development.md), [DESIGN.md](DESIGN.md), [SECURITY.md](SECURITY.md)도 참고하세요. 코딩 에이전트는 누군가의 설치를 도울 때 [INSTALL.md](INSTALL.md)를, PC를 설정해 계정에 추가할 때 [ovis-setup 스킬](skills/ovis-setup/SKILL.md)을 따릅니다.
 
 ## 감사
 

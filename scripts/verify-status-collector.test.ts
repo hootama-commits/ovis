@@ -10,14 +10,14 @@ const procedure = `Collector or wire code changed in the declarations below.
    for run in $(bun "$check" --list); do bun "$check" "$run" || break; done
    (each run is one process; growth, the longest, takes about seven minutes on a loaded P620)
 3. Read each path: real runs must hold unless documented as a finding; every broken-* must break its named rule. Investigate WRONG as described in the README. Do not weaken a check or just re-record.
-4. After verifying the runs, update their receipts and run bun scripts/verify-status-collector.ts --record; commit the new pins with the change.`;
+4. After verifying the runs, run bun scripts/verify-status-collector.ts --record and commit the new pins with the change. Give the runs' results in the pull request, not in README.md.`;
 
 it("keeps the verified collector and wire declarations in sync", () => fail(drift(), procedure));
 
 it("ignores comments inside a guard but catches a change to the replay decision", () => {
   const pins = collectorPins();
   const guard = "if (newerThan(pane.pane_id, askedAt) || before === undefined";
-  const edited = (replacement: string) => collectorPins(file => file === "server/collector.ts"
+  const edited = (replacement: string) => collectorPins(file => file === "apps/host/herdr-host/collector.ts"
     ? read(file).replace(guard, replacement) : read(file));
   expect(edited(guard.replace("before", "/* a comment */ before"))).toEqual(pins);
   expect(edited("if (before === undefined")).not.toEqual(pins);

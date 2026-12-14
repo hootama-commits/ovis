@@ -1,5 +1,5 @@
 //! Runs ONE command on a pseudo-terminal and bridges it to its parent, with the protocol of
-//! server/pty/pty-host.mjs:
+//! apps/host/pty/pty-host.mjs:
 //!   argv:   <cols> <rows> <command> [args...]
 //!   stdin:  newline-delimited JSON control frames (see frames.rs)
 //!   stdout: the pty's bytes
@@ -57,7 +57,9 @@ struct Shared {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn notify(&self) {
@@ -90,7 +92,11 @@ fn stop(shared: &Arc<Shared>) {
             if left.is_zero() {
                 break;
             }
-            state = shared.changed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+            state = shared
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
         }
         drop(state);
         finish(&shared, 0);
@@ -117,7 +123,8 @@ fn finish(shared: &Shared, code_if_never_exited: i32) -> ! {
         (state.exit.is_some(), sent)
     };
     pty::signal_group(shared.pid, libc::SIGKILL);
-    let code = pty::reap(shared.pid, !exited).map_or(code_if_never_exited, |status| pty::exit_code(status, &sent));
+    let code = pty::reap(shared.pid, !exited)
+        .map_or(code_if_never_exited, |status| pty::exit_code(status, &sent));
     std::process::exit(code);
 }
 
@@ -131,6 +138,7 @@ fn main() {
     let rows = frames::initial_size(&argv[1].to_string_lossy(), 24);
 
     // blocked before any thread starts, so only the signal thread takes them
+    // SAFETY: an all-zero sigset_t is valid, and each call gets a pointer to this live local or null
     let stop_signals = unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -154,12 +162,21 @@ fn main() {
     let (master, pid) = match pty::spawn(&argv[2], &argv[3..], cols, rows) {
         Ok(started) => started,
         Err(error) => {
-            eprintln!("pty-sidecar: {}: {error}", String::from_utf8_lossy(argv[2].as_bytes()));
+            eprintln!(
+                "pty-sidecar: {}: {error}",
+                String::from_utf8_lossy(argv[2].as_bytes())
+            );
             std::process::exit(1);
         }
     };
     let shared = Arc::new(Shared {
-        state: Mutex::new(State { paused: false, stopping: false, hup_sent: false, kill_sent: false, exit: None }),
+        state: Mutex::new(State {
+            paused: false,
+            stopping: false,
+            hup_sent: false,
+            kill_sent: false,
+            exit: None,
+        }),
         changed: Condvar::new(),
         pid,
         wake: wake_write,
@@ -191,6 +208,7 @@ fn main() {
         let shared = Arc::clone(&shared);
         thread::spawn(move || loop {
             let mut signal = 0;
+            // SAFETY: `stop_signals` is an initialized sigset_t; `signal` is a valid int sigwait writes
             if unsafe { libc::sigwait(&stop_signals, &mut signal) } == 0 {
                 stop(&shared);
             }
@@ -288,7 +306,10 @@ fn gate(shared: &Shared, drain: &mut Drain) -> Gate {
                 return Gate::Read(None);
             }
             held = true;
-            state = shared.changed.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = shared
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             continue;
         };
         if paused {
@@ -297,7 +318,11 @@ fn gate(shared: &Shared, drain: &mut Drain) -> Gate {
                 return Gate::Finish;
             }
             held = true;
-            state = shared.changed.wait_timeout(state, limit - now).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+            state = shared
+                .changed
+                .wait_timeout(state, limit - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
             continue;
         }
         if held {
@@ -313,10 +338,14 @@ fn gate(shared: &Shared, drain: &mut Drain) -> Gate {
 }
 
 fn pump(shared: &Arc<Shared>, master: RawFd, wake: RawFd) {
+    // SAFETY: descriptor 1 stays open for the whole process, and ManuallyDrop keeps this File from closing it
     let mut stdout = ManuallyDrop::new(unsafe { File::from_raw_fd(1) });
     let mut buf = vec![0u8; READ_CHUNK];
     let mut discard = false;
-    let mut drain = Drain { active: Instant::now(), resumed: None };
+    let mut drain = Drain {
+        active: Instant::now(),
+        resumed: None,
+    };
     let mut copy = |data: &[u8], discard: &mut bool| {
         if !*discard && stdout.write_all(data).is_err() {
             // the parent is gone (EPIPE): end the child, and keep reading so it never blocks on output
@@ -372,7 +401,14 @@ fn pump(shared: &Arc<Shared>, master: RawFd, wake: RawFd) {
                 copy(&buf[..read], &mut discard);
                 drain.active = Instant::now();
             }
-            Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
             // EIO: every slave descriptor is closed
             Err(_) => break,
         }
@@ -381,24 +417,35 @@ fn pump(shared: &Arc<Shared>, master: RawFd, wake: RawFd) {
     // still running after EXIT_QUIET, when it has closed its terminal without exiting
     {
         // Test mode removes only the deadline: both modes use the same exit decision.
-        let no_deadline = std::env::var("OVIS_TEST_PTY_NO_CLOSE_DEADLINE").is_ok_and(|value| value == "1");
+        let no_deadline =
+            std::env::var("OVIS_TEST_PTY_NO_CLOSE_DEADLINE").is_ok_and(|value| value == "1");
         let mut state = shared.lock();
         let deadline = Instant::now() + EXIT_QUIET;
         while state.exit.is_none() {
             if no_deadline {
-                state = shared.changed.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = shared
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
             } else {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
                 }
-                state = shared.changed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+                state = shared
+                    .changed
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0;
             }
         }
     }
     stop(shared);
     let mut state = shared.lock();
     while state.exit.is_none() {
-        state = shared.changed.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+        state = shared
+            .changed
+            .wait(state)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
 }

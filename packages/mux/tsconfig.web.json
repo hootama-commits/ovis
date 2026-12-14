@@ -1,0 +1,39 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "exactOptionalPropertyTypes": true,
+    "lib": [
+      "ES2022",
+      "ES2024.Promise",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [],
+    "composite": true,
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": ".",
+    "outDir": "../../.tsbuild/mux-web",
+    "tsBuildInfoFile": "../../.tsbuild/mux-web.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "../crypto/vendor/paseo-e2ee"
+    },
+    {
+      "path": "../crypto/tsconfig.web.json"
+    },
+    {
+      "path": "../protocol/tsconfig.web.json"
+    }
+  ],
+  "include": [
+    "**/*.ts"
+  ],
+  "exclude": [
+    "**/*.test.ts",
+    "**/*test-helpers.ts",
+    "**/*.fixture.ts"
+  ]
+}

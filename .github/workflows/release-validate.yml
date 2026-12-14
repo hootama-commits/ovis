@@ -69,17 +69,26 @@ jobs:
   # When the answer is no, ci.yml runs Fast checks of its own and
   # this job's is not read, so it may fail without failing the run; the verdict then reads the
   # answer its `passed` step writes, since a job that may fail reports success either way.
+  # In three parts like ci.yml's (UNIT_SHARD): each part says it passed under its own shard's output (passed_1 for 1/3),
+  # and the verdict needs all three, so a part that failed or never ran leaves its output empty and the answer no.
   fast:
-    name: Fast checks (GitHub-hosted)
+    name: Fast checks (GitHub-hosted, ${{ matrix.shard }})
     if: ${{ !inputs.revalidate }}
     continue-on-error: true
     outputs:
-      passed: ${{ steps.passed.outputs.passed }}
+      passed_1: ${{ steps.passed.outputs.passed_1 }}
+      passed_2: ${{ steps.passed.outputs.passed_2 }}
+      passed_3: ${{ steps.passed.outputs.passed_3 }}
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/3', '2/3', '3/3']
     timeout-minutes: 15
     env:
       CHECK_DIR: ${{ github.workspace }}/.ci
       UNIT_TEST_WORKERS: 4
+      UNIT_SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,10 +104,19 @@ jobs:
         name: Fetch the pinned upgrade fixtures
         run: |
           git fetch --no-tags --depth=1 origin refs/tags/v0.5.6:refs/tags/v0.5.6 refs/tags/v0.5.7:refs/tags/v0.5.7 refs/tags/v0.5.4:refs/tags/v0.5.4 refs/tags/v0.5.9:refs/tags/v0.5.9
+          # scripts/tag-tree.ts RELAY_COMPAT_TAGS: packages/mux/relay-channel.compat-tags.test.ts runs here; v0.5.10 and
+          # v0.5.16 hold the two generations of the repair checker scripts/pty-sidecar.test.ts runs
+          git fetch --no-tags --depth=1 origin refs/tags/v0.5.16:refs/tags/v0.5.16 refs/tags/v0.5.0:refs/tags/v0.5.0 refs/tags/v0.5.10:refs/tags/v0.5.10
           git cat-file -e 'c482ad601132ebb80c0013f9d9063d474eac96c1^{commit}'
           git cat-file -e 'acab7685663bebc0ce2e93c75b4e3c4048d9f0bb^{commit}'
+      - name: Pinned actionlint
+        if: matrix.shard == '1/3'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bun ./scripts/actionlint-asset.ts
       - run: bun run check fast
       - name: Release guards
+        if: matrix.shard == '1/3'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
@@ -107,12 +125,14 @@ jobs:
           bun scripts/release-guards.ts --base "$BASE_SHA"
       - id: passed
         name: Say that Fast checks passed
-        run: echo "passed=true" >> "$GITHUB_OUTPUT"
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: echo "passed_${SHARD%%/*}=true" >> "$GITHUB_OUTPUT"
       - name: Preserve check report and verification logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: check-fast-hosted-${{ github.run_id }}-${{ github.run_attempt }}
+          name: check-fast-hosted-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             .ci/report.json
             .ci/**/*.log
@@ -133,6 +153,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+      # CI verdict reads the pull request's current title (none in this run, but the called job asks for it)
+      pull-requests: read
   render:
     name: Demo render performance
     runs-on: ubuntu-24.04
@@ -198,9 +220,28 @@ jobs:
             '| --- | --- | ---: | ---: | ---: |' \
             '| Inconclusive | No comparison | — | — | — |' \
             '' 'Render benchmark could not run; see the job log.' | tee -a "$GITHUB_STEP_SUMMARY"
+  # The oldest release whose compiled server updates itself, installed and upgraded to this commit through its own
+  # updater and launcher (scripts/upgrade-probe.ts): the verdict withholds validation unless the new server answers.
+  upgrade:
+    name: Upgrade from the oldest supported release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-ci
+        with:
+          cache: none
+      - run: bun install --frozen-lockfile
+      - name: Upgrade the oldest supported release to this commit
+        run: bun scripts/upgrade-probe.ts
   verdict:
     name: Verdict
-    needs: [reuse, fast, ci, render]
+    needs: [reuse, fast, ci, render, upgrade]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -212,15 +253,21 @@ jobs:
         name: Name what validated the commit
         env:
           CI_RESULT: ${{ needs.ci.result }}
-          FAST_PASSED: ${{ needs.fast.outputs.passed }}
+          # every part's own output: one missing (a part that failed or did not run) is a no
+          FAST_PASSED: ${{ needs.fast.outputs.passed_1 == 'true' && needs.fast.outputs.passed_2 == 'true' && needs.fast.outputs.passed_3 == 'true' }}
           REUSE_RESULT: ${{ needs.reuse.result }}
           REUSE_GREEN: ${{ needs.reuse.outputs.green }}
           REUSE_RUN: ${{ needs.reuse.outputs.run }}
           REVALIDATE: ${{ inputs.revalidate }}
           RENDER_REGRESSED: ${{ needs.render.outputs.regressed }}
+          UPGRADE_RESULT: ${{ needs.upgrade.result }}
         run: |
           if [ "$RENDER_REGRESSED" = true ]; then
             echo '::error::Demo rendering regressed against the previous published release; see the render performance summary.' >&2
+            exit 1
+          fi
+          if [ "$UPGRADE_RESULT" != success ]; then
+            echo "::error::Not validated: the upgrade from the oldest supported release ended '$UPGRADE_RESULT'; see the upgrade job's log." >&2
             exit 1
           fi
           if [ "$CI_RESULT" = success ]; then

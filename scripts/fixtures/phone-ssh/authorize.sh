@@ -1,7 +1,7 @@
 #!/bin/bash
 # Adds public keys to the fixture account's ~/.ssh/authorized_keys in a running fixture container:
 #   authorize.sh <container> <key.pub>...
-# emulator-run.sh authorizes the test-only keys of app/android/app/src/test/resources/ssh-test-keys
+# emulator-run.sh authorizes the test-only keys of apps/mobile/android/app/src/test/resources/ssh-test-keys
 # this way (all but rsa-pem, which the instrumented test expects refused).
 set -euo pipefail
 name=$1

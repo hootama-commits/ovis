@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { SlashCommand } from "../../shared/protocol.ts";
+import type { SlashCommand } from "../../packages/protocol/protocol.ts";
 import { agentBuiltins, type CaseRun } from "../skill-menu-case.ts";
 
 export const agent = "agy";
@@ -25,7 +25,7 @@ export const expect = async ({ page, width, box, menu, scenario, clear, rowNames
     await menu.locator(".menu-item").filter({ hasText: "/probe-skill" }).waitFor();
     assert.deepEqual((await rowNames()).sort(), commands.filter((row) => !row.chatPaletteHidden).map(({ name }) => name).sort());
     assert.deepEqual(await menu.locator(".menu-heading").allTextContents(), [
-      "Built in", "Your skills", "Project skills", "Built-in skills", "Plugin skills", "Terminal commands",
+      "Built in", "Your skills", "Project skills", "Built-in skills", "Plugin skills",
     ]);
     await menuFits("agy menu");
     await rowsBrief("agy menu");

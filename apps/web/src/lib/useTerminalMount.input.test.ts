@@ -1,0 +1,398 @@
+import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { act } from "react";
+import * as api from "./api.ts";
+import * as clipboard from "./clipboard.ts";
+import { applyToDraft, EMPTY_DRAFT, type InputDraft } from "./draft.ts";
+import { TERMINAL_FAILED_EVENT } from "./ghostty/terminal.ts";
+import * as herdrUi from "./herdrUi.ts";
+import { NO_STICKY_MODIFIERS, terminalChord } from "./keys.ts";
+import { TOUCH_STROKE_CLAIMED } from "./touchClaim.ts";
+import { terminalScreen } from "./terminalScreen.ts";
+import { dispatchTouch, FakeSocket, PANE, terminalMountHarness } from "./useTerminalMount.fixture.ts";
+import type { TerminalSelectionOffer } from "./useTerminalMount.ts";
+
+type Listener = [target: string, type: string, name: string, capture: boolean];
+
+/** The hook's own listeners, by the target they are on: other code's listeners there (the terminal's, the socket's) are left out. */
+const HANDLERS: Record<string, ReadonlySet<string>> = {
+  host: new Set(["syncInputViewport", "compositionStart", "compositionEnd", "composedUnderModifier", "noteEntry", "onCopy", "onMouseDown",
+    "onPaste", "onTyped", "textBegan", "plainKey", "compositionDone", "onCommandArrow", "onFilePaste", "onDragOver", "onDrop",
+    "onTouchClaimed", "onTouchContextMenu", "onTouchStart", "onTouchMove", "onTouchEnd", "onGesture", "onTerminalFailed", "onWheelActivity"]),
+  textarea: new Set(["keepText", "noteRefusedText"]),
+  window: new Set(["onMouseMove", "onBlur", "onMouseUp", "onLinkKey", "offLinkKey", "onOnline", "onUserEvent", "back", "leave", "onPointer",
+    "reclaim", "onTyping"]),
+  document: new Set(["onPageTouchStart", "onVisibility"]),
+};
+
+const USER_EVENTS = ["keydown", "beforeinput", "paste", "compositionstart", "compositionend", "pointerdown"];
+
+const ADDED: Listener[] = [
+  ["host", "scroll", "syncInputViewport", false],
+  ["host", "compositionstart", "compositionStart", false],
+  ["host", "compositionend", "compositionEnd", false],
+  ["host", "input", "composedUnderModifier", false],
+  ["host", "beforeinput", "noteEntry", true],
+  ["host", "copy", "onCopy", false],
+  ["host", "mousedown", "onMouseDown", true],
+  ["window", "mousemove", "onMouseMove", true],
+  ["window", "blur", "onBlur", false],
+  ["window", "mouseup", "onMouseUp", false],
+  ["window", "keydown", "onLinkKey", true],
+  ["window", "keyup", "onLinkKey", true],
+  ["window", "mousemove", "onLinkKey", true],
+  ["window", "blur", "offLinkKey", false],
+  ["window", "online", "onOnline", false],
+  ["textarea", "input", "noteRefusedText", true],
+  ["host", "paste", "onPaste", true],
+  ["host", "keydown", "onTyped", true],
+  ["host", "input", "onTyped", true],
+  ["host", "paste", "onTyped", true],
+  ["host", "compositionstart", "textBegan", true],
+  ["host", "paste", "textBegan", true],
+  ["host", "keydown", "plainKey", true],
+  ["host", "compositionend", "compositionDone", true],
+  ["host", "keydown", "onCommandArrow", false],
+  ["host", "paste", "onFilePaste", true],
+  ["host", "dragover", "onDragOver", false],
+  ["host", "drop", "onDrop", false],
+  ["host", TOUCH_STROKE_CLAIMED, "onTouchClaimed", true],
+  ["host", "contextmenu", "onTouchContextMenu", true],
+  ["host", "touchstart", "onTouchStart", true],
+  ["document", "touchstart", "onPageTouchStart", true],
+  ["host", "touchmove", "onTouchMove", true],
+  ["host", "touchend", "onTouchEnd", true],
+  ["host", "touchcancel", "onTouchEnd", true],
+  ["host", "gesturestart", "onGesture", false],
+  ["host", "gesturechange", "onGesture", false],
+  ["host", TERMINAL_FAILED_EVENT, "onTerminalFailed", false],
+  ...USER_EVENTS.map((type): Listener => ["window", type, "onUserEvent", true]),
+  ["window", "focus", "back", false],
+  ["window", "blur", "leave", false],
+  ["window", "pointerdown", "onPointer", true],
+  ["window", "keydown", "reclaim", true],
+  ["window", "beforeinput", "onTyping", true],
+  ["window", "paste", "onTyping", true],
+  ["window", "compositionstart", "onTyping", true],
+  ["host", "wheel", "onWheelActivity", true],
+  ["document", "visibilitychange", "onVisibility", false],
+];
+
+const REMOVED: Listener[] = [
+  ["host", "touchstart", "onTouchStart", true],
+  ["document", "touchstart", "onPageTouchStart", true],
+  ["host", "touchmove", "onTouchMove", true],
+  ["host", "touchend", "onTouchEnd", true],
+  ["host", "touchcancel", "onTouchEnd", true],
+  ["host", TOUCH_STROKE_CLAIMED, "onTouchClaimed", true],
+  ["host", "contextmenu", "onTouchContextMenu", true],
+  ["host", "gesturestart", "onGesture", false],
+  ["host", "gesturechange", "onGesture", false],
+  ["host", "mousedown", "onMouseDown", true],
+  ["window", "mousemove", "onMouseMove", true],
+  ["window", "blur", "onBlur", false],
+  ["window", "mouseup", "onMouseUp", false],
+  ["window", "keydown", "onLinkKey", true],
+  ["window", "keyup", "onLinkKey", true],
+  ["window", "mousemove", "onLinkKey", true],
+  ["window", "blur", "offLinkKey", false],
+  ["window", "online", "onOnline", false],
+  ["host", "copy", "onCopy", false],
+  ...USER_EVENTS.map((type): Listener => ["window", type, "onUserEvent", true]),
+  ["host", TERMINAL_FAILED_EVENT, "onTerminalFailed", false],
+  ["window", "focus", "back", false],
+  ["window", "blur", "leave", false],
+  ["window", "pointerdown", "onPointer", true],
+  ["window", "keydown", "reclaim", true],
+  ["window", "beforeinput", "onTyping", true],
+  ["window", "paste", "onTyping", true],
+  ["window", "compositionstart", "onTyping", true],
+  ["host", "wheel", "onWheelActivity", true],
+  ["document", "visibilitychange", "onVisibility", false],
+  ["host", "scroll", "syncInputViewport", false],
+  ["host", "keydown", "onCommandArrow", false],
+  ["host", "paste", "onPaste", true],
+  ["host", "keydown", "onTyped", true],
+  ["host", "input", "onTyped", true],
+  ["host", "paste", "onTyped", true],
+  ["host", "paste", "onFilePaste", true],
+  ["host", "compositionstart", "textBegan", true],
+  ["host", "paste", "textBegan", true],
+  ["host", "keydown", "plainKey", true],
+  ["host", "compositionend", "compositionDone", true],
+  ["host", "dragover", "onDragOver", false],
+  ["host", "drop", "onDrop", false],
+  ["textarea", "input", "noteRefusedText", true],
+  ["host", "compositionstart", "compositionStart", false],
+  ["host", "input", "composedUnderModifier", false],
+  ["host", "beforeinput", "noteEntry", true],
+  ["host", "compositionend", "compositionEnd", false],
+];
+
+function waitFor<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function sentFrame(ws: FakeSocket, match: (frame: FakeSocket["sent"][number]) => boolean): Promise<FakeSocket["sent"][number]> {
+  const found = ws.sent.find(match);
+  if (found) return Promise.resolve(found);
+  const next = waitFor<FakeSocket["sent"][number]>();
+  const send = ws.send.bind(ws);
+  ws.send = (data: string): void => {
+    send(data);
+    const frame = ws.sent.at(-1)!;
+    if (match(frame)) next.resolve(frame);
+  };
+  return next.promise;
+}
+
+describe("useTerminalMount input controllers", () => {
+  const { mountTerminal, page } = terminalMountHarness();
+  const spies: { mockRestore(): void }[] = [];
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+  });
+
+  /** Where a press or touch lands in a cell of the fixture's grid (8 x 16 px cells, 8 px in from the host). */
+  const at = (col: number, row: number): { clientX: number; clientY: number } => ({ clientX: 8 + col * 8 + 2, clientY: 8 + row * 16 + 4 });
+  const trusted = <E extends Event>(event: E): E => {
+    Object.defineProperty(event, "isTrusted", { value: true });
+    return event;
+  };
+  const mouse = (type: string, point: { clientX: number; clientY: number }, buttons: number): MouseEvent =>
+    trusted(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, buttons, ...point }));
+
+  it("adds its listeners in order and removes them in order", async () => {
+    const added: Listener[] = [];
+    const removed: Listener[] = [];
+    const label = (target: EventTarget): string | null => {
+      const window = page().window;
+      if (target as unknown === window) return "window";
+      if (target as unknown === window.document) return "document";
+      if (target instanceof window.HTMLTextAreaElement) return "textarea";
+      if (target instanceof window.HTMLElement && (target as unknown as HTMLElement).classList.contains("pane-terminal")) return "host";
+      return null;
+    };
+    const record = (into: Listener[]) => (target: EventTarget, type: string, listener: unknown, options: unknown): void => {
+      const where = label(target);
+      const name = typeof listener === "function" ? listener.name : "";
+      if (where === null || !HANDLERS[where]!.has(name)) return;
+      into.push([where, type, name, typeof options === "boolean" ? options : (options as { capture?: boolean } | undefined)?.capture === true]);
+    };
+    const owners = new Set<EventTarget>();
+    for (const start of [page().window, page().window.document, page().window.document.createElement("textarea")] as unknown as EventTarget[]) {
+      let owner: object | null = start;
+      while (owner && !Object.prototype.hasOwnProperty.call(owner, "addEventListener")) owner = Object.getPrototypeOf(owner);
+      if (owner) owners.add(owner as EventTarget);
+    }
+    for (const owner of owners) {
+      const add = owner.addEventListener;
+      const remove = owner.removeEventListener;
+      const addRecord = record(added);
+      const removeRecord = record(removed);
+      spies.push(spyOn(owner, "addEventListener").mockImplementation(function (this: EventTarget, type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions) {
+        addRecord(this, type, listener, options);
+        return add.call(this, type, listener, options);
+      }));
+      spies.push(spyOn(owner, "removeEventListener").mockImplementation(function (this: EventTarget, type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | EventListenerOptions) {
+        removeRecord(this, type, listener, options);
+        return remove.call(this, type, listener, options);
+      }));
+    }
+
+    await mountTerminal();
+    expect(added).toEqual(ADDED);
+    expect(removed).toEqual([]);
+    await page().render(null);
+    expect(removed).toEqual(REMOVED);
+  });
+
+  describe("touch selection", () => {
+    /** A long press on "hello world"'s first cell, its hold run as its timer would, a drag to its fifth, and the lift. */
+    async function pressAndDrag() {
+      const quotes: (TerminalSelectionOffer | null)[] = [];
+      const handles: unknown[] = [];
+      const holds: (() => void)[] = [];
+      const window = page().window;
+      const setTimeout = window.setTimeout.bind(window);
+      spies.push(spyOn(window, "setTimeout").mockImplementation(((run: () => void, ms?: number) => {
+        if (ms !== 450) return setTimeout(run, ms);
+        holds.push(run);
+        return -holds.length;
+      }) as typeof window.setTimeout));
+      const noteClipboard = mock((_note: string): void => {});
+      const mounted = await mountTerminal({
+        deps: {
+          setSelectionQuote: (value) => { quotes.push(typeof value === "function" ? value(quotes.at(-1) ?? null) : value); },
+          setTouchHandles: (value) => { handles.push(value); },
+          noteClipboard,
+        },
+      });
+      await mounted.receivePty("hello world");
+      dispatchTouch(mounted.screen, "touchstart", at(0, 0).clientX, at(0, 0).clientY, 100);
+      expect(holds.length).toBe(1);
+      holds[0]!();
+      expect(terminalScreen(mounted.term).hasSelection()).toBe(true);
+      expect(quotes.at(-1)).toBeNull();
+      dispatchTouch(mounted.screen, "touchmove", at(4, 0).clientX, at(4, 0).clientY, 120);
+      dispatchTouch(mounted.screen, "touchend", at(4, 0).clientX, at(4, 0).clientY, 140);
+      return { ...mounted, quotes, handles, noteClipboard };
+    }
+
+    it("a long press selects, a drag extends it, and the lift offers the selection to quote or copy", async () => {
+      spies.push(spyOn(herdrUi, "copyOnSelect").mockReturnValue(false));
+      const { quotes, term } = await pressAndDrag();
+      expect(terminalScreen(term).getSelection()).toBe("hello");
+      expect(quotes.at(-1)).toEqual({ pane: PANE, text: "hello", range: null, action: "copy" });
+    });
+
+    it("the lift copies the selection where herdr copies on select", async () => {
+      spies.push(spyOn(herdrUi, "copyOnSelect").mockReturnValue(true));
+      const copied = Promise.resolve(true);
+      const copy = spyOn(clipboard, "copyText").mockReturnValue(copied);
+      spies.push(copy);
+      const { noteClipboard } = await pressAndDrag();
+      expect(copy.mock.calls).toEqual([["hello"]]);
+      await copied;
+      expect(noteClipboard).toHaveBeenCalledTimes(1);
+    });
+
+    it("a handle drag moves the selection's end, and a cancel clears it", async () => {
+      spies.push(spyOn(herdrUi, "copyOnSelect").mockReturnValue(false));
+      const { deps, quotes, handles, term } = await pressAndDrag();
+      const drag = deps.touchHandleDragRef.current!;
+      drag("end", "start");
+      drag("end", "move", at(10, 0));
+      drag("end", "end");
+      expect(terminalScreen(term).getSelection()).toBe("hello world");
+      expect(quotes.at(-1)).toEqual({ pane: PANE, text: "hello world", range: null, action: "copy" });
+      deps.cancelTouchRef.current();
+      expect(terminalScreen(term).hasSelection()).toBe(false);
+      expect(handles.at(-1)).toBeNull();
+      expect(quotes.at(-1)).toBeNull();
+    });
+  });
+
+  describe("mouse selection", () => {
+    it("a drag over a program that reads the mouse selects as Shift does, and quotes herdr's own text for the range", async () => {
+      spies.push(spyOn(herdrUi, "copyOnSelect").mockReturnValue(false));
+      const scroll = Promise.resolve({ offset_from_bottom: 0, max_offset_from_bottom: 40 } as Awaited<ReturnType<typeof api.fetchPaneScroll>>);
+      const readScroll = spyOn(api, "fetchPaneScroll").mockReturnValue(scroll);
+      const readSelection = spyOn(api, "fetchPaneSelection").mockResolvedValue("hello from herdr");
+      spies.push(readScroll, readSelection);
+      const quotes: (TerminalSelectionOffer | null)[] = [];
+      const fromHerdr = waitFor<TerminalSelectionOffer>();
+      const { screen, term, receivePty } = await mountTerminal({
+        deps: {
+          setSelectionQuote: (value) => {
+            const quote = typeof value === "function" ? value(quotes.at(-1) ?? null) : value;
+            quotes.push(quote);
+            if (quote?.text === "hello from herdr") fromHerdr.resolve(quote);
+          },
+        },
+      });
+      await receivePty("\x1b[?1000;1006hhello world");
+      const down = mouse("mousedown", at(0, 0), 1);
+      screen.dispatchEvent(down);
+      expect(down.shiftKey).toBe(true);
+      expect(readScroll.mock.calls).toEqual([[PANE, "local"]]);
+      await scroll;
+      window.dispatchEvent(mouse("mousemove", at(4, 0), 1));
+      // the selection the terminal's own drag makes
+      term.select(0, 0, 5);
+      window.dispatchEvent(mouse("mouseup", at(4, 0), 0));
+      expect(quotes.at(-1)).toEqual({ pane: PANE, text: "hello", range: null });
+      expect(await fromHerdr.promise).toEqual({ pane: PANE, text: "hello from herdr", range: { start: 40, end: 40 } });
+      expect(readSelection.mock.calls).toEqual([[PANE, { row: 40, col: 0 }, { row: 40, col: 4 }, "local"]]);
+    });
+
+    it("a press with no program reading the mouse is not forced into a selection", async () => {
+      const { screen, receivePty } = await mountTerminal();
+      await receivePty("hello world");
+      const down = mouse("mousedown", at(0, 0), 1);
+      screen.dispatchEvent(down);
+      expect(down.shiftKey).toBe(false);
+    });
+
+    it("a drag in Codex is Codex's own, and letting go says how to copy it", async () => {
+      const noteClipboard = mock((_note: string): void => {});
+      const { screen, term, receivePty } = await mountTerminal({ deps: { agentRef: { current: "codex" }, codexDragRef: { current: true }, noteClipboard } });
+      await receivePty("\x1b[?1000;1006hhello world");
+      term.select(0, 0, 3);
+      const down = mouse("mousedown", at(0, 0), 1);
+      screen.dispatchEvent(down);
+      expect(down.shiftKey).toBe(false);
+      expect(terminalScreen(term).hasSelection()).toBe(false);
+      window.dispatchEvent(mouse("mouseup", at(0, 0), 0));
+      expect(noteClipboard).toHaveBeenCalledTimes(0);
+      screen.dispatchEvent(mouse("mousedown", at(0, 0), 1));
+      window.dispatchEvent(mouse("mousemove", at(5, 0), 1));
+      window.dispatchEvent(mouse("mouseup", at(5, 0), 0));
+      expect(noteClipboard).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("typing", () => {
+    it("a key under the key bar's Ctrl goes as its chord, and letting go of it spends the modifier", async () => {
+      const ctrl = { ...NO_STICKY_MODIFIERS, ctrl: true };
+      const consumeModifiers = mock((): void => {});
+      const { term, ws } = await mountTerminal({ deps: { modifiersRef: { current: ctrl }, consumeModifiers } });
+      const chord = terminalChord("c", ctrl)!;
+      const keys = sentFrame(ws, (frame) => frame.type === "keys");
+      term.textarea!.dispatchEvent(new KeyboardEvent("keydown", { key: "c", code: "KeyC", bubbles: true, cancelable: true }));
+      // numbered for its receipt: this socket has not heard what the bridge takes yet (keys-receipt)
+      expect(await keys).toEqual({ type: "keys", pane_id: PANE, keys: [chord], id: 1 });
+      expect(consumeModifiers).toHaveBeenCalledTimes(0);
+      term.textarea!.dispatchEvent(new KeyboardEvent("keyup", { key: "c", code: "KeyC", bubbles: true, cancelable: true }));
+      expect(consumeModifiers).toHaveBeenCalledTimes(1);
+    });
+
+    it("Shift+Enter goes as the newline chord", async () => {
+      const { term, ws } = await mountTerminal();
+      const enter = sentFrame(ws, (frame) => frame.type === "input");
+      const key = new KeyboardEvent("keydown", { key: "Enter", code: "Enter", shiftKey: true, bubbles: true, cancelable: true });
+      // the encoder reads the legacy keyCode, which happy-dom leaves at 0
+      Object.defineProperty(key, "keyCode", { value: 13 });
+      term.textarea!.dispatchEvent(key);
+      expect((await enter).text).toBe("\x1b\r");
+    });
+
+    it("typing the pane cannot take is held in the draft, and what follows joins it", async () => {
+      let draft: InputDraft = EMPTY_DRAFT;
+      const draftHeldForRef = { current: null as string | null };
+      const { term, ws } = await mountTerminal({
+        deps: { draftHeldForRef, setDraft: (value) => { draft = typeof value === "function" ? value(draft) : value; } },
+      });
+      await act(async () => { ws.receive({ type: "input-ready", pane_id: PANE, ready: false }); });
+      const sent = ws.sent.length;
+      term.input("q");
+      expect(draft).toEqual(applyToDraft(EMPTY_DRAFT, "q"));
+      expect(draftHeldForRef.current).toBe(PANE);
+      await act(async () => { ws.receive({ type: "input-ready", pane_id: PANE, ready: true }); });
+      term.input("w");
+      expect(draft).toEqual(applyToDraft(EMPTY_DRAFT, "qw"));
+      expect(ws.sent.slice(sent).filter((frame) => frame.type === "input" || frame.type === "keys")).toEqual([]);
+    });
+
+    it("a Korean letter typed under the key bar's Ctrl is refused, and nothing is sent", async () => {
+      const setInputError = mock((_error: unknown): void => {});
+      const { term, ws } = await mountTerminal({
+        coarse: true,
+        deps: { modifiersRef: { current: { ...NO_STICKY_MODIFIERS, ctrl: true } }, setInputError },
+      });
+      const sent = ws.sent.length;
+      term.textarea!.dispatchEvent(new InputEvent("beforeinput", { data: "한", inputType: "insertText", bubbles: true, cancelable: true }));
+      term.input("한");
+      expect(setInputError).toHaveBeenCalledTimes(1);
+      expect(ws.sent.slice(sent).filter((frame) => frame.type === "input" || frame.type === "keys")).toEqual([]);
+    });
+
+    it("the key bar's Paste types into the grid", async () => {
+      const { deps, ws } = await mountTerminal();
+      const pasted = sentFrame(ws, (frame) => frame.type === "input");
+      expect(deps.gridPasteRef.current("pasted text")).toBe(true);
+      expect((await pasted).text).toBe("pasted text");
+    });
+  });
+});

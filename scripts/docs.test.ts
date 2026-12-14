@@ -2,9 +2,9 @@ import { describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, posix } from "node:path";
-import { JA } from "../src/lib/i18n.ja.ts";
-import { KO } from "../src/lib/i18n.ko.ts";
-import { ZH } from "../src/lib/i18n.zh.ts";
+import { JA } from "../apps/web/src/lib/i18n.ja.ts";
+import { KO } from "../apps/web/src/lib/i18n.ko.ts";
+import { ZH } from "../apps/web/src/lib/i18n.zh.ts";
 import { fail, lineOf, read, repo } from "./source-scan.ts";
 
 /**
@@ -49,11 +49,11 @@ const decode = (text: string): string => text.replace(/&(amp|lt|gt|quot|rarr|nbs
 // a. A "Settings → X" path names a page the Settings dialog has --------------------------------------------------------
 
 /**
- * The page names the Settings dialog shows, from its `label` (src/components/SettingsDialog.tsx): a doc that sends
+ * The page names the Settings dialog shows, from its `label` (apps/web/src/components/SettingsDialog.tsx): a doc that sends
  * someone to a page by an old name (#5043 renamed several) leaves them looking for a page that is not there.
  */
 function settingsLabels(): string[] {
-  const body = /const label = \(id: SettingsPage\): string => t\(([^;]+)\);/.exec(read("src/components/SettingsDialog.tsx"))?.[1] ?? "";
+  const body = /const label = \(id: SettingsPage\): string => t\(([^;]+)\);/.exec(read("apps/web/src/components/SettingsDialog.tsx"))?.[1] ?? "";
   return [...body.matchAll(/(?:\?|:) "([^"]+)"/g)].map((match) => match[1]!);
 }
 const LABELS = settingsLabels();
@@ -107,8 +107,8 @@ function settingsPaths(file: string, text: string): string[] {
 
 /** Files the scan leaves out, each with why: text a store already has, which changes only with the next submission. */
 const SETTINGS_LEFT_OUT: Record<string, string> = {
-  "app/store/android.md": "mirrors the Google Play listing text already submitted",
-  "app/store/ios.md": "mirrors the App Store listing text already submitted",
+  "apps/mobile/store/android.md": "mirrors the Google Play listing text already submitted",
+  "apps/mobile/store/ios.md": "mirrors the App Store listing text already submitted",
 };
 
 /** Paths that name a page the app no longer has on purpose, each with why. */
@@ -124,14 +124,14 @@ describe("Settings paths in the docs", () => {
   const scanned = [...DOCS, ...SITE_PAGES].filter((file) => !(file in SETTINGS_LEFT_OUT));
 
   it("read the page names from the Settings dialog", () => {
-    fail(LABELS.length >= 10 && LABELS.includes("About") ? [] : ["src/components/SettingsDialog.tsx"],
-      "This test reads the Settings pages' names from `const label = (id: SettingsPage): string => t(id === \"…\" ? \"…\" : …)` in src/components/SettingsDialog.tsx; keep that shape, or point settingsLabels() in scripts/docs.test.ts at where the names went:");
+    fail(LABELS.length >= 10 && LABELS.includes("About") ? [] : ["apps/web/src/components/SettingsDialog.tsx"],
+      "This test reads the Settings pages' names from `const label = (id: SettingsPage): string => t(id === \"…\" ? \"…\" : …)` in apps/web/src/components/SettingsDialog.tsx; keep that shape, or point settingsLabels() in scripts/docs.test.ts at where the names went:");
   });
 
   // Someone following a doc looks for the page it names; a renamed page leaves them lost.
   it("name a page the Settings dialog has, in the language of the doc", () => {
     fail(scanned.flatMap((file) => settingsPaths(file, read(file))).filter((offender) => !oldName(offender)),
-      `Name the Settings page as the app shows it (\`label\` in src/components/SettingsDialog.tsx): ${PAGE_NAMES["Settings"]!.join(", ")}. In Korean, Japanese and Chinese use the app's own words (src/lib/i18n.ko.ts, i18n.ja.ts, i18n.zh.ts): ${["설정", "設定", "设置"].map((word) => `${word} → ${PAGE_NAMES[word]!.join(" / ")}`).join("; ")}. A group or a button goes after the page (Settings → PCs & devices → Manage account). Another program's settings page goes in OTHER_PROGRAMS in scripts/docs.test.ts with its program:`);
+      `Name the Settings page as the app shows it (\`label\` in apps/web/src/components/SettingsDialog.tsx): ${PAGE_NAMES["Settings"]!.join(", ")}. In Korean, Japanese and Chinese use the app's own words (apps/web/src/lib/i18n.ko.ts, i18n.ja.ts, i18n.zh.ts): ${["설정", "設定", "设置"].map((word) => `${word} → ${PAGE_NAMES[word]!.join(" / ")}`).join("; ")}. A group or a button goes after the page (Settings → PCs & devices → Manage account). Another program's settings page goes in OTHER_PROGRAMS in scripts/docs.test.ts with its program:`);
   });
 
   it("leave out only files that exist, and old names still written", () => {
@@ -257,7 +257,7 @@ function brokenLinks(file: string, text: string): string[] {
 }
 
 /** Source files whose comments and links cite the docs; tests and fixtures hold made-up paths as data. */
-const CODE = OWN.filter((file) => /^(?:server|src|shared|scripts|app)\//.test(file)
+const CODE = OWN.filter((file) => /^(?:server|apps\/web\/src|packages\/(?:protocol|crypto|mux|ghostty-wasm|hc)|scripts|apps\/(?:mobile|desktop))\//.test(file)
   && /\.(?:ts|tsx|js|mjs|swift|java|kt|rs|sh|ps1|cs|css|html|xml)$/.test(file)
   && !/\.test\.|(?:^|\/)(?:fixtures|tests?|androidTest)\/|Tests\//.test(file));
 
@@ -265,7 +265,7 @@ const OWN_ADDRESS = /^https:\/\/github\.com\/(?:ovis-sh\/ovis|devswha\/(?:ovis|h
 
 /**
  * The doc a citation names: one of this repository's GitHub addresses, a path from the repository's root, or a doc beside
- * the file (a bare `README.md` in telemetry/ is telemetry/README.md, else the root's).
+ * the file (a bare `README.md` in apps/telemetry/ is apps/telemetry/README.md, else the root's).
  */
 function citedDoc(file: string, path: string): string | null {
   if (path.startsWith("https:")) return OWN_FILES.has(path.replace(OWN_ADDRESS, "")) ? path.replace(OWN_ADDRESS, "") : null;
@@ -349,18 +349,18 @@ describe("links in the docs", () => {
   });
 
   it("knows a cited section the doc has from one it lacks", () => {
-    expect(brokenCitations("src/x.ts", "// see docs/guide.md#quick-start").length).toBe(0);
-    expect(brokenCitations("src/x.ts", "const help = \"https://github.com/ovis-sh/ovis/blob/main/docs/guide.md#no-such-section\";").length).toBe(1);
-    expect(brokenCitations("src/x.ts", "// docs/no-such-doc.md#x").length).toBe(1);
-    expect(brokenCitations("src/x.ts", "// https://github.com/someone/else/blob/main/README.md#their-own").length).toBe(0);
-    expect(brokenCitations("telemetry/x.ts", "// INSTALL.md#binary-or-source, and the README beside it: README.md#deploy").length).toBe(0);
-    expect(brokenCitations("telemetry/x.ts", "// README.md#no-such-part").length).toBe(1);
+    expect(brokenCitations("apps/web/src/x.ts", "// see docs/guide.md#quick-start").length).toBe(0);
+    expect(brokenCitations("apps/web/src/x.ts", "const help = \"https://github.com/ovis-sh/ovis/blob/main/docs/guide.md#no-such-section\";").length).toBe(1);
+    expect(brokenCitations("apps/web/src/x.ts", "// docs/no-such-doc.md#x").length).toBe(1);
+    expect(brokenCitations("apps/web/src/x.ts", "// https://github.com/someone/else/blob/main/README.md#their-own").length).toBe(0);
+    expect(brokenCitations("apps/telemetry/x.ts", "// INSTALL.md#binary-or-source, and the README beside it: README.md#deploy").length).toBe(0);
+    expect(brokenCitations("apps/telemetry/x.ts", "// README.md#no-such-part").length).toBe(1);
   });
 });
 
 // c. No doc links a line of this repository's code ---------------------------------------------------------------------
 
-/** Links to lines of this repository's files: `…/blob/<ref>/server/x.ts#L10-L20`, or a relative `../server/x.ts#L10`. */
+/** Links to lines of this repository's files: `…/blob/<ref>/server/x.ts#L10-L20`, or a relative `../apps/host/x.ts#L10`. */
 function lineLinks(file: string, text: string): string[] {
   const body = file.endsWith(".md") ? prose(text) : text;
   const addresses = [...body.matchAll(/https:\/\/github\.com\/(?:ovis-sh\/ovis|devswha\/(?:ovis|herdr-web-ui))\/blob\/[^\s)"'#]+#L\d+[^\s)"']*/g)]
@@ -380,9 +380,9 @@ describe("links to lines of code", () => {
 
   it("knows a line link from a link to a file or a section", () => {
     const found = (text: string) => lineLinks("docs/x.md", text).length;
-    expect(found("[guard](../server/dispatch.ts#L223-L243)")).toBe(1);
+    expect(found("[guard](../apps/host/routes/dispatch.ts#L223-L243)")).toBe(1);
     expect(found("see https://github.com/ovis-sh/ovis/blob/main/server/dispatch.ts#L223")).toBe(1);
-    expect(found("[dispatch](../server/dispatch.ts) and [the guide](guide.md#quick-start)")).toBe(0);
+    expect(found("[dispatch](../apps/host/routes/dispatch.ts) and [the guide](guide.md#quick-start)")).toBe(0);
     expect(found("[upstream](https://github.com/xtermjs/xterm.js/blob/master/src/x.ts#L10)")).toBe(0);
   });
 });

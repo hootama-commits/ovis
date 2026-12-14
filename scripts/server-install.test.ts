@@ -397,7 +397,7 @@ describe("downloading a release file", () => {
       await expect(download("https://example.invalid/ovis-server.json", 100, "ovis-server.json", fetchFile)).rejects.toThrow("which is not https");
       expect(plainHits).toBe(0);
     } finally {
-      plain.stop(true);
+      await plain.stop(true);
     }
   });
 });

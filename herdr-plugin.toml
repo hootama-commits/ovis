@@ -1,6 +1,6 @@
 id = "devswha.ovis"
 name = "Ovis"
-version = "0.5.15"
+version = "0.5.16"
 min_herdr_version = "0.9.0"
 description = "Ovis, the browser and phone client for herdr: chat and live terminal for every agent pane, remote PCs over SSH, web push alerts"
 platforms = ["linux", "macos", "windows"]
@@ -13,19 +13,19 @@ platforms = ["linux", "macos"]
 command = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "scripts/preflight.ps1"]
 platforms = ["windows"]
 
-# the server of this version from its release, checked against the signed manifest (scripts/plugin-launch.ts), with
+# the server of this version from its release, checked against the signed manifest (apps/cli/plugin-launch.ts), with
 # the release's Rust PTY host on Linux and macOS; without that host, terminals are mirrored
 [[build]]
-command = ["sh", "scripts/with-bun.sh", "scripts/plugin-launch.ts", "install"]
+command = ["sh", "scripts/with-bun.sh", "apps/cli/plugin-launch.ts", "install"]
 platforms = ["linux", "macos"]
 
 [[build]]
-command = ["bun", "scripts/plugin-launch.ts", "install"]
+command = ["bun", "apps/cli/plugin-launch.ts", "install"]
 platforms = ["windows"]
 
 # One-shot per herdr start: brings the bridge up if it is not already answering.
 [[startup]]
-command = ["sh", "scripts/with-bun.sh", "scripts/plugin-launch.ts", "start"]
+command = ["sh", "scripts/with-bun.sh", "apps/cli/plugin-launch.ts", "start"]
 platforms = ["linux", "macos"]
 
 [[startup]]
@@ -36,7 +36,7 @@ platforms = ["windows"]
 id = "start"
 title = "Start Ovis"
 contexts = ["workspace"]
-command = ["sh", "scripts/with-bun.sh", "scripts/plugin-launch.ts", "start"]
+command = ["sh", "scripts/with-bun.sh", "apps/cli/plugin-launch.ts", "start"]
 platforms = ["linux", "macos"]
 
 [[actions]]
@@ -50,7 +50,7 @@ platforms = ["windows"]
 id = "stop"
 title = "Stop Ovis"
 contexts = ["workspace"]
-command = ["sh", "scripts/with-bun.sh", "scripts/plugin-launch.ts", "stop"]
+command = ["sh", "scripts/with-bun.sh", "apps/cli/plugin-launch.ts", "stop"]
 platforms = ["linux", "macos"]
 
 [[actions]]
@@ -64,7 +64,7 @@ platforms = ["windows"]
 id = "status"
 title = "Ovis status"
 contexts = ["workspace"]
-command = ["sh", "scripts/with-bun.sh", "scripts/plugin-launch.ts", "status"]
+command = ["sh", "scripts/with-bun.sh", "apps/cli/plugin-launch.ts", "status"]
 platforms = ["linux", "macos"]
 
 [[actions]]
@@ -78,7 +78,7 @@ platforms = ["windows"]
 id = "phone"
 title = "Phone setup"
 placement = "zoomed"
-command = ["sh", "scripts/with-bun.sh", "scripts/plugin-launch.ts", "phone-setup"]
+command = ["sh", "scripts/with-bun.sh", "apps/cli/plugin-launch.ts", "phone-setup"]
 platforms = ["linux", "macos"]
 
 [[panes]]

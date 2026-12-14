@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "playwright-core";
-import { herdrRpc, paneSendKeys, paneSendText, sessionSnapshot } from "../server/herdr/client.ts";
+import { herdrRpc, paneSendKeys, paneSendText, sessionSnapshot } from "../apps/host/herdr/client.ts";
 import { contextMenuKey } from "./context-menu-key.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 

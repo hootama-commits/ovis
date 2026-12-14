@@ -1,0 +1,23 @@
+{
+  "name": "@ovis/mobile",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "The iOS app: a native shell around the client each PC serves",
+  "purpose": "The iOS and Android apps' native shells, built apart from the web client they wrap.",
+  "scripts": {
+    "build:web": "bun scripts/build-web.ts",
+    "sync": "bun run build:web && cap sync ios",
+    "open": "cap open ios"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.6.3",
+    "@capacitor/barcode-scanner": "3.1.5",
+    "@capacitor/core": "8.6.3",
+    "@capacitor/ios": "8.6.3"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.6.3",
+    "@ovis/protocol": "workspace:*"
+  }
+}

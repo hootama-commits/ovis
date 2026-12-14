@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import type { Browser } from "playwright-core";
-import type { Machine } from "../shared/machines.ts";
-import type { UpdateStatus } from "../shared/update.ts";
+import type { Machine } from "../packages/protocol/machines.ts";
+import type { UpdateStatus } from "../packages/protocol/update.ts";
 import { openSettingsPage } from "./settings-page.ts";
 import { rosterRead, rosterStream } from "./drained-route.ts";
 

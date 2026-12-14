@@ -4,17 +4,17 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { join } from "node:path";
 import type { BrowserContext, Page } from "playwright-core";
 
-import { DEVICE_COOKIE } from "../server/auth.ts";
-import { createServer, type ServerInstance } from "../server/index.ts";
-import { PortalService } from "../server/portal.ts";
-import { UsageService } from "../server/usage.ts";
-import type { PortalStatus, RemoteAccess } from "../shared/protocol.ts";
+import { DEVICE_COOKIE } from "../apps/host/services/access/auth.ts";
+import { createServer, type ServerInstance } from "../apps/host/index.ts";
+import { PortalService } from "../apps/host/services/access/portal.ts";
+import { UsageService } from "../apps/host/services/usage/usage.ts";
+import type { PortalStatus, RemoteAccess } from "../packages/protocol/protocol.ts";
 import { waitUntil, withBrowserPage } from "./browser-page.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 import { openSettingsPage } from "./settings-page.ts";
 
-const dist = join(import.meta.dir, "..", "dist", "index.html");
-assert.ok(existsSync(dist), "dist/index.html is missing: run `bun run build` first");
+await ensureBuiltClient("portal-regression");
 
 const portalAddress = "https://herdr-portal-test-0123.relay.example";
 const token = "portal-browser-test-token";
@@ -116,7 +116,7 @@ await withLiveBrowser({ tempPrefix: "herdr-portal-browser-", server: false }, as
     }), { mode: 0o600 });
     const portal = new PortalService({ stateDir, bin: portalBin, fetch: relayFetch, readyTimeoutMs: 5_000, stopGraceMs: 1_000 });
     portals.push(portal);
-    const server = createServer({
+    const server = createServer({ distDir: runClientDir(),
       port: 0,
       hostname: "127.0.0.1",
       stateDir,
@@ -357,7 +357,7 @@ await withLiveBrowser({ tempPrefix: "herdr-portal-browser-", server: false }, as
     mkdirSync(blockedState, { recursive: true });
     const blockedPortal = new PortalService({ stateDir: blockedState, bin: portalBin, fetch: relayFetch });
     portals.push(blockedPortal);
-    const blockedServer = createServer({
+    const blockedServer = createServer({ distDir: runClientDir(),
       port: 0,
       hostname: "127.0.0.1",
       stateDir: blockedState,
@@ -392,7 +392,7 @@ await withLiveBrowser({ tempPrefix: "herdr-portal-browser-", server: false }, as
     });
   } finally {
     releaseRelay?.();
-    for (const server of servers) server.stop();
+    for (const server of servers) await server.stop();
     await Promise.all(portals.map((portal) => portal.shutdown().catch(() => undefined)));
   }
 });

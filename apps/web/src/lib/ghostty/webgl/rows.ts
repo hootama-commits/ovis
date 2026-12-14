@@ -1,0 +1,543 @@
+import { cellPaint, keepsGlyphColor } from "../cellPaint.ts";
+import { isKittyPlaceholder } from "../domRows.ts";
+import { glyphBox, mayBePrivateUse } from "../glyphBox.ts";
+import type { DrawnRun, RendererFallback, RendererStyle } from "../renderer.ts";
+import type { Grid, RowSelection, TextLayer } from "../textLayer.ts";
+import { STYLE_BOLD, STYLE_ITALIC, type GhosttyColors, type GhosttyRun } from "../vt.ts";
+import { isColourGlyph, type GlyphAtlas } from "./atlas.ts";
+import { selectionSpans, shownCells, wideGlyph } from "./cells.ts";
+import { cellLines } from "./lines.ts";
+import { orderMoves, RowSlots } from "./slots.ts";
+import { PASSES, PER_CELL, type BackdropPane, type GlHost, type Pass, type PaneBuffers } from "./host.ts";
+import { PanePlace } from "./place.ts";
+import { GLYPH_FLOATS, RECT_FLOATS } from "./shaders.ts";
+
+type Rgba = readonly [number, number, number, number];
+
+/** what a grid row's GPU slot was written from: its runs and its selected columns (-1 when none) */
+interface RowContent { readonly runs: readonly GhosttyRun[] | null; readonly from: number; readonly to: number; readonly hash: number }
+
+const sameContent = (a: RowContent, b: RowContent): boolean => a.from === b.from && a.to === b.to && sameRuns(a.runs, b.runs);
+/** the predicted-typing underline of PaneTerminal.css: 45% of the ink, 2 CSS pixels under the baseline */
+const PREDICTED_ALPHA = 0.45;
+const PREDICTED_OFFSET = 2;
+const TRANSPARENT: Rgba = [0, 0, 0, 0];
+
+/** CSS colours to straight RGBA in 0..1, normalised by a 2D context's fillStyle (a string, no pixel read back) */
+const colourCache = new Map<string, Rgba>();
+let normaliser: OffscreenCanvasRenderingContext2D | null = null;
+function rgba(css: string | null): Rgba {
+  if (css === null || css === "transparent") return TRANSPARENT;
+  const known = colourCache.get(css);
+  if (known) return known;
+  normaliser ??= new OffscreenCanvas(1, 1).getContext("2d")!;
+  normaliser.fillStyle = "#000000";
+  normaliser.fillStyle = css;
+  const out = String(normaliser.fillStyle);
+  let value: Rgba = TRANSPARENT;
+  if (out.startsWith("#")) value = [parseInt(out.slice(1, 3), 16) / 255, parseInt(out.slice(3, 5), 16) / 255, parseInt(out.slice(5, 7), 16) / 255, 1];
+  else {
+    const parts = out.slice(out.indexOf("(") + 1, -1).split(",").map((part) => Number.parseFloat(part));
+    value = [parts[0]! / 255, parts[1]! / 255, parts[2]! / 255, parts[3] ?? 1];
+  }
+  if (colourCache.size > 4096) colourCache.clear();
+  colourCache.set(css, value);
+  return value;
+}
+
+/**
+ * a row's plain text at its columns, for the mirror a screen reader and a script read: a gap between runs is spaces by
+ * columns (a wide cell takes two), and a Kitty placeholder is a blank, as the DOM rows show it
+ */
+function rowText(runs: readonly GhosttyRun[]): string {
+  let text = "";
+  let column = 0;
+  for (const run of runs) {
+    if (column < run.x) { text += " ".repeat(run.x - column); column = run.x; }
+    for (const cell of run.cells) {
+      text += isKittyPlaceholder(cell.text) ? " " : cell.text || " ";
+      column += cell.wide ? 2 : 1;
+    }
+  }
+  return text;
+}
+
+/**
+ * what a row draws, as a number made without allocating (a scroll hashes every row of the screen): two rows that draw
+ * alike hash alike, so a row that moved keeps the slot it was written into. Rows that hash alike are compared with
+ * `sameRuns` before one is drawn from the other's slot
+ */
+export function rowHash(runs: readonly GhosttyRun[] | null): number {
+  if (!runs) return 0;
+  let h = FNV_OFFSET;
+  for (const run of runs) {
+    h = mixNumber(mixNumber(mixNumber(h, run.x), run.flags), (run as DrawnRun).predicted ? 1 : 0);
+    h = mixNumber(mixText(mixText(h, run.fg ?? ""), run.bg ?? ""), run.cells.length);
+    for (const cell of run.cells) h = mixNumber(mixText(h, cell.text), cell.wide ? 1 : 0);
+  }
+  return h | 0;
+}
+
+/** whether two rows draw alike: what `rowHash` reads, compared field by field */
+export function sameRuns(a: readonly GhosttyRun[] | null, b: readonly GhosttyRun[] | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ra = a[i]!, rb = b[i]!;
+    if (ra.x !== rb.x || ra.flags !== rb.flags || ra.cells.length !== rb.cells.length) return false;
+    if (((ra as DrawnRun).predicted ?? false) !== ((rb as DrawnRun).predicted ?? false)) return false;
+    if ((ra.fg ?? null) !== (rb.fg ?? null) || (ra.bg ?? null) !== (rb.bg ?? null)) return false;
+    for (let c = 0; c < ra.cells.length; c++) {
+      const ca = ra.cells[c]!, cb = rb.cells[c]!;
+      if (ca.text !== cb.text || ca.wide !== cb.wide) return false;
+    }
+  }
+  return true;
+}
+
+/** each UTF-16 unit of a row's plain text (rowText), in order, without making the text */
+function eachTextUnit(runs: readonly GhosttyRun[] | null, visit: (unit: number) => boolean): boolean {
+  if (!runs) return true;
+  let column = 0;
+  for (const run of runs) {
+    for (; column < run.x; column++) if (!visit(32)) return false;
+    for (const cell of run.cells) {
+      const shown = isKittyPlaceholder(cell.text) || cell.text === "" ? " " : cell.text;
+      for (let i = 0; i < shown.length; i++) if (!visit(shown.charCodeAt(i))) return false;
+      column += cell.wide ? 2 : 1;
+    }
+  }
+  return true;
+}
+
+/** a hash of a row's plain text, whatever its colours or how its cells split it: what the mirror shows */
+export function textHash(runs: readonly GhosttyRun[] | null): number {
+  let h = FNV_OFFSET;
+  eachTextUnit(runs, (unit) => { h = mixNumber(h, unit); return true; });
+  return h | 0;
+}
+
+/** whether two rows read alike (rowText of each is the same), compared unit by unit without making either text */
+export function sameText(a: readonly GhosttyRun[] | null, b: readonly GhosttyRun[] | null): boolean {
+  if (a === b) return true;
+  const units: number[] = [];
+  eachTextUnit(a, (unit) => { units.push(unit); return true; });
+  let i = 0;
+  return eachTextUnit(b, (unit) => units[i++] === unit) && i === units.length;
+}
+
+const FNV_OFFSET = 0x811c9dc5 | 0;
+const mixNumber = (h: number, value: number): number => Math.imul(h ^ value, 0x01000193);
+const mixText = (h: number, text: string): number => {
+  let out = mixNumber(h, text.length);
+  for (let i = 0; i < text.length; i++) out = mixNumber(out, text.charCodeAt(i));
+  return out;
+};
+
+/** one pass of one row, written in place and handed to the GPU as a view; the rest of the slot is zeros */
+class RowScratch {
+  data = new Float32Array(0);
+  length = 0;
+  reset(size: number): void {
+    if (this.data.length !== size) this.data = new Float32Array(size);
+    else this.data.fill(0, 0, this.length);
+    this.length = 0;
+  }
+  push4(a: number, b: number, c: number, d: number): void {
+    const { data } = this;
+    data[this.length] = a; data[this.length + 1] = b; data[this.length + 2] = c; data[this.length + 3] = d;
+    this.length += 4;
+  }
+  push1(a: number): void { this.data[this.length++] = a; }
+}
+
+/**
+ * The WebGL2 text layer: the pane's rows drawn on the page's backdrop (host.ts) in the pane's own box, and in the pane a
+ * mirror of the rows as plain text (transparent) so screen readers, copy and scripts that read row text keep working.
+ * The picture has one row more on top, where the row over the first is drawn while the view sits between rows.
+ *
+ * A scroll hands every row over as changed, though most only moved. Each grid row is drawn from a GPU slot (RowSlots):
+ * a changed row whose content a slot already holds is drawn from that slot where the row is now (the slot's place,
+ * shaders.ts), and only new content is encoded. The mirror keeps one row element a text the same way and moves the
+ * elements into order, so a scroll of k lines writes k rows of text, not the screen.
+ */
+export function createGlRows(text: HTMLElement, host: GlHost, currentStyle: () => RendererStyle, palette: () => GhosttyColors, fallback: (reason: RendererFallback) => void): TextLayer {
+  /** asks for this pane alone to draw with DOM, after the call that found it returns (this layer is then disposed) */
+  // nothing is asked once the layer is gone: its terminal may have been closed, or swapped to DOM, in between
+  let gone = false;
+  const leave = (reason: RendererFallback): void => queueMicrotask(() => { if (!gone) fallback(reason); });
+  text.classList.add("is-mirror");
+  /** how far the view sits down into the row over the first, in CSS pixels (shift) */
+  let shift = 0;
+  const dprNow = (): number => (typeof devicePixelRatio === "number" && devicePixelRatio > 0 ? devicePixelRatio : 1);
+  const place = new PanePlace(text.parentElement ?? text, host);
+  // the pane's frame lets the backdrop show through it; the attribute is the layer's, React writes the frame's class
+  const frame = text.closest(".pane-frame");
+  frame?.setAttribute("data-backdrop-pane", "");
+  const backdropPane: BackdropPane = {
+    drawn: null,
+    place: () => {
+      // a peek over the chat lies on the chat's own surfaces, which cover the backdrop: seen whenever the pane is placed,
+      // output or not (the stack's class is watched, place.ts)
+      if (text.closest(".terminal-stack.is-peek")) { leave("chat-peek"); return null; }
+      return place.read(dprNow());
+    },
+    forgetPlace: () => place.invalidate(),
+    drawAt(at) {
+      // an idle pane drawn again because another moved: its rows may point at glyphs the shared atlas has since replaced
+      if (!fresh() && !prepare()) return;
+      if (!host.current(pane, grid.rows, grid.cols)) return;
+      const dpr = dprNow();
+      const width = Math.round(grid.cols * grid.cellW * dpr), height = Math.round((grid.rows + 1) * grid.cellH * dpr);
+      const area = { x: at.x, y: at.y - rowTop(0, dpr) + Math.round(shift * dpr), width, height };
+      if (host.drawPane(pane, area, at.clip)) backdropPane.drawn = at.clip;
+    },
+  };
+  const forgetPane = host.addPane(backdropPane);
+  let grid: Grid = { cols: 0, rows: 0, cellW: 0, cellH: 0 };
+  const rowRuns: (readonly GhosttyRun[] | undefined)[] = [];
+  let pane: PaneBuffers | null = null;
+  /** grid row to GPU slot; the row over the first has slot `grid.rows` of its own */
+  let gpuSlots = new RowSlots<RowContent>(0, sameContent);
+  /** the runs and selection each row was last given a slot for: a row that still has both is not looked at again */
+  const seen: (RowContent | undefined)[] = [];
+  let edgeWritten: { readonly runs: readonly GhosttyRun[] | null; readonly from: number; readonly to: number; readonly epoch: number; readonly pane: PaneBuffers } | null = null;
+  let places = new Float32Array(0);
+  /** each grid row's hash (rowHash), made once when the row is given: the GPU slots and the mirror both look rows up by it */
+  const rowHashes: number[] = [];
+  /** each grid row's text hash (textHash): the mirror holds text only, so a row recoloured keeps its mirror row */
+  const textHashes: number[] = [];
+  /**
+   * grid row to mirror row element, by the row's text. A row whose runs are the same as the held ones (the usual case, a
+   * scroll) is told so first, cheaply; `byRuns` records which way the comparison that matched went (RowSlots calls
+   * `kept` right after it)
+   */
+  let byRuns = false;
+  const sameMirrored = (a: readonly GhosttyRun[] | null, b: readonly GhosttyRun[] | null): boolean => {
+    byRuns = sameRuns(a, b);
+    return byRuns || sameText(a, b);
+  };
+  let textSlots = new RowSlots(0, sameMirrored);
+  let mirrorRows: HTMLDivElement[] = [];
+  let mirrorSpans: HTMLSpanElement[] = [];
+  /** the mirror rows in their order in the page */
+  let mirrorOrder: HTMLDivElement[] = [];
+  const scratch: Record<Pass, RowScratch> = { under: new RowScratch(), glyphs: new RowScratch(), over: new RowScratch() };
+  let edgeRuns: readonly GhosttyRun[] | null = null;
+  let showEdge = false;
+  let lastSelection: RowSelection = () => null;
+  /** a row's selected columns as two numbers, -1 when none: compared and hashed without making a string */
+  const selFrom = (y: number): number => lastSelection(y)?.[0] ?? -1;
+  const selTo = (y: number): number => lastSelection(y)?.[1] ?? -1;
+  const setRow = (y: number, runs: readonly GhosttyRun[] | null | undefined): void => {
+    rowRuns[y] = runs ?? undefined;
+    rowHashes[y] = rowHash(runs ?? null);
+    textHashes[y] = textHash(runs ?? null);
+  };
+
+  /** everything on the GPU is stale (new buffers, an atlas or a style started over): every row is encoded again */
+  /** the atlas generation and the scale every slot on the GPU was written with */
+  const written = { epoch: -1, dpr: 0 };
+  const forgetGpu = (): void => {
+    written.epoch = -1;
+    gpuSlots.reset();
+    seen.length = 0;
+    edgeWritten = null;
+  };
+
+  /** the mirror shows `changed` (row to text): rows whose text a mirror row holds take that element, the rest are written */
+  /** the mirror shows the rows `changed` (in row order): rows whose content a mirror row holds take that element; only
+   * the rest have their text made and written */
+  const mirror = (changed: readonly number[]): void => {
+    if (changed.length === 0) return;
+    // a row the mirror already shows with the same runs keeps the runs the mirror holds: the GPU slots, written from the
+    // same object, then compare it by identity
+    const keep = (row: number, held: readonly GhosttyRun[] | null): void => { if (byRuns) rowRuns[row] = held ?? undefined; };
+    for (const [y, slot] of textSlots.assign(changed, (row) => textHashes[row] ?? 0, (row) => rowRuns[row] ?? null, keep)) {
+      const runs = rowRuns[y];
+      mirrorSpans[slot]!.textContent = runs ? rowText(runs) : "";
+      host.counts.mirrorWrites++;
+    }
+    const expected = Array.from({ length: grid.rows }, (_, y) => mirrorRows[textSlots.slotOf(y)]!);
+    for (const [row, before] of orderMoves(mirrorOrder, expected)) text.insertBefore(row, before);
+    mirrorOrder = expected;
+  };
+
+  const rebuildMirror = (): void => {
+    text.textContent = "";
+    textSlots = new RowSlots(grid.rows, sameMirrored);
+    mirrorRows = [];
+    mirrorSpans = [];
+    for (let y = 0; y < grid.rows; y++) {
+      const row = document.createElement("div");
+      row.className = "ghostty-row";
+      const span = document.createElement("span");
+      row.append(span);
+      text.append(row);
+      mirrorRows.push(row);
+      mirrorSpans.push(span);
+    }
+    mirrorOrder = [...mirrorRows];
+    mirror(Array.from({ length: grid.rows }, (_, y) => y));
+  };
+
+  /**
+   * encodes `runs` into the scratch of each pass and writes them to `slot`, from the top of the row: where the row is
+   * drawn is the slot's place. A background is as tall as the row it is drawn in (height -1, shaders.ts)
+   */
+  const writeRow = (target: PaneBuffers, slot: number, runs: readonly GhosttyRun[] | null, spans: ReturnType<typeof selectionSpans>, height: number, atlas: GlyphAtlas, dpr: number, baseline: number): void => {
+    const { rect, cells: selected } = spans;
+    const cols = target.cols;
+    scratch.under.reset(cols * PER_CELL.under * RECT_FLOATS);
+    scratch.glyphs.reset(cols * PER_CELL.glyphs * GLYPH_FLOATS);
+    scratch.over.reset(cols * PER_CELL.over * RECT_FLOATS);
+    const { under, glyphs, over } = scratch;
+    const style = currentStyle();
+    const colors = palette();
+    const left = (x: number): number => Math.round(x * grid.cellW * dpr);
+    const line = Math.max(1, Math.round(dpr));
+    // the selection under the row's text, one rectangle over its columns in the selection's colour, as the DOM selection
+    // layer draws it (layers.ts paintSelection); a selected cell leaves its own background out (cellPaint)
+    if (rect !== null && rect[1] > rect[0]) {
+      const [r, g, b, a] = rgba(style.theme?.selectionBackground ?? colors.foreground);
+      const x0 = left(rect[0]), x1 = left(Math.min(rect[1], cols));
+      if (x1 > x0) { under.push4(x0, 0, x1 - x0, -1); under.push4(r, g, b, a); }
+    }
+    for (const run of runs ?? []) {
+      let x = run.x;
+      for (const cell of run.cells) {
+        const cells = cell.wide ? 2 : 1;
+        const shown = shownCells(x, cells, cols);
+        if (shown === 0) break;
+        // a wide cell is selected by its first column alone, as a copy takes it
+        const inside = selected !== null && x >= selected[0] && x < selected[1];
+        const placeholder = isKittyPlaceholder(cell.text);
+        const paint = cellPaint(run, inside, style, colors);
+        const x0 = left(x), x1 = left(x + shown);
+        if (paint.background) {
+          const [r, g, b, a] = rgba(paint.background);
+          under.push4(x0, 0, x1 - x0, -1); under.push4(r, g, b, a);
+        }
+        const [r, g, b, a] = rgba(paint.fgAdjusted && keepsGlyphColor(cell.text) ? paint.ink(paint.original) : paint.ink(paint.foreground) ?? colors.foreground);
+        if (!placeholder && cell.text.trim() !== "") {
+          const glyph = atlas.glyph(cell.text, (run.flags & STYLE_BOLD) !== 0, (run.flags & STYLE_ITALIC) !== 0, cells);
+          // the slot is the font's own box, drawn on the row's baseline and clipped to its cells as the DOM rows clip it:
+          // ink past the cell's rounded edge would cross into the next
+          if (glyph) {
+            // a glyph is fitted to its cells as the DOM rows fit it (glyphBox): a Powerline separator is narrowed to its
+            // cell, an icon drawn smaller on the baseline, and a wide glyph centred in its two cells, grown and widened
+            // where its font draws it narrower than them; anything else, or a wide glyph wider than its cells, is clipped
+            const fit = cell.wide || mayBePrivateUse(cell.text) ? glyphBox(cell, glyph.natural / dpr, style.fontSize, grid.cellW) : null;
+            // the glyph's own advance, never past its slot (the packer's gutter is not cleared when it starts over)
+            const inked = Math.min(glyph.w, Math.ceil(glyph.natural));
+            let at = x0, width = Math.min(glyph.w, x1 - x0), source = width, sourceLeft = 0, scale = 1;
+            if (fit?.kind === "powerline") {
+              width = x1 - x0;
+              source = inked;
+            } else if (fit?.kind === "icon") {
+              scale = fit.fontSize / style.fontSize;
+              width = Math.min(Math.round(glyph.w * scale), x1 - x0);
+              source = Math.min(inked, Math.round(width / scale));
+            } else if (fit?.kind === "wide") {
+              const box = wideGlyph(glyph.natural, fit, left(x + 2) - x0, x1 - x0);
+              scale = fit.scale;
+              at = x0 + box.left;
+              width = box.width;
+              sourceLeft = box.sourceLeft;
+              source = Math.min(box.source, glyph.w - box.sourceLeft);
+            }
+            glyphs.push4(at, baseline - Math.round(atlas.baselinePx * scale), width, Math.round(glyph.h * scale));
+            glyphs.push4(glyph.x + sourceLeft, glyph.y, source, glyph.h);
+            glyphs.push4(r, g, b, a);
+            glyphs.push1(isColourGlyph(cell.text) ? 1 : 0);
+          }
+        }
+        if (!placeholder) {
+          for (const kind of cellLines(run.flags, (run as DrawnRun).predicted === true)) {
+            const y = kind === "strike" ? Math.round(height / 2) : Math.min(height - line, baseline + (kind === "predicted" ? PREDICTED_OFFSET : 1) * line);
+            over.push4(x0, y, x1 - x0, line);
+            over.push4(r, g, b, kind === "predicted" ? a * PREDICTED_ALPHA : a);
+          }
+        }
+        x += cells;
+      }
+    }
+    for (const pass of PASSES) host.writeRow(target, pass, slot, scratch[pass].data);
+    host.counts.encoded++;
+  };
+
+  /** whether the rows on the GPU were written with the atlas generation and the scale in use now */
+  const fresh = (): boolean => host.atlas !== null && written.epoch === host.atlas.epoch && written.dpr === dprNow();
+
+  /** draws the pane on the backdrop: alone in its box, or composed with every pane when any of them moved */
+  const render = (): void => {
+    if (prepare()) host.show(backdropPane);
+  };
+
+  /**
+   * brings the rows on the GPU up to date (the changed ones, or all of them when the atlas or the scale moved since they
+   * were written); false when there is nothing to draw
+   */
+  const prepare = (): boolean => {
+    const atlas = host.atlas;
+    if (!atlas || grid.cols === 0 || grid.rows === 0) return false;
+    const dpr = dprNow();
+    const style = currentStyle();
+    atlas.use({ family: style.fontFamily, size: style.fontSize * dpr });
+    if (!host.current(pane, grid.rows, grid.cols)) {
+      pane = host.paneBuffers(grid.rows, grid.cols, pane);
+      gpuSlots = new RowSlots<RowContent>(grid.rows, sameContent);
+      forgetGpu();
+      if (!pane) return false;
+    }
+    // the slots hold glyph places of the atlas generation, and pixel boxes of the scale, they were written with: the
+    // atlas is the page's, so another pane (a font of its own, a full atlas) can have started it over since
+    if (written.epoch !== atlas.epoch || written.dpr !== dpr) forgetGpu();
+    // a frame samples one generation of the atlas: when it filled while rows were written, every row is written again
+    // from an empty atlas, and a frame that fills an empty atlas cannot be drawn this way
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const epoch = atlas.epoch;
+      writeChanged(pane, atlas, dpr);
+      if (atlas.epoch === epoch) {
+        written.epoch = epoch;
+        written.dpr = dpr;
+        host.placeRows(pane, placed(dpr));
+        return true;
+      }
+      // rows encoded across the reset hold slots of both generations: none of them is kept, and the retry starts empty
+      forgetGpu();
+      atlas.clear();
+    }
+    // its glyphs do not fit even an empty atlas: this pane draws with DOM, the others keep the backdrop
+    leave("atlas-full");
+    return false;
+  };
+
+  const rowTop = (y: number, dpr: number): number => Math.round((y + 1) * grid.cellH * dpr);
+
+  /** each slot's top and height on the canvas: a grid row's where the row is now, the row over the first's above it */
+  const placed = (dpr: number): Float32Array => {
+    if (places.length !== (grid.rows + 1) * 2) places = new Float32Array((grid.rows + 1) * 2);
+    for (let y = 0; y < grid.rows; y++) {
+      const slot = gpuSlots.slotOf(y), top = rowTop(y, dpr);
+      places[slot * 2] = top;
+      places[slot * 2 + 1] = rowTop(y + 1, dpr) - top;
+    }
+    // the row over the first is drawn only while the view sits between rows; else it is placed off the canvas
+    const edge = rowTop(0, dpr);
+    places[grid.rows * 2] = showEdge ? 0 : -2 * edge;
+    places[grid.rows * 2 + 1] = edge;
+    return places;
+  };
+
+  /** writes the rows whose content (with their selection) is in no slot yet; rows that only moved keep their slot */
+  const changedRows: number[] = [];
+  const writeChanged = (target: PaneBuffers, atlas: GlyphAtlas, dpr: number): void => {
+    const height = Math.round(grid.cellH * dpr);
+    // the row's baseline as its line box puts it: the font's line box centred in the cell's height
+    const baseline = Math.round((grid.cellH * dpr - atlas.glyphHeight) / 2) + atlas.baselinePx;
+    // the row over the first shows its strip of the selection too while the view sits between rows (paintSelection)
+    const edgeFrom = showEdge ? selFrom(-1) : -1, edgeTo = showEdge ? selTo(-1) : -1;
+    if (!edgeWritten || edgeWritten.runs !== edgeRuns || edgeWritten.from !== edgeFrom || edgeWritten.to !== edgeTo || edgeWritten.epoch !== atlas.epoch || edgeWritten.pane !== target) {
+      writeRow(target, grid.rows, edgeRuns, selectionSpans(-1, showEdge ? lastSelection(-1) : null), height, atlas, dpr, baseline);
+      edgeWritten = { runs: edgeRuns, from: edgeFrom, to: edgeTo, epoch: atlas.epoch, pane: target };
+    }
+    changedRows.length = 0;
+    for (let y = 0; y < grid.rows; y++) {
+      const selected = lastSelection(y), runs = rowRuns[y] ?? null, from = selected?.[0] ?? -1, to = selected?.[1] ?? -1, was = seen[y];
+      if (was && was.runs === runs && was.from === from && was.to === to) continue;
+      seen[y] = { runs, from, to, hash: mixNumber(mixNumber(rowHashes[y] ?? 0, from), to) | 0 };
+      changedRows.push(y);
+    }
+    for (const [y, slot] of gpuSlots.assign(changedRows, (row) => seen[row]!.hash, (row) => seen[row]!)) writeRow(target, slot, rowRuns[y] ?? null, selectionSpans(y, lastSelection(y)), height, atlas, dpr, baseline);
+  };
+
+  const stopRepaint = host.onRepaint(() => { forgetGpu(); render(); });
+  // a resized backdrop is empty: every pane draws again, where it is now
+
+  return {
+    kind: "webgl2",
+    element: text,
+    fit(next) {
+      grid = next;
+      rowRuns.length = Math.min(rowRuns.length, grid.rows);
+      rowHashes.length = rowRuns.length;
+      textHashes.length = rowRuns.length;
+      // the cells' size moved every instance: nothing on the GPU holds
+      forgetGpu();
+      place.invalidate();
+      rebuildMirror();
+      render();
+    },
+    restyle() {
+      forgetGpu();
+      render();
+    },
+    paint(frame, selection, onRow) {
+      lastSelection = selection;
+      const dirty: number[] = [];
+      const changed = frame((y, runs) => {
+        if (y < 0 || y >= grid.rows) return;
+        setRow(y, runs);
+        dirty.push(y);
+        onRow(y, runs);
+      });
+      mirror(dirty);
+      if (dirty.length > 0) render();
+      return { changed, dirty };
+    },
+    repaint(row, selection, dirty) {
+      lastSelection = selection;
+      const given: number[] = [];
+      for (let y = 0; y < grid.rows; y++) {
+        if (dirty.has(y)) continue;
+        const runs = row(y);
+        if (!runs) continue;
+        setRow(y, runs);
+        given.push(y);
+      }
+      mirror(given);
+      if (given.length > 0) render();
+      return given.length > 0;
+    },
+    redrawRows(ys, row, selection) {
+      lastSelection = selection;
+      const given: number[] = [];
+      for (const y of ys) {
+        if (y < 0 || y >= grid.rows) continue;
+        setRow(y, row(y));
+        given.push(y);
+      }
+      mirror(given);
+      if (given.length > 0) render();
+      return given.length > 0;
+    },
+    reselect(selection) {
+      lastSelection = selection;
+      // against the selection each row was last written with: a frame with no output has already taken the new one
+      if (rowRuns.some((runs, y) => runs && (seen[y]?.from !== selFrom(y) || seen[y]?.to !== selTo(y)))) render();
+    },
+    paintAbove(pixels, above) {
+      if (above !== undefined) edgeRuns = above;
+      const show = pixels > 0 && edgeRuns !== null;
+      // the backdrop is not moved with the pane's layer parts: the view's offset is drawn into the picture
+      if (show || showEdge || pixels !== shift) {
+        showEdge = show;
+        shift = pixels;
+        render();
+      }
+    },
+    dispose() {
+      gone = true;
+      stopRepaint();
+      // the backdrop composes the panes left: nothing of this one stays on it
+      forgetPane();
+      place.dispose();
+      host.freePane(pane);
+      pane = null;
+      text.classList.remove("is-mirror");
+      // the frame stays see-through while another layer in it still draws on the backdrop
+      if (!frame?.querySelector(".ghostty-text.is-mirror")) frame?.removeAttribute("data-backdrop-pane");
+    },
+  };
+}

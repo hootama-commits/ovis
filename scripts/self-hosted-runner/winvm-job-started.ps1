@@ -57,6 +57,26 @@ try {
     if ($head -ne $repository) {
         Deny $(if ($head) { "its code comes from $head" } else { 'its code comes from an unknown repository' })
     }
+    # A merge queue group holds every pull request queued ahead of its own: its head commit must be one the Linux pool's
+    # launcher on the maintainer's PC listed (run.sh queue_heads_loop) in the last 90 s as made of this repository's pull
+    # requests alone; winvm-runner.sh copies that list here while the runner listens. Waited for up to 60 s, then refused.
+    if ($eventName -eq 'merge_group') {
+        $sha = $payload.merge_group.head_sha
+        if (-not ($sha -is [string]) -or $sha -cnotmatch '\A[0-9a-f]{40}([0-9a-f]{24})?\z') { Deny 'its merge queue group names no head commit' }
+        $list = Join-Path $PSScriptRoot 'queue-heads'
+        $deadline = (Get-Date).AddSeconds(60)
+        while ($true) {
+            $lines = @(if (Test-Path -LiteralPath $list -PathType Leaf) { Get-Content -LiteralPath $list })
+            $when = [long]0
+            if ($lines.Count -ge 2 -and [long]::TryParse($lines[0], [ref]$when) `
+                    -and [Math]::Abs([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $when) -le 90 `
+                    -and @($lines | Select-Object -Skip 1) -ccontains $sha) { break }
+            if ((Get-Date) -ge $deadline) {
+                Deny "its merge queue group $sha is not one the launcher listed in the last 90 s as holding this repository's pull requests alone"
+            }
+            Start-Sleep -Seconds 2
+        }
+    }
 } catch {
     Deny "the guard failed: $_"
 }

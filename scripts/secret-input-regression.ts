@@ -1,13 +1,13 @@
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, type Browser } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { paneRead, paneSendText, workspaceCreate, workspaceClose } from "../server/herdr/client.ts";
+import { createServer } from "../apps/host/index.ts";
+import { paneRead, paneSendText, workspaceCreate, workspaceClose } from "../apps/host/herdr/client.ts";
 import { chromePath } from "./chrome-path.ts";
 import { openLens } from "./header-lens.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
 /** Only owned no-echo fixtures; assert delivery without storing the entered value. */
 export async function checkSecretInput(browser: Browser, origin: string): Promise<void> {
@@ -311,9 +311,11 @@ process.stdin.on("data", chunk => {
 }
 
 if (import.meta.main) {
+  await ensureBuiltClient("secret-input-regression");
+  await import("./test-herdr.ts");
   const root = mkdtempSync(join(tmpdir(), "herdr-secret-browser-"));
-  const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: root });
+  const server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: root });
   const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
   try { await checkSecretInput(browser, `http://127.0.0.1:${server.port}`); }
-  finally { await browser.close(); server.stop(); rmSync(root, { recursive: true, force: true }); }
+  finally { await browser.close(); await server.stop(); rmSync(root, { recursive: true, force: true }); }
 }

@@ -1,14 +1,18 @@
 import { readFileSync } from "node:fs";
+import { posix } from "node:path";
 import ts from "typescript-api";
 import { processFile, registryFile, variant, type Mutation } from "./mutants.ts";
-import * as connections from "../../../server/core/connections.ts";
-import * as flow from "../../../server/output-window.ts";
-import * as compression from "../../../server/output-zstd.ts";
-import * as negotiation from "../../../shared/terminal-zstd.ts";
-import * as output from "../../../server/attach-output.ts";
-import * as core from "../../../server/herdr-core/attach-session.ts";
-import * as receipts from "../../../shared/receipt-resume.ts";
-import type { createTerminalRegistry } from "../../../server/core/terminals.ts";
+import * as connections from "../../../apps/host/core/connections.ts";
+import * as flow from "../../../apps/host/terminal/output-window.ts";
+import * as compression from "../../../apps/host/terminal/output-zstd.ts";
+import * as negotiation from "../../../packages/protocol/terminal-zstd.ts";
+import * as output from "../../../apps/host/terminal/attach-output.ts";
+import * as core from "../../../apps/host/herdr-core/attach-session.ts";
+import * as receipts from "../../../packages/protocol/receipt-resume.ts";
+import * as ledger from "../../../apps/host/terminal/input-ledger.ts";
+import * as channel from "../../../apps/host/herdr/channel.ts";
+import * as leases from "../../../apps/host/terminal/typing-lease.ts";
+import type { createTerminalRegistry } from "../../../apps/host/core/terminals.ts";
 
 /** The only clock seen by the three loaded modules. Equal deadlines follow registration order. */
 export class Clock {
@@ -35,7 +39,7 @@ export class Clock {
 /** Compile the checkout, not a model. Only the named imports can resolve; never fall back to
  * requiring a real host or runtime. No process-wide mock or timer patch survives a schedule. */
 export function compile(mutation?: Mutation) {
-  const files = ["server/core/attach-batch.ts", processFile, registryFile];
+  const files = ["apps/host/core/attach-batch.ts", processFile, registryFile];
   const compiled = files.map(file => {
     const text = readFileSync(new URL(`../../../${file}`, import.meta.url), "utf8");
     const js = ts.transpileModule(variant(file, text, mutation), {
@@ -44,30 +48,35 @@ export function compile(mutation?: Mutation) {
     return new Function("require", "exports", "setTimeout", "clearTimeout", "Date", "Bun", "console", `${js}\n//# sourceURL=attach-check/${file}`);
   });
   return (clock: Clock, edges: Record<string, object>) => {
+    // by repository path: what each loaded module's specifier names from its own folder
     const imports: Record<string, object> = {
-      "./connections.ts": connections, "../output-window.ts": flow, "../attach-output.ts": output,
-      "../output-zstd.ts": compression, "../../shared/terminal-zstd.ts": negotiation,
-      "../herdr-core/attach-session.ts": core, "../../shared/receipt-resume.ts": receipts,
-      "../input-guard.ts": {}, "../mirror.ts": {}, "../windows-control.ts": {},
-      "../conversation-monitor.ts": { ConversationMonitor: class { unwatch() {} } },
+      "apps/host/core/connections.ts": connections, "apps/host/terminal/output-window.ts": flow, "apps/host/terminal/attach-output.ts": output,
+      "apps/host/terminal/output-zstd.ts": compression, "packages/protocol/terminal-zstd.ts": negotiation,
+      "apps/host/herdr-core/attach-session.ts": core, "packages/protocol/receipt-resume.ts": receipts,
+      // a ledger of its own per schedule: the stamps a schedule's frames carry never depend on the one before
+      "apps/host/terminal/input-ledger.ts": { ...ledger, inputLedger: new ledger.InputLedger() },
+      "apps/host/herdr/channel.ts": channel,
+      "apps/host/terminal/typing-lease.ts": { ...leases, typingLeases: new leases.TypingLeases() },
+      "apps/host/terminal/input-guard.ts": {}, "apps/host/terminal/mirror.ts": {}, "apps/host/terminal/windows-control.ts": {},
+      "apps/host/panes/conversation-monitor.ts": { ConversationMonitor: class { unwatch() {} } },
       ...edges,
     };
-    const requireEdge = (key: string) => {
+    const requireFrom = (file: string) => (specifier: string) => {
+      const key = posix.join(posix.dirname(file), specifier);
       if (!Object.hasOwn(imports, key)) throw new Error(`unexpected terminal dependency: ${key}`);
       return imports[key];
     };
-    const modules = ["./attach-batch.ts", "./terminal-process.ts", "./terminals.ts"];
     for (const [i, fn] of compiled.entries()) {
       const exports = {};
-      fn(requireEdge, exports, clock.set, clock.clear, { now: () => clock.now },
+      fn(requireFrom(files[i]!), exports, clock.set, clock.clear, { now: () => clock.now },
         { which: () => "/fixture/terminal", stripANSI: Bun.stripANSI }, {
           error(message: string) {
             if (message !== "terminal attach for pane p failed to start: fixture spawn failure") throw new Error(message);
           },
         });
-      imports[modules[i]!] = exports;
+      imports[files[i]!] = exports;
     }
-    const loaded = imports["./terminals.ts"];
+    const loaded = imports[registryFile];
     if (!loaded || !("createTerminalRegistry" in loaded) || typeof loaded.createTerminalRegistry !== "function")
       throw new Error("terminal registry export missing");
     return loaded.createTerminalRegistry as typeof createTerminalRegistry;

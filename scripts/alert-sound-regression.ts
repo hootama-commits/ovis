@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { errors as browserErrors, type Browser, type Page } from "playwright-core";
-import { herdrRpc, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import { herdrRpc, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { ensureEvidenceDir, saveEvidence, withBrowserPage } from "./browser-page.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 import { openSettingsPage } from "./settings-page.ts";
@@ -234,7 +234,7 @@ export async function checkAlertSound(browser: Browser, origin: string): Promise
       await report(thirdPane, "blocked");
       await Promise.all(tabs.map((tab) => seen(thirdPane, "blocked", tab)));
       await Promise.any(tabs.map((tab, index) => tab.waitForFunction((count) =>
-        (window as unknown as { chimes: number[] }).chimes.length > count, bothBefore[index], { timeout: 5_000 })));
+        (window as unknown as { chimes: number[] }).chimes.length > count, bothBefore[index]!, { timeout: 5_000 })));
       await noSecondChime(bothBefore);
       const delta = (await heard()) - bothBefore.reduce((sum, count) => sum + count, 0);
       console.log(`two-tab shared alert: ${delta / 2} chimes (${delta} notes)`);
@@ -247,7 +247,7 @@ export async function checkAlertSound(browser: Browser, origin: string): Promise
       assert.equal(await page.evaluate(() => document.visibilityState), "visible");
       await report(otherPane, "blocked");
       await Promise.all(tabs.map((tab) => seen(otherPane, "blocked", tab)));
-      await second.waitForFunction((count) => (window as unknown as { chimes: number[] }).chimes.length >= count + 2, frontBefore[1]);
+      await second.waitForFunction((count) => (window as unknown as { chimes: number[] }).chimes.length >= count + 2, frontBefore[1]!);
       await noSecondChime(frontBefore);
       assert.deepEqual(await counts(), [frontBefore[0], frontBefore[1]! + 2], "tab B tells a question in front of tab A");
       console.log("PASS the other tab tells a question in front of the first tab");
@@ -260,7 +260,7 @@ export async function checkAlertSound(browser: Browser, origin: string): Promise
       await report(thirdPane, "blocked");
       await Promise.all(tabs.map((tab) => seen(thirdPane, "blocked", tab)));
       await Promise.any(tabs.map((tab, index) => tab.waitForFunction((count) =>
-        (window as unknown as { chimes: number[] }).chimes.length > count, slowBefore[index], { timeout: 5_000 })));
+        (window as unknown as { chimes: number[] }).chimes.length > count, slowBefore[index]!, { timeout: 5_000 })));
       await noSecondChime(slowBefore);
       assert.equal((await heard()) - slowBefore.reduce((sum, count) => sum + count, 0), 2, "one chime when the winner confirms late");
       console.log("PASS a winner that confirms late is not chimed over by the other tab");

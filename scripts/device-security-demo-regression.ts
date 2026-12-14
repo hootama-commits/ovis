@@ -4,9 +4,9 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { BrowserContext, Locator, Page } from "playwright-core";
 import { withDemoBrowser } from "./demo-browser.ts";
-import { KO } from "../src/lib/i18n.ko.ts";
+import { KO } from "../apps/web/src/lib/i18n.ko.ts";
 
-// The demo pairs no real device and holds no credential; `?demo_devices=` picks its states (site/demo/transport.ts).
+// The demo pairs no real device and holds no credential; `?demo_devices=` picks its states (apps/web/site/demo/pcRoutes.ts).
 // All files and HTTP traffic stay in this disposable, loopback-only app; no herdr session is opened.
 const evidence = process.env.UI_EVIDENCE_DIR || "";
 const NOTICE = '[data-testid="device-paired-notice"]';
@@ -142,7 +142,7 @@ async function dialogAnimations(page: Page): Promise<string[]> {
 /**
  * Every running animation of a dialog's scrim and surface held at `share` of its duration: 0 is its
  * first frame, 1 its last. Returns the surface's top edge then, read from the animation's own target,
- * which for a closed sheet's drop sits in a closed shadow root no query reaches (src/lib/sheets.ts).
+ * which for a closed sheet's drop sits in a closed shadow root no query reaches (apps/web/src/lib/sheets.ts).
  */
 async function holdAt(page: Page, share: number): Promise<number> {
   return page.evaluate((share) => {
@@ -164,7 +164,7 @@ async function holdAt(page: Page, share: number): Promise<number> {
 /**
  * Holds the next dialog animation at its first moment, whatever the host's load: each one that
  * starts on a dialog's scrim or surface is paused as the node it runs on is put in, and the closed
- * sheet's fallback removal (src/lib/sheets.ts LEAVE_MS, 600 ms) is not scheduled, so its drop stays
+ * sheet's fallback removal (apps/web/src/lib/sheets.ts LEAVE_MS, 600 ms) is not scheduled, so its drop stays
  * until it has played out. `disarm` undoes both; `release` also lets the held animations run on.
  */
 async function arm(page: Page): Promise<void> {
@@ -667,7 +667,7 @@ await withDemoBrowser({ tempPrefix: "herdr-device-security-demo-" }, async ({ ne
       }
 
       {
-        // no device paired here, two the PC's account let in, this one among them (site/demo/transport.ts `demo_devices=account`);
+        // no device paired here, two the PC's account let in, this one among them (apps/web/site/demo/pcRoutes.ts `demo_devices=account`);
         // the relay is on, so a phone's own row also carries Use the relay
         const { page, errors } = await open(context, server.port, "&demo_devices=account&demo_relay=on");
         errorsOf.push(errors);
@@ -745,7 +745,7 @@ await withDemoBrowser({ tempPrefix: "herdr-device-security-demo-" }, async ({ ne
       }
 
       {
-        // the fictional phone waits until it is let go (site/demo/transport.ts `demo_pairing=held`), so the
+        // the fictional phone waits until it is let go (apps/web/site/demo/pcRoutes.ts `demo_pairing=held`), so the
         // code is seen before its enrollment takes it away
         const { page, errors } = await open(context, server.port, "&demo_pairing=held");
         errorsOf.push(errors);

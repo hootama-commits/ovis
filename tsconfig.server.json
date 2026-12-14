@@ -1,0 +1,58 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "exactOptionalPropertyTypes": true,
+    "lib": [
+      "ES2022"
+    ],
+    "types": [
+      "bun"
+    ],
+    "composite": true,
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": ".",
+    "outDir": ".tsbuild/host",
+    "tsBuildInfoFile": ".tsbuild/host.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "./packages/crypto/vendor/paseo-e2ee"
+    },
+    {
+      "path": "./packages/hc/tsconfig.bun.json"
+    },
+    {
+      "path": "./packages/fap-link/tsconfig.bun.json"
+    },
+    {
+      "path": "./packages/crypto/tsconfig.bun.json"
+    },
+    {
+      "path": "./packages/protocol/tsconfig.bun.json"
+    },
+    {
+      "path": "./packages/mux/tsconfig.bun.json"
+    }
+  ],
+  "include": [
+    "apps/host"
+  ],
+  "exclude": [
+    "apps/host/**/*.test.ts",
+    "apps/host/**/*.fixture.ts",
+    "apps/host/**/*.fake.ts",
+    "apps/host/**/*test-helpers.ts"
+  ],
+  "files": [
+    "package.json",
+    "scripts/install-launcher.ts",
+    "scripts/pty-sidecar.ts",
+    "scripts/release-asset.ts",
+    "scripts/release-assets.ts",
+    "scripts/server-install.ts",
+    "scripts/server-manifest.ts",
+    "scripts/server-release-files.ts"
+  ]
+}

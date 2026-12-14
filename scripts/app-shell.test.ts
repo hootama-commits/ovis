@@ -3,14 +3,14 @@ import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { packShell, SHELL_ASSETS } from "../app/scripts/bundled-shell.ts";
-import { appHome, appOrigin, writeNativeOrigin } from "../app/scripts/hosted-origin.ts";
-import { pretendardCss } from "../app/scripts/pretendard.ts";
-// @ts-expect-error app/web is plain JavaScript the app carries as is, without types
-import { APP_HOME, APP_ORIGIN, homeHost, knownLogins, listedProviders, loopbackHost, openFailure, parseAddress, relayLink, sshDetails, sshOrAddress, savedPcLabel, tabPcs, tailnetHost } from "../app/web/shell.js";
-import { exportPublicKey, generateKeyPair } from "../shared/relay-e2ee.ts";
+import { packShell, SHELL_ASSETS } from "../apps/mobile/scripts/bundled-shell.ts";
+import { appHome, appOrigin, writeNativeOrigin } from "../apps/mobile/scripts/hosted-origin.ts";
+import { pretendardCss } from "../apps/mobile/scripts/pretendard.ts";
+// @ts-expect-error apps/mobile/web is plain JavaScript the app carries as is, without types
+import { APP_HOME, APP_ORIGIN, homeHost, knownLogins, listedProviders, loopbackHost, openFailure, parseAddress, relayLink, sshDetails, sshOrAddress, savedPcLabel, tabPcs, tailnetHost } from "../apps/mobile/web/shell.js";
+import { exportPublicKey, generateKeyPair } from "../packages/mux/relay-e2ee.ts";
 import { SHELL_META, shellHeaders, shellPolicies } from "./shell-build.ts";
-import { encodeOffer } from "../shared/relay-offer.ts";
+import { encodeOffer } from "../packages/mux/relay-offer.ts";
 
 const SERVER_ID = "0123456789abcdef0123456789abcdef";
 const offer = { v: 1 as const, server_id: SERVER_ID, server_public_key: exportPublicKey(generateKeyPair().publicKey), relay: "wss://relay.ovis.sh", code: "123456", name: "Studio PC" };
@@ -30,7 +30,7 @@ describe("the sign-in buttons", () => {
 
 /** one of index.html's two layouts (connect.js takes the one the build's first screen asks for): its template's markup */
 function layout(name: "tabs" | "column"): string {
-  const html = readFileSync(join(import.meta.dir, "../app/web/index.html"), "utf8");
+  const html = readFileSync(join(import.meta.dir, "../apps/mobile/web/index.html"), "utf8");
   const start = html.indexOf(`<template id="${name}">`);
   expect(start).toBeGreaterThan(-1);
   return html.slice(start, html.indexOf("</template>", start));
@@ -128,14 +128,14 @@ describe("the hosted page's typeface on the app's own pages", () => {
   });
 
   it("is linked by the connect page, which carries the stack's first family", () => {
-    expect(readFileSync(join(import.meta.dir, "../app/web/index.html"), "utf8")).toContain('<link rel="stylesheet" href="pretendard.css">');
-    expect(readFileSync(join(import.meta.dir, "../app/web/shell.css"), "utf8")).toContain('--font-ui: "Pretendard Variable"');
+    expect(readFileSync(join(import.meta.dir, "../apps/mobile/web/index.html"), "utf8")).toContain('<link rel="stylesheet" href="pretendard.css">');
+    expect(readFileSync(join(import.meta.dir, "../apps/mobile/web/shell.css"), "utf8")).toContain('--font-ui: "Pretendard Variable"');
   });
 });
 
 describe("the app's own words", () => {
-  const app = join(import.meta.dir, "../app");
-  /** every text file under app/ that a person reads or that the stores show, the build's own output left out */
+  const app = join(import.meta.dir, "../apps/mobile");
+  /** every text file under apps/mobile/ that a person reads or that the stores show, the build's own output left out */
   const texts = ["web/*.html", "web/*.js", "store/*.md", "ios/App/App/Info.plist", "ios/App/App/*.lproj/*.strings", "android/app/src/main/res/values*/*.xml"]
     .flatMap((pattern) => [...new Bun.Glob(pattern).scanSync({ cwd: app })]);
 
@@ -321,7 +321,7 @@ describe("why an address did not open", () => {
   });
 
   it("has error.html's own copy of homeHost agree with shell.js", () => {
-    const page = readFileSync(join(import.meta.dir, "../app/web/error.html"), "utf8");
+    const page = readFileSync(join(import.meta.dir, "../apps/mobile/web/error.html"), "utf8");
     const source = page.match(/function homeHost\(hostname\) \{[\s\S]*?\n {4}\}\n/)?.[0];
     expect(source).toBeDefined();
     const pageHomeHost = new Function(`${source}; return homeHost;`)() as (hostname: string) => boolean;
@@ -340,7 +340,7 @@ describe("why an address did not open", () => {
   it("keeps the loading spinner the native apps wait on in index.html's root", () => {
     // MainActivity (PAGE_SCRIPT) lifts its cover once #root no longer holds .boot: a page whose
     // root starts without it would lift the cover before the client is up
-    const page = readFileSync(join(import.meta.dir, "../index.html"), "utf8");
+    const page = readFileSync(join(import.meta.dir, "../apps/web/index.html"), "utf8");
     expect(page).toMatch(/<div id="root">\s*<div class="boot"/);
   });
 
@@ -434,7 +434,7 @@ describe("an SSH PC under Manage", () => {
 });
 
 describe("the hosted origin a build gives the native apps", () => {
-  const app = join(import.meta.dir, "../app");
+  const app = join(import.meta.dir, "../apps/mobile");
   const preview = "https://relay-0510.ovis-app.pages.dev";
 
   it("takes OVIS_APP_URL only as an https origin with no path", () => {
@@ -486,7 +486,7 @@ describe("the hosted origin a build gives the native apps", () => {
     }
   });
 
-  /** A carried shell as packShell leaves it in app/bundled-shell, whole. */
+  /** A carried shell as packShell leaves it in apps/mobile/bundled-shell, whole. */
   const carryShell = (carried: string, provenance: Record<string, unknown> = { source: "checkout" }) => {
     mkdirSync(join(carried, "shell/assets"), { recursive: true });
     writeFileSync(join(carried, "shell/index.html"), '<!doctype html><html><head><meta name="ovis-shell" content="relay" />\n<script type="module" src="/assets/index-0123456789.js"></script>\n<link rel="stylesheet" href="/assets/index-abcdefghij.css"></head></html>');
@@ -661,7 +661,7 @@ describe("the hosted origin a build gives the native apps", () => {
       carryShell(join(dir, "bundled-shell"));
       mkdirSync(join(dir, "App.app"));
       expect(carry("bundled").status).toBe(0);
-      // the names ShellRoute.pageFile and renderFile read (app/ios/OvisHomeCore/Sources/OvisHomeCore/Shell.swift)
+      // the names ShellRoute.pageFile and renderFile read (apps/mobile/ios/OvisHomeCore/Sources/OvisHomeCore/Shell.swift)
       const route = readFileSync(join(app, "ios/OvisHomeCore/Sources/OvisHomeCore/Shell.swift"), "utf8");
       expect(route).toContain('public static let documentExtension = "shellpage"');
       expect(readFileSync(inApp("shell/index.shellpage"), "utf8")).toContain('<meta name="ovis-shell"');

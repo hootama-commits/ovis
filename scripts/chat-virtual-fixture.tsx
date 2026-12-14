@@ -1,10 +1,10 @@
-import "../src/styles.css";
+import "../apps/web/src/styles.css";
 import { Profiler, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { ChatView } from "../src/components/ChatView.tsx";
-import { MachineContext } from "../src/lib/machineContext.tsx";
-import { SettingsProvider } from "../src/lib/settings.ts";
-import { OpenFileContext } from "../src/lib/filePaths.ts";
+import { ChatView } from "../apps/web/src/components/ChatView.tsx";
+import { MachineContext } from "../apps/web/src/lib/machineContext.tsx";
+import { SettingsProvider } from "../apps/web/src/lib/settings.ts";
+import { OpenFileContext } from "../apps/web/src/lib/filePaths.ts";
 
 declare global {
   interface Window {

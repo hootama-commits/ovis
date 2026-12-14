@@ -1,8 +1,8 @@
 /**
  * Targeted AST pin for `.claude/skills/verify-turn-gate`: hashes only the covered turn-gate
- * declarations in `server/pending-input.ts`, `server/codex-steering.ts`, `server/completion.ts`
- * and `server/core/input.ts` plus the call sites and control-flow guards in
- * `server/core/{pending,status,server-core}.ts` and `server/collector.ts` that read or mutate the
+ * declarations in `apps/host/panes/pending-input.ts`, `apps/host/agents/codex/codex-steering.ts`, `apps/host/panes/completion.ts`
+ * and `apps/host/core/input.ts` plus the call sites and control-flow guards in
+ * `apps/host/core/{pending,pending-dispatch,pending-frames,status,status-collector,server-core,session-manager,agent-controller}.ts` and `apps/host/herdr-host/collector.ts` that read or mutate the
  * turn gate, with comments stripped. Unrelated edits in those shared files leave the pin unchanged,
  * while an unverified turn-gate change fails `scripts/verify-turn-gate.test.ts` in `check fast`.
  */
@@ -17,7 +17,7 @@ const PENDING_INPUT_MEMBERS = new Set([
   "resend", "expireResends", "holdQueued", "finish", "enqueue", "next", "claim", "committing",
   "typedAtOnce", "settle", "confirmRecorded", "discard", "mark", "current", "status", "baseline",
   "observe", "read", "waiting", "forget", "apply", "hold", "holdItem", "rehold", "holdPane",
-  "move", "close", "expire", "blocksQueue", "awaitTurn", "turnOver", "finished",
+  "move", "replaced", "close", "expire", "blocksQueue", "awaitTurn", "turnOver", "finished",
 ]);
 
 const PENDING_INPUT_VARS = new Set(["ready", "PENDING_START_TIMEOUT_MS"]);
@@ -31,13 +31,18 @@ const COMPLETION_MEMBERS = new Set([
 ]);
 
 const CALLER_FILES = [
-  "server/core/pending.ts",
-  "server/core/status.ts",
-  "server/core/server-core.ts",
-  "server/collector.ts",
+  "apps/host/core/pending.ts",
+  "apps/host/core/pending-dispatch.ts",
+  "apps/host/core/pending-frames.ts",
+  "apps/host/core/status.ts",
+  "apps/host/core/status-collector.ts",
+  "apps/host/core/server-core.ts",
+  "apps/host/core/session-manager.ts",
+  "apps/host/core/agent-controller.ts",
+  "apps/host/herdr-host/collector.ts",
 ] as const;
 
-const GATE_CALL_PATTERN = /\bpending\.(?:status|observe|baseline|mark|current|waiting|next|claim|committing|typedAtOnce|settle|confirmRecorded|discard|enqueue|hold|holdQueued|holdItem|rehold|holdPane|move|forget|expire|resend|close|awaitTurn|turnOver)\b|\b(?:committing|behindCodexTurn|interruptCodexSteering|pendingContext|holdPending|holdPendingPane|movePendingPane|drainPending|deliverySnapshot|clientSnapshot|reconcileCodexDeliveries|steerMark|enterMark)\b|\bhandlers\.onBaseline\b|\bonBaseline\b|\bdeps\.snapshot\b/;
+const GATE_CALL_PATTERN = /\bpending\.(?:status|observe|baseline|mark|current|waiting|next|claim|committing|typedAtOnce|settle|confirmRecorded|discard|enqueue|hold|holdQueued|holdItem|rehold|holdPane|move|forget|expire|resend|close|awaitTurn|turnOver)\b|\b(?:committing|behindCodexTurn|createPendingTextDispatch|createPendingFrames|interruptCodexSteering|pendingContext|holdPending|holdPendingPane|movePendingPane|drainPending|deliverySnapshot|clientSnapshot|reconcileCodexDeliveries|steerMark|enterMark)\b|\bhandlers\.onBaseline\b|\bonBaseline\b|\bdeps\.snapshot\b|\bgate\.(?:status|baseline|drain)\b|\bstatusCollectorArgs\b/;
 
 const printer = ts.createPrinter({ removeComments: true, newLine: ts.NewLineKind.LineFeed });
 
@@ -87,6 +92,36 @@ function isLogicalOperator(kind: ts.SyntaxKind): boolean {
     || kind === ts.SyntaxKind.QuestionQuestionToken;
 }
 
+/** The factories that hand a split-out part of createPendingDelivery its functions: what each returns is pinned whole,
+ * so a wrapper returned in place of the part, passing other arguments, trips the pin, as does a write to it before. */
+const PIN_FACTORY_RETURNS: ReadonlySet<string> = new Set(["createPendingTextDispatch", "createPendingFrames"]);
+
+/** What `node` returns, when it is a return statement of one of those factories' own bodies (not of a function inside). */
+function factoryReturn(node: ts.Node): ts.Expression | undefined {
+  if (!ts.isReturnStatement(node) || !node.expression) return undefined;
+  let up: ts.Node | undefined = node.parent;
+  while (up && !ts.isFunctionLike(up)) up = up.parent;
+  return up && ts.isFunctionDeclaration(up) && up.name && PIN_FACTORY_RETURNS.has(up.name.text) ? node.expression : undefined;
+}
+
+/** Whether `node` writes to what one of those factories returns by name (`pendingFrames.submit = …`, `delete
+ * pendingFrames.submit`, `Object.assign(pendingFrames, …)`), anywhere inside the factory: the return alone would not
+ * show a handler replaced before it. */
+function factoryWrite(node: ts.Node): boolean {
+  let factory: ts.Node | undefined = node.parent;
+  while (factory && !(ts.isFunctionDeclaration(factory) && factory.name && PIN_FACTORY_RETURNS.has(factory.name.text))) factory = factory.parent;
+  const returned = factory && ts.isFunctionDeclaration(factory) ? factory.body?.statements.find(ts.isReturnStatement)?.expression : undefined;
+  if (!returned || !ts.isIdentifier(returned)) return false;
+  const rootIs = (expression: ts.Expression): boolean => {
+    while (ts.isPropertyAccessExpression(expression) || ts.isElementAccessExpression(expression) || ts.isParenthesizedExpression(expression)) expression = expression.expression;
+    return ts.isIdentifier(expression) && expression.text === returned.text;
+  };
+  if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) return !ts.isIdentifier(node.left) && rootIs(node.left);
+  if (ts.isDeleteExpression(node)) return rootIs(node.expression);
+  return ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
+    && node.expression.expression.text === "Object" && node.arguments[0] !== undefined && rootIs(node.arguments[0]);
+}
+
 function controlContextPath(node: ts.Node, sf: ts.SourceFile): string {
   const parts: string[] = [];
   for (let cur: ts.Node | undefined = node.parent; cur && !ts.isSourceFile(cur); cur = cur.parent) {
@@ -123,7 +158,7 @@ function controlContextPath(node: ts.Node, sf: ts.SourceFile): string {
 }
 
 export function extractPendingInputGateSlice(code: string): string {
-  const sf = parseSource("server/pending-input.ts", code);
+  const sf = parseSource("apps/host/panes/pending-input.ts", code);
   const chunks: string[] = [];
   for (const stmt of sf.statements) {
     if (ts.isInterfaceDeclaration(stmt) && stmt.name.text === "TurnGate") {
@@ -147,7 +182,7 @@ export function extractPendingInputGateSlice(code: string): string {
 }
 
 export function extractCodexSteeringSlice(code: string): string {
-  const sf = parseSource("server/codex-steering.ts", code);
+  const sf = parseSource("apps/host/agents/codex/codex-steering.ts", code);
   const chunks: string[] = [];
   for (const stmt of sf.statements) {
     if (ts.isFunctionDeclaration(stmt) && stmt.name && CODEX_STEERING_DECLS.has(stmt.name.text)) {
@@ -164,7 +199,7 @@ export function extractCodexSteeringSlice(code: string): string {
 }
 
 export function extractCompletionSlice(code: string): string {
-  const sf = parseSource("server/completion.ts", code);
+  const sf = parseSource("apps/host/panes/completion.ts", code);
   const chunks: string[] = [];
   for (const stmt of sf.statements) {
     if (ts.isClassDeclaration(stmt) && stmt.name?.text === "CompletionTracker") {
@@ -180,7 +215,7 @@ export function extractCompletionSlice(code: string): string {
 }
 
 export function extractInputSerializeSlice(code: string): string {
-  const sf = parseSource("server/core/input.ts", code);
+  const sf = parseSource("apps/host/core/input.ts", code);
   const chunks: string[] = [];
   function visit(node: ts.Node): void {
     if (ts.isFunctionDeclaration(node) && node.name?.text === "serialize") {
@@ -193,10 +228,16 @@ export function extractInputSerializeSlice(code: string): string {
   return chunks.join("\n---\n");
 }
 
+/** Properties that hand the gate a function: the baseline handler, and the snapshot a send's gate reads (AgentController.delivery) */
+const GATE_PROPERTIES = new Set(["onBaseline", "clientSnapshot", "deliverySnapshot"]);
+
 export function extractCallerGateSlice(file: string, code: string): string {
   const sf = parseSource(file, code);
   const hits: string[] = [];
   function visit(node: ts.Node): void {
+    if (factoryWrite(node)) hits.push(`${controlContextPath(node, sf)} => write:${printer.printNode(ts.EmitHint.Unspecified, node, sf)}`);
+    const returned = factoryReturn(node);
+    if (returned) hits.push(`${controlContextPath(node, sf)} => return:${printer.printNode(ts.EmitHint.Unspecified, returned, sf)}`);
     if (ts.isCallExpression(node)) {
       const callee = printer.printNode(ts.EmitHint.Unspecified, node.expression, sf);
       if (GATE_CALL_PATTERN.test(callee)) {
@@ -210,8 +251,12 @@ export function extractCallerGateSlice(file: string, code: string): string {
       }
     } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && GATE_CALL_PATTERN.test(node.name.text) && node.initializer && !ts.isCallExpression(node.initializer)) {
       hits.push(`${controlContextPath(node, sf)} => decl:${node.name.text} = ${elideBlockBodies(node.initializer, sf)}`);
-    } else if (ts.isPropertyAssignment(node) && ts.isIdentifier(node.name) && node.name.text === "onBaseline") {
+    } else if (ts.isPropertyAssignment(node) && ts.isIdentifier(node.name) && GATE_PROPERTIES.has(node.name.text)) {
       hits.push(`${controlContextPath(node, sf)} => prop:${elideBlockBodies(node, sf)}`);
+    } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "gate" && node.initializer) {
+      // the hub's gate the collector's handlers call through (status.ts), whole: an await or async added inside it would
+      // split a baseline from the drain after it while every call stayed where it was
+      hits.push(`${controlContextPath(node, sf)} => gate:${printer.printNode(ts.EmitHint.Unspecified, node.initializer, sf)}`);
     }
     ts.forEachChild(node, visit);
   }
@@ -221,10 +266,10 @@ export function extractCallerGateSlice(file: string, code: string): string {
 
 export function computeTurnGatePins(readText: (relPath: string) => string = (relPath) => readFileSync(join(repo, relPath), "utf8")): Record<string, string> {
   const pins: Record<string, string> = {
-    "server/pending-input.ts#TurnGate": sha256(extractPendingInputGateSlice(readText("server/pending-input.ts"))),
-    "server/codex-steering.ts#SEND_NOW": sha256(extractCodexSteeringSlice(readText("server/codex-steering.ts"))),
-    "server/completion.ts#readSnapshot": sha256(extractCompletionSlice(readText("server/completion.ts"))),
-    "server/core/input.ts#serialize": sha256(extractInputSerializeSlice(readText("server/core/input.ts"))),
+    "apps/host/panes/pending-input.ts#TurnGate": sha256(extractPendingInputGateSlice(readText("apps/host/panes/pending-input.ts"))),
+    "apps/host/agents/codex/codex-steering.ts#SEND_NOW": sha256(extractCodexSteeringSlice(readText("apps/host/agents/codex/codex-steering.ts"))),
+    "apps/host/panes/completion.ts#readSnapshot": sha256(extractCompletionSlice(readText("apps/host/panes/completion.ts"))),
+    "apps/host/core/input.ts#serialize": sha256(extractInputSerializeSlice(readText("apps/host/core/input.ts"))),
   };
   for (const file of CALLER_FILES) {
     pins[`${file}#gate-calls`] = sha256(extractCallerGateSlice(file, readText(file)));

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
-import { CONTENT_SECURITY_POLICY } from "../server/static.ts";
-import { copilotQuestion } from "../server/dialogs/copilot-question.ts";
-import { publicPrompt } from "../server/dialogs/shared.ts";
-import type { InteractivePrompt } from "../shared/protocol.ts";
+import { CONTENT_SECURITY_POLICY } from "../apps/host/routes/static.ts";
+import { copilotQuestion } from "../apps/host/dialogs/copilot-question.ts";
+import { publicPrompt } from "../apps/host/dialogs/shared.ts";
+import type { InteractivePrompt } from "../packages/protocol/protocol.ts";
 import { withViteFixtureBrowser } from "./fixture-browser-harness.ts";
 
 const question = (id: string, text: string): InteractivePrompt => ({

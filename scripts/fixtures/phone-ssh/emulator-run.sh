@@ -11,7 +11,7 @@
 # them.
 #
 # Needs: Docker, the Android SDK (ANDROID_HOME, an AVD of an image with Google APIs), JDK 21
-# (JAVA_HOME), and a build of the app's pages (docs/native-app.md, Build and install). The emulator
+# (JAVA_HOME), and a build of the app's pages (apps/mobile/store/android.md, The build). The emulator
 # reaches the fixture on this PC as 10.0.2.2. On a PC that others share, run it in a heavy slot
 # (OVIS_HEAVY_CPUS is passed to Docker) and take turns for the emulator.
 set -euo pipefail
@@ -19,7 +19,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 work=${PHONE_SSH_WORK:-$HOME/.cache/ovis-tmp/phone-ssh}
 avd=${AVD:-ovis_phone_ssh}
-keys=$repo/app/android/app/src/test/resources/ssh-test-keys
+keys=$repo/apps/mobile/android/app/src/test/resources/ssh-test-keys
 sdk=${ANDROID_HOME:?ANDROID_HOME names the Android SDK}
 adb=$sdk/platform-tools/adb
 bare=0
@@ -70,7 +70,7 @@ done
 for scale in window_animation_scale transition_animation_scale animator_duration_scale; do "$adb" shell settings put global "$scale" 0; done
 "$adb" logcat -c
 status=0
-(cd "$repo/app/android" && ./gradlew --no-daemon :app:connectedDebugAndroidTest "${args[@]}") || status=$?
+(cd "$repo/apps/mobile/android" && ./gradlew --no-daemon :app:connectedDebugAndroidTest "${args[@]}") || status=$?
 "$adb" logcat -d -s OvisSshTest:I >"$work/emulator-run.log" || true
 echo "emulator-run: tests exit $status; the test log is $work/emulator-run.log"
 grep -E 'host key|signed in|installed in' "$work/emulator-run.log" || true

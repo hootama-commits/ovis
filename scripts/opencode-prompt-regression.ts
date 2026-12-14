@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 
-import panes from "../site/demo/fixtures/panes.json";
-import { JA } from "../src/lib/i18n.ja.ts";
-import { KO } from "../src/lib/i18n.ko.ts";
-import { ZH } from "../src/lib/i18n.zh.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import { JA } from "../apps/web/src/lib/i18n.ja.ts";
+import { KO } from "../apps/web/src/lib/i18n.ko.ts";
+import { ZH } from "../apps/web/src/lib/i18n.zh.ts";
 import { appFaces } from "./app-faces.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 

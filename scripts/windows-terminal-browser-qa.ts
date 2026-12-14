@@ -7,12 +7,14 @@ import { join } from "node:path";
 import type { Request } from "playwright-core";
 import { waitUntil, withBrowser, withBrowserPage } from "./browser-page.ts";
 import { shownRow, shownRows } from "./shown-rows.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
 assert.equal(process.platform, "win32", "this regression requires native Windows");
 assert.notEqual(process.env["HERDR_TEST_LIVE"], "1", "this regression requires an isolated test session");
+await ensureBuiltClient("windows-terminal-browser-qa");
 await import("./test-herdr.ts");
-const { createServer } = await import("../server/index.ts");
-const { workspaceCreate, workspaceClose, paneSendText, paneSendKeys, paneRead, paneScrollInfo, paneScroll } = await import("../server/herdr/client.ts");
+const { createServer } = await import("../apps/host/index.ts");
+const { workspaceCreate, workspaceClose, paneSendText, paneSendKeys, paneRead, paneScrollInfo, paneScroll } = await import("../apps/host/herdr/client.ts");
 const root = mkdtempSync(join(tmpdir(), "herdr-windows-terminal-"));
 let workspace: string | undefined;
 let server: ReturnType<typeof createServer> | undefined;
@@ -21,7 +23,7 @@ try {
   workspace = created.workspace.workspace_id;
   const pane = created.root_pane.pane_id;
   // Exercise the fixed fallback independently of the installed CLI's control-stream support.
-  server = createServer({ port: 0, hostname: "127.0.0.1", token: "", terminalAttach: false, stateDir: join(root, "state") });
+  server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", terminalAttach: false, stateDir: join(root, "state") });
   // The long native prompt places the mirror's hidden cursor outside a phone's viewport.
   await paneSendText(pane, 'function prompt { ("P" * 100) + "> " }; 1..120 | ForEach-Object { Write-Output ("WIN-HISTORY-{0:D3}" -f $_) }');
   await paneSendKeys(pane, ["Enter"]);
@@ -210,7 +212,7 @@ try {
   console.error(error);
   throw error;
 } finally {
-  server?.stop();
+  await server?.stop();
   if (workspace) await workspaceClose(workspace);
   // the closed pane's PowerShell holds its folder (EBUSY) until it has exited
   await waitUntil(async () => {

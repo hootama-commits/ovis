@@ -18,35 +18,17 @@ checker.
 | `NoTypingAfterLeaseLoss` | Nothing of a message is pasted or entered after the connection it waits on left the pane, closed, switched to watching or lost the terminal's attach, also when that connection has come back since. For a first message, the attach restarting ends the send under way, not the message's turn: its page may type it at a later try. | The message is typed with nobody there who asked for it. |
 | `ConfirmationHonored` | When a connected socket write asks for asynchronous confirmation, it must receive a positive answer before writing. A positive answer does not replace the live synchronous lease check. | A refused request still reaches the terminal. |
 | `FirstMessageOnlyByItsPage` | A first message is typed on its own only through the page that sent the create request, and never once that page has left the pane, closed or switched to watching since the request came, also while the workspace was made and the agent launched. | Another device, or a page that returned, types it unasked. |
-| `TypedAtMostOnce` | A message is pasted once and gets one Enter of its own, whatever fails in between. One that went to the agent as data (an ACP prompt, Codex's `turn/steer` or `turn/start`) has had both: it is never typed as well, also when no answer to it came. (The keys a Send now presses after that Enter, Codex's Escape, agy's alt+m and Grok's second Enter, are not counted.) | The agent gets the message twice, or a half-typed message is typed again behind itself. |
+| `TypedAtMostOnce` | A message is pasted once and gets one Enter of its own, whatever fails in between. One that went to the agent as data (Codex's `turn/steer` or `turn/start`) has had both: it is never typed as well, also when no answer to it came. (The keys a Send now presses after that Enter, Codex's Escape, agy's alt+m and Grok's second Enter, are not counted.) | The agent gets the message twice, or a half-typed message is typed again behind itself. |
 | `FirstMessageHeldOncePageLeft` | A first message whose page left is held, not left waiting. | The pane's other queued messages wait behind it for ever. |
 | `LostLeaseStaysHeld` | A queued message whose sender left is held: its row never says it still waits for the agent's turn. | The row looks armed when it is not. |
 | `QueueWaitsForToldTurnEnd` | While the queue waits for a turn's end the agent itself tells (a Codex on the server Ovis started: `turn/completed` for the turn `turn/start` answered with, or for one that server says the thread runs), it types nothing on its own: no queued message, and none sent to the queue and typed at once. A Send now is the user's own. | The next message is typed into the turn the one before it started. |
 
 ## Run the check
 
-The model is `PendingLease.tla` in this folder. Read every result with the pstack `/statechart`
-skill (`/pstack:statechart` in Claude Code): give it `PendingLease.tla`, the config
-`PendingLease.cfg` and the view `view.ts`, and a new output folder outside the repo. `/statechart`
-installs TLC and Java itself when `mise` is on the PATH. On this PC give it a `TMPDIR` under
-`~/.cache/ovis-tmp/`, as AGENTS.md says of `/tmp`.
-
-A run that is back where it should be says that the seven rules above and `NoDeadlock` hold.
-TLC exhausted 8,447,570 distinct states (depth 32) on 8 workers. The model has more states than `/statechart` draws, so a
-passing run has no chart. A rule that breaks comes with its shortest path, in plain words, and a
-chart of that path.
-
-Without `/statechart`, TLC runs by itself and says the same in its own words (`Model checking
-completed. No error has been found.`, or `Invariant <rule> is violated.` with the states of the
-path). Copy this folder out of the repo first, as TLC writes beside the model:
-`java -cp tla2tools.jar tlc2.TLC -workers 8 -config <config> -metadir <a folder outside the repo> PendingLease.tla`.
-
-Each rule has at least one config that breaks the code it guards, to show that the rule can fail. Run them the
-same way, each with its own output folder, after every change to the model. One that stops
-breaking means the model no longer checks that rule.
-
-Each of these configs names its rule alone, because `/statechart` checks the other rules after a
-break only up to a bound.
+The model is `PendingLease.tla` in this folder. `scripts/verify-pending-lease.test.ts` prints how
+to run TLC on `PendingLease.cfg` and every `broken-*.cfg`, and what each must say, when the covered
+code changes. Each `broken-*` config breaks the code one rule guards and names that rule alone; one
+that stops breaking means the model no longer checks that rule.
 
 ## Tell a real bug from a wrong model
 
@@ -57,7 +39,7 @@ When a rule breaks, go through the path `/statechart` reports, step by step:
 2. Is the step one stretch of code with no `await` on I/O in it? The model lets any event land
    between two steps. If the code runs both steps with no herdr call, timer or file read between
    them, the model split them wrongly.
-3. Play the path on the real code. `server/core/pending.test.ts` shows the harness:
+3. Play the path on the real code. `apps/host/core/pending.test.ts` shows the harness:
    `createPendingDelivery` with a fake `sight`, `clientSnapshot` and `serialize`, and
    `mock.module("../herdr/client.ts")` to record `paneSendText` and `paneSendKeys`. Make
    `clientSnapshot` wait on a promise the test holds: that is the `await` at which the test plays
@@ -75,31 +57,10 @@ and every `broken-*` config again.
    code. Keep one action per stretch of code without an I/O `await`. A new event that takes the
    pane or the right to type from a connection also calls `Lose`, which is what the rules are
    stated on. A new way to type a pending message goes through `Write`.
-2. Run `PendingLease.cfg`. A break here is your change, or your edit of the model: see above.
-3. Run all eleven `broken-*` configs. Each must break its rule. A new rule gets a `Break…` constant
-   and a config of its own.
-4. Run `bun scripts/verify-pending-lease.ts --record` and commit `pins.json` with your change: that
-   updates the targeted AST pin checked by `scripts/verify-pending-lease.test.ts` in `bun run check
-   fast`. Do it only after you have read the covered functions as they are now and confirmed that the
-   model describes them, never to make `verify-pending-lease.test.ts` quiet.
+2. A new rule gets a `Break…` constant and a config of its own.
 
 Never weaken a rule or delete an event to make a run pass. When the product should behave
 differently, say so to the maintainer first.
-
-## What it has found
-
-Three orders that tests had not reached, all fixed in the change that added this check, each with
-tests (`server/core/pending-left-lease.test.ts`, and one at the create route in
-`server/pending-input.contract.test.ts`) and a `broken-*` config that brings it back:
-
-- A queued message whose sender left the pane during its automatic send went back to `queued`
-  when that send was only put off (`agent_blocked`), so its row said it still waited. Nothing was
-  typed.
-- A first message was listed as queued, and later typed on its own, although its page had
-  switched to watching and back while `queueFirstMessage` awaited herdr.
-- The same during the minute the create route may take to launch the agent, before
-  `queueFirstMessage` was called at all. A review of the first fix found this one: the model
-  then started from a message already listed, and so assumed what it should have checked.
 
 ## What the model covers and assumes
 
@@ -120,7 +81,7 @@ tests (`server/core/pending-left-lease.test.ts`, and one at the create route in
   same wrappers. A complete newline-terminated frame is one modeled write; a partial frame cannot
   be acted on. Every drain repeats the same checks. A cut-short frame may leave delivery uncertain.
   The model does not simulate byte offsets or the agent's editor. The backpressure and zero-byte
-  refusal cases run on real fixture sockets in `server/herdr/rpc-write.test.ts`.
+  refusal cases run on real fixture sockets in `apps/host/herdr/rpc-write.test.ts`.
 - **Identities.** The code compares objects (the attachment, its process, the authority). The
   model keeps the answer of each comparison on the lease (`a`, `p`, `k`), which is the same thing
   and needs no bound on how many objects are made.
@@ -147,7 +108,7 @@ tests (`server/core/pending-left-lease.test.ts`, and one at the create route in
 - **Not covered.** That a queued message waits for the turn before it to start and finish by the
   statuses herdr reads (the turn gate, `PendingInputs.apply`: `verify-turn-gate`), and what that
   gate does once a told turn's end can no longer be told. Whether Codex's server tells the right
-  turn's end (`Connection` in `server/approvals/codex.ts`: its tests). Which agent, process or session a message is typed into. A
+  turn's end (`Connection` in `apps/host/approvals/codex.ts`: its tests). Which agent, process or session a message is typed into. A
   pane that ends or moves, beyond its attachment closing (`holdPendingPane`, `movePendingPane`).
   Discard. A chat message sent at once to a pane that was not ready as its frame came, and is then
   queued behind a starting omp (`way = askFirstMessage(client.data.connectionId)` notes a leave

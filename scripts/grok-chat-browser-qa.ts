@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { appendFileSync, chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { herdrRpc, sessionSnapshot } from "../server/herdr/client.ts";
+import { herdrRpc, sessionSnapshot } from "../apps/host/herdr/client.ts";
 import { waitUntil } from "./browser-page.ts";
 import { SLEEP } from "./fixtures/sleep.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";

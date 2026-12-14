@@ -1,0 +1,269 @@
+import { afterEach, beforeEach, describe, expect, it, jest, setSystemTime, spyOn } from "bun:test";
+import { act, createElement } from "react";
+import type { UsageRecorded, UsageReport } from "../../../../packages/protocol/protocol.ts";
+import { openPage, type Page } from "./page.fixture.ts";
+import { isSignIn, setUsagePc, type ShownUsage, useUsage } from "./usage.ts";
+
+const START = Date.parse("2026-09-29T12:00:00Z");
+const MINUTE = 60_000;
+const PC = START + 40 * MINUTE;
+
+describe("the report the usage hook hands on", () => {
+  let page: Page;
+  let hook: ReturnType<typeof useUsage> | null;
+  let pc: () => Promise<Response>;
+  let asks: number;
+  let answered: Set<() => void>;
+  let openedAt: number;
+
+  beforeEach(() => {
+    page = openPage();
+    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
+    hook = null;
+    asks = 0;
+    answered = new Set();
+    const ask = async (): Promise<Response> => {
+      asks++;
+      try { return await pc(); }
+      finally { for (const listener of [...answered]) listener(); }
+    };
+    spyOn(globalThis, "fetch").mockImplementation(Object.assign(ask, { preconnect: globalThis.fetch.preconnect }));
+    jest.useFakeTimers();
+    setSystemTime(new Date(START));
+    openedAt = performance.now();
+  });
+
+  afterEach(async () => {
+    jest.useRealTimers();
+    setSystemTime();
+    await page.close();
+    jest.restoreAllMocks();
+  });
+
+  const pcNow = (): number => PC + Math.round(performance.now() - openedAt);
+  const says = (readAt: number) => async (): Promise<Response> => Response.json({
+    server_time: new Date(pcNow()).toISOString(),
+    providers: [{ id: "claude", key: "claude:recorded", account: "me@example.com", plan: null, windows: [], problem: null, checked_at: new Date(readAt).toISOString(), recorded: { by: "omp", stale: false, signed_in: false } }],
+  } satisfies UsageReport);
+  const silent = (): Promise<Response> => new Promise(() => {});
+  const stale = (): boolean | undefined => hook?.report?.providers[0]?.recorded?.stale;
+
+  function heard(): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => { answered.delete(done); resolve(); };
+      answered.add(done);
+    });
+  }
+  async function open(): Promise<void> {
+    function Probe() { hook = useUsage(true); return null; }
+    const first = heard();
+    await page.render(createElement(Probe));
+    await act(async () => { await first; });
+  }
+  async function minute(wait: "heard" | "unheard"): Promise<void> {
+    const next = wait === "heard" ? heard() : null;
+    await act(async () => { jest.advanceTimersByTime(MINUTE); await next; });
+  }
+
+  it("ages the report in hand as it asks again, before any answer: a PC that never answers leaves no record current", async () => {
+    pc = () => says(pcNow() - 13 * MINUTE)();
+    await open();
+    await minute("heard");
+    await minute("heard");
+    expect([asks, stale()]).toEqual([3, false]);
+    pc = silent;
+    await minute("unheard");
+    await minute("unheard");
+    expect([asks, stale()]).toEqual([5, false]);
+    await minute("unheard");
+    expect([asks, stale()]).toEqual([6, true]);
+  });
+
+  it("ages it as an ask fails, and counts again from the PC's next answer", async () => {
+    pc = says(PC - 14 * MINUTE);
+    await open();
+    pc = async () => { throw new TypeError("Failed to fetch"); };
+    await minute("heard");
+    expect(stale()).toBe(false);
+    await minute("heard");
+    expect(stale()).toBe(true);
+    pc = says(PC + 2 * MINUTE);
+    await minute("heard");
+    expect(stale()).toBe(false);
+  });
+
+  it("takes nothing off a record's age when the device's clock is set back while the PC is silent", async () => {
+    pc = says(PC - 13 * MINUTE);
+    await open();
+    pc = silent;
+    setSystemTime(new Date(Date.now() - 15 * MINUTE));
+    await minute("unheard");
+    await minute("unheard");
+    await minute("unheard");
+    expect([asks, stale()]).toEqual([4, true]);
+  });
+
+  it("lets no record grow younger while the PC is silent: a sleep that stopped the running clock, then the wall clock set back", async () => {
+    pc = says(PC - 13 * MINUTE);
+    await open();
+    pc = silent;
+    setSystemTime(new Date(Date.now() + 20 * MINUTE));
+    await minute("unheard");
+    expect([asks, stale()]).toEqual([2, true]);
+    setSystemTime(new Date(Date.now() - 25 * MINUTE));
+    await minute("unheard");
+    expect([asks, stale()]).toEqual([3, true]);
+  });
+
+  it("counts a clock set back and then forward again as no time at all, while the PC is silent", async () => {
+    pc = says(PC - 2 * MINUTE);
+    await open();
+    pc = silent;
+    setSystemTime(new Date(Date.now() - 25 * MINUTE));
+    await minute("unheard");
+    setSystemTime(new Date(Date.now() + 25 * MINUTE));
+    await minute("unheard");
+    expect([asks, stale()]).toEqual([3, false]);
+  });
+
+  it("takes a record as the PC has just called it, though the device's clock was set back while the ask was in flight", async () => {
+    pc = says(PC - 2 * MINUTE);
+    await open();
+    pc = async () => {
+      setSystemTime(new Date(Date.now() - 60 * MINUTE));
+      return says(PC - 2 * MINUTE)();
+    };
+    await minute("heard");
+    expect([asks, stale()]).toEqual([2, false]);
+  });
+
+  it("hands on the same report while the PC says the same, though its time moves on", async () => {
+    pc = says(PC - 2 * MINUTE);
+    await open();
+    const first = hook?.report;
+    expect(first?.providers[0]?.account).toBe("me@example.com");
+    await minute("heard");
+    await minute("heard");
+    expect(asks).toBe(3);
+    expect(hook?.report).toBe(first);
+  });
+});
+
+describe("an account signed in on two PCs", () => {
+  let page: Page;
+  let hook: ReturnType<typeof useUsage> | null;
+  let answer: { percent: number; readAt: number; serverTime: number; recorded?: UsageRecorded; readOn?: string; windows?: { kind: "session"; scope: null; used_percent: number; resets_at: null; starts_at: null }[] };
+  let answered: Set<() => void>;
+
+  beforeEach(() => {
+    page = openPage();
+    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
+    page.window.localStorage.clear();
+    hook = null;
+    answered = new Set();
+    spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => { try { return Response.json({
+      server_time: new Date(answer.serverTime).toISOString(),
+      providers: [{ id: "claude", key: "claude:acct-1", account: "me@example.com", plan: "max", problem: null, checked_at: new Date(answer.readAt).toISOString(), ...(answer.recorded ? { recorded: answer.recorded } : {}), ...(answer.readOn ? { read_on: answer.readOn } : {}),
+        windows: answer.windows ?? [{ kind: "session", scope: null, used_percent: answer.percent, resets_at: null, starts_at: null }] }],
+    } satisfies UsageReport); } finally { for (const listener of [...answered]) listener(); } }, { preconnect: globalThis.fetch.preconnect }));
+  });
+
+  afterEach(async () => {
+    setUsagePc(null);
+    await page.close();
+    jest.restoreAllMocks();
+  });
+
+  let opened = 0;
+  // one page, one storage: the device's, as the relay shell moves it from one PC to the next
+  async function openOn(pc: { id: string; name: string }): Promise<void> {
+    setUsagePc(pc);
+    function Probe() { hook = useUsage(true); return null; }
+    const heard = new Promise<void>((resolve) => { const done = () => { answered.delete(done); resolve(); }; answered.add(done); });
+    await page.render(createElement(Probe, { key: ++opened }));
+    await act(async () => { await heard; });
+  }
+  const shown = () => { const usage = hook?.report?.providers[0] as ShownUsage | undefined; return [usage?.windows[0]?.used_percent, usage?.readOn?.pc]; };
+
+  it("shows the newer reading another PC made, named by that PC, and its own once it is newer", async () => {
+    const now = Date.now();
+    // the second PC's clock runs an hour ahead: only the readings' ages count
+    answer = { percent: 40, readAt: now - 1 * MINUTE, serverTime: now };
+    await openOn({ id: "pc-a", name: "Desk" });
+    expect(shown()).toEqual([40, undefined]);
+    answer = { percent: 10, readAt: now + 60 * MINUTE - 20 * MINUTE, serverTime: now + 60 * MINUTE };
+    await openOn({ id: "pc-b", name: "Laptop" });
+    expect(shown()).toEqual([40, "Desk"]);
+    // named by when it was read on this device's clock, not the second PC's
+    expect(Math.abs(((hook?.report?.providers[0] as ShownUsage | undefined)?.readOn?.at ?? 0) - (now - 1 * MINUTE))).toBeLessThan(1000);
+    answer = { percent: 55, readAt: now + 60 * MINUTE, serverTime: now + 60 * MINUTE };
+    await openOn({ id: "pc-b", name: "Laptop" });
+    expect(shown()).toEqual([55, undefined]);
+  });
+
+  it("keeps this PC's sign-in its own when the newer reading is another PC's record of the account", async () => {
+    const now = Date.now();
+    answer = { percent: 70, readAt: now - 1 * MINUTE, serverTime: now, recorded: { by: "omp", stale: false, signed_in: false } };
+    await openOn({ id: "pc-a", name: "Desk" });
+    answer = { percent: 10, readAt: now - 20 * MINUTE, serverTime: now };
+    await openOn({ id: "pc-b", name: "Laptop" });
+    const usage = hook?.report?.providers[0];
+    expect([usage?.windows[0]?.used_percent, usage?.recorded?.by, usage && isSignIn(usage)]).toEqual([70, "omp", true]);
+  });
+
+  it("drops a signed-in PC's local recorder tag when borrowing a newer live reading, and never regresses stored readings", async () => {
+    const now = Date.now();
+    answer = { percent: 82, readAt: now - 1 * MINUTE, serverTime: now };
+    await openOn({ id: "pc-a", name: "Desk" });
+    // an older or empty answer from the same PC must not overwrite Desk's newer 82% in localStorage
+    answer = { percent: 12, readAt: now - 30 * MINUTE, serverTime: now };
+    await openOn({ id: "pc-a", name: "Desk" });
+    answer = { percent: 0, readAt: now, serverTime: now, windows: [] };
+    await openOn({ id: "pc-a", name: "Desk" });
+    // Laptop (signed in, standing in with omp) borrows Desk's live 82% without being mislabeled as recorded by omp
+    answer = { percent: 15, readAt: now - 20 * MINUTE, serverTime: now, recorded: { by: "omp", stale: true, signed_in: true } };
+    await openOn({ id: "pc-b", name: "Laptop" });
+    const usage = hook?.report?.providers[0] as ShownUsage | undefined;
+    expect([usage?.windows[0]?.used_percent, usage?.readOn?.pc, usage?.recorded]).toEqual([82, "Desk", undefined]);
+  });
+
+  it("surfaces server-synced read_on even when the page has no relay server_id (pc === null), and updates live on storage events", async () => {
+    const now = Date.now();
+    setUsagePc(null);
+    answer = { percent: 64, readAt: now - 2 * MINUTE, serverTime: now, readOn: "Workstation" };
+    function Probe() { hook = useUsage(true); return null; }
+    const heard = new Promise<void>((resolve) => { const done = () => { answered.delete(done); resolve(); }; answered.add(done); });
+    await page.render(createElement(Probe, { key: ++opened }));
+    await act(async () => { await heard; });
+    const first = hook?.report?.providers[0] as ShownUsage | undefined;
+    expect([first?.windows[0]?.used_percent, first?.readOn?.pc]).toEqual([64, "Workstation"]);
+
+    // switching to a known PC and simulating another browser tab updating localStorage updates immediately via storage event
+    answer = { percent: 25, readAt: now - 10 * MINUTE, serverTime: now };
+    await openOn({ id: "pc-b", name: "Laptop" });
+    expect(shown()).toEqual([25, undefined]);
+    page.window.localStorage.setItem("ovis.usage.readings", JSON.stringify({
+      "claude:acct-1": { pc: "pc-a", name: "Desk", at: now - 5_000, usage: { id: "claude", plan: "max", windows: [{ kind: "session", scope: null, used_percent: 93, resets_at: null, starts_at: null }] } },
+    }));
+    await act(async () => {
+      page.window.dispatchEvent(new page.window.StorageEvent("storage", { key: "ovis.usage.readings" }));
+    });
+    expect(shown()).toEqual([93, "Desk"]);
+  });
+
+  it("propagates a fresher reading immediately to a sibling tab open to the same PC without marking readOn", async () => {
+    const now = Date.now();
+    answer = { percent: 12, readAt: now - 10 * MINUTE, serverTime: now };
+    await openOn({ id: "pc-a", name: "Desk" });
+    expect(shown()).toEqual([12, undefined]);
+
+    // Sibling tab on the SAME PC refreshes and writes 88% to localStorage
+    page.window.localStorage.setItem("ovis.usage.readings", JSON.stringify({
+      "claude:acct-1": { pc: "pc-a", name: "Desk", at: now - 1_000, usage: { id: "claude", plan: "max", windows: [{ kind: "session", scope: null, used_percent: 88, resets_at: null, starts_at: null }] } },
+    }));
+    await act(async () => {
+      page.window.dispatchEvent(new page.window.StorageEvent("storage", { key: "ovis.usage.readings" }));
+    });
+    expect(shown()).toEqual([88, undefined]);
+  });
+});

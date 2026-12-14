@@ -1,0 +1,18 @@
+{
+  "withoutExactOptionalPropertyTypes": [],
+  "exceptions": {
+    "packages/crypto/vendor/paseo-e2ee/tsconfig.json": {
+      "reason": "A vendored fork of getpaseo/paseo's packages/relay, kept as upstream writes it.",
+      "decision": "docs/decisions/0010-paseo-e2ee-flag-exception.md"
+    }
+  },
+  "withoutOtherFlags": {
+    "packages/crypto/vendor/paseo-e2ee/tsconfig.json": {
+      "flags": ["noUncheckedIndexedAccess", "verbatimModuleSyntax"],
+      "why": "A fork of upstream's own config (getpaseo/paseo packages/relay, NodeNext with esModuleInterop), built ahead of the rest so the application's noUncheckedIndexedAccess policy does not recheck upstream sources (scripts/typecheck.ts)."
+    }
+  },
+  "notRun": {
+    "apps/desktop/tsconfig.json": "The desktop app checks itself: apps/desktop's own `bun run typecheck` (tsc -p .) in .github/workflows/desktop-check.yml."
+  }
+}

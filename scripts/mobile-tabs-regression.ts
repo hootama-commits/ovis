@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Browser, Locator, Page } from "playwright-core";
 import { appFaces } from "./app-faces.ts";
 import { ensureEvidenceDir, saveEvidence, withBrowserPage } from "./browser-page.ts";
-import { herdrRpc, paneRename, paneSplit, tabCreate, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import { herdrRpc, paneRename, paneSplit, tabCreate, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { openLens } from "./header-lens.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 
@@ -54,7 +54,7 @@ async function openTabs(page: Page) {
 
 /**
  * A sheet closed by its Cancel, and its history entry left: a phone sheet steps back off its entry a
- * task after it closes (src/lib/sheetHistory.ts), and that traversal aborts a page.goto it overtakes.
+ * task after it closes (apps/web/src/lib/sheetHistory.ts), and that traversal aborts a page.goto it overtakes.
  */
 async function cancelSheet(page: Page, sheet: Locator): Promise<void> {
   await sheet.getByRole("button", { name: "Cancel", exact: true }).tap();

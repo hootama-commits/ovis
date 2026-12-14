@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { Browser, Locator } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { appContext } from "./app-context.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 
 // A message sent from Chat shows as a dim waiting copy until the agent's transcript records it. Past
-// WAITING_HINT_MS (5 s, src/lib/sentWaiting.ts) the copy gains its clock; on a touch screen that clock
+// WAITING_HINT_MS (5 s, apps/web/src/lib/sentWaiting.ts) the copy gains its clock; on a touch screen that clock
 // took a row of its own under the bubble, so the copy grew 24px and the chat jumped, then dropped again
 // when the real message (whose time-and-copy row waits for a tap there) took its place (#5526).
 // The transcript here never records the send, so the copy stays and its clock comes; it must change no

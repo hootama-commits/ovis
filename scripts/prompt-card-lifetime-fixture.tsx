@@ -1,10 +1,10 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import "../src/styles.css";
-import { ChatView } from "../src/components/ChatView.tsx";
-import { SettingsProvider } from "../src/lib/settings.ts";
-import { composerDraftKey, composerDrafts } from "../src/lib/composerDraft.ts";
-import type { AgentStatus } from "../shared/protocol.ts";
+import "../apps/web/src/styles.css";
+import { ChatView } from "../apps/web/src/components/ChatView.tsx";
+import { SettingsProvider } from "../apps/web/src/lib/settings.ts";
+import { composerDraftKey, composerDrafts } from "../apps/web/src/lib/composerDraft.ts";
+import type { AgentStatus } from "../packages/protocol/protocol.ts";
 
 interface Props { mounted: boolean; connected: boolean; agentStatus: AgentStatus; agentSession: string }
 const PANE = "w1:p1";

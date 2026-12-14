@@ -37,7 +37,7 @@ async function docker(args: string[], input?: string): Promise<string> {
 const asUser = (script: string) => docker(["exec", "-i", "-u", "alice", "-w", "/home/alice", name, "bash", "-li"], script);
 /**
  * The Rust PTY host the plugin's server runs answers and opens a pty, as every attach will: in the checkout's bin/ for a
- * source build, else in the newest release the plugin installed under .ovis/server (scripts/plugin-launch.ts).
+ * source build, else in the newest release the plugin installed under .ovis/server (apps/cli/plugin-launch.ts).
  */
 const ptyHostOpensPty = async () => {
   const out = await asUser(`cd "${pluginRoot}" && for h in bin/ovis-pty-sidecar $(ls -td .ovis/server/releases/*/bin/ovis-pty-sidecar 2>/dev/null); do if [ -x "$h" ]; then timeout 10 "$h" 1 1 true </dev/null >/dev/null && echo "PTY_OK $h"; break; fi; done; true`);
@@ -86,7 +86,7 @@ async function oneLineInstall(): Promise<void> {
   assert.match(again, /already installed/);
   assert.doesNotMatch(again, /not running yet/, "the app is up");
   // the usual case: herdr already runs, and builds the plugin with its own PATH, not install.sh's
-  await asUser("herdr plugin uninstall devswha.ovis >/dev/null 2>&1; curl -sf http://127.0.0.1:7317/api/health >/dev/null && pkill -f server/managed.ts; true");
+  await asUser("herdr plugin uninstall devswha.ovis >/dev/null 2>&1; curl -sf http://127.0.0.1:7317/api/health >/dev/null && pkill -f apps/host/managed.ts; true");
   const running = await step("install.sh with herdr running: builds, starts and waits", () => asUser(`cat /tmp/install.sh | OVIS_REF=${ref} sh 2>&1; echo "exit=$?"`));
   assert.match(running, /exit=0/, running.slice(-2500));
   assert.match(running, /Installed /, running.slice(-2500));

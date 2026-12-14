@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser } from "playwright-core";
-import { herdrRpc, paneSplit, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import { herdrRpc, paneSplit, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { openSettingsPage } from "./settings-page.ts";
 
 export async function checkDefaultView(browser: Browser, origin: string): Promise<void> {

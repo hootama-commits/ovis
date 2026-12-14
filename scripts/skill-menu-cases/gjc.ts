@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { paneCommands } from "../../server/commands.ts";
+import { paneCommands } from "../../apps/host/panes/command-catalog.ts";
 import type { CaseRun } from "../skill-menu-case.ts";
 
 export const agent = "gjc";
@@ -35,7 +35,7 @@ export const expect = async ({ page, width, box, menu, scenario, log, clear, row
     await box.fill("/");
     await menu.locator(".menu-item").first().waitFor();
     assert.deepEqual((await rowNames()).sort(), commands.map((command) => command.name).sort());
-    assert.ok((await rowNames()).includes("tree"));
+    assert.ok(!(await rowNames()).includes("tree"));
     await menuFits("slash");
     await rowsBrief("slash");
     await menu.evaluate((node) => { node.scrollTop = node.scrollHeight; });
@@ -48,7 +48,7 @@ export const expect = async ({ page, width, box, menu, scenario, log, clear, row
     await box.fill("/");
     await menu.locator(".menu-item").first().waitFor();
     const headings = await menu.locator(".menu-heading").allTextContents();
-    assert.deepEqual(headings, ["Built in", "User", "Your skills", "Project skills", "Built-in skills", "Terminal commands"]);
+    assert.deepEqual(headings, ["Built in", "User", "Your skills", "Project skills", "Built-in skills"]);
     await menuFits("origins");
     await rowsBrief("origins");
     await menu.evaluate((node) => { node.scrollTop = node.scrollHeight; });

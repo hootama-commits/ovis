@@ -3,7 +3,7 @@
  * be thrown away with it. herdr keeps linked plugins per user, in `$XDG_CONFIG_HOME/herdr`, not per
  * session: a session name of the test's own does not keep a plugin out of the registry of the
  * herdr the user works in, and neither does a socket path that merely lies outside `~/.config`
- * (anyone's own XDG_CONFIG_HOME does). Only `bun run check` (scripts/check.ts `isolate`) says so,
+ * (anyone's own XDG_CONFIG_HOME does). Only `bun run check` (scripts/check/isolation.ts `isolate`) says so,
  * twice: it names the directory in the environment and leaves a file of this name inside it.
  */
 import { existsSync } from "node:fs";

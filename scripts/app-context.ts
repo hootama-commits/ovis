@@ -15,9 +15,33 @@ export const APP_CONTEXT = { serviceWorkers: "block", locale: "en-US" } as const
 /** Pages of an appContext context that have not been sent anywhere yet: no goto, no setContent. */
 const fresh = new WeakSet<Page>();
 
-/** A context that starts from APP_CONTEXT. `overrides` are the script's own choices and win, key by key. */
-export async function appContext(browser: Browser, overrides: BrowserContextOptions = {}): Promise<BrowserContext> {
+/**
+ * The terminal renderer a run asks every page for, as Settings > Terminal stores it: `OVIS_TEST_RENDERER=webgl2|dom` runs
+ * the browser scripts in that mode, unset leaves Auto (which picks DOM on a runner's software GPU).
+ */
+const TEST_RENDERER = process.env["OVIS_TEST_RENDERER"];
+
+/**
+ * A context that starts from APP_CONTEXT. `overrides` are the script's own choices and win, key by key. A script that
+ * picks the renderer itself (Auto included) passes `{ testRenderer: false }`, so OVIS_TEST_RENDERER leaves it alone.
+ */
+export async function appContext(browser: Browser, overrides: BrowserContextOptions = {}, { testRenderer = true } = {}): Promise<BrowserContext> {
   const context = await browser.newContext({ ...APP_CONTEXT, ...overrides });
+  if (testRenderer && (TEST_RENDERER === "webgl2" || TEST_RENDERER === "dom")) {
+    await context.addInitScript((choice) => {
+      localStorage.setItem("ovis:renderer", JSON.stringify(choice));
+      if (choice !== "webgl2") return;
+      // the choice is a request: a pane that draws with DOM without naming why (data-renderer-fallback, set with the kind)
+      // fails the run as a page error, so a run asked for WebGL2 never passes having drawn with DOM
+      new MutationObserver((changes) => {
+        for (const { target } of changes) {
+          const pane = target as Element;
+          if (pane.getAttribute("data-renderer-kind") !== "dom" || pane.hasAttribute("data-renderer-fallback")) continue;
+          queueMicrotask(() => { throw new Error("OVIS_TEST_RENDERER=webgl2: a pane draws with DOM and names no reason"); });
+        }
+      }).observe(document, { subtree: true, attributes: true, attributeFilter: ["data-renderer-kind"] });
+    }, TEST_RENDERER);
+  }
   context.on("page", (page) => {
     fresh.add(page);
     const goto = page.goto.bind(page);

@@ -2,7 +2,7 @@ name: First run
 # Replays the quick start's desktop app steps (docs/guide.md#quick-start) the way a new user meets them,
 # on a fresh runner: step 1 downloads the Linux app from the link the guide gives (ovis.sh hands it to the
 # latest release), step 2 opens it in a fresh home folder with no herdr and starts a terminal and an agent
-# in it (app/electron/scripts/e2e.ts), and steps 3 and 4 check that the pages they lead to answer: the
+# in it (apps/desktop/scripts/e2e.ts), and steps 3 and 4 check that the pages they lead to answer: the
 # account service's sign-in page, the web app and the relays. Every day, after each Release run that
 # succeeds (its desktop files are attached by then), from Actions, and for a pull request that changes this
 # file. Nothing here reruns itself: a red run means a new user's first run is broken right now.
@@ -41,13 +41,15 @@ jobs:
           no-cache: true
       # e2e.ts gives the app a display of its own
       - name: Xvfb
-        run: sudo apt-get update -q && sudo apt-get install -yq xvfb
+        run: |
+          bash scripts/ci-drop-microsoft-apt.sh
+          sudo apt-get update -q && sudo apt-get install -yq xvfb
       - name: 'Step 1: get the app'
         run: |
           curl -fsSL --retry 2 -o "$RUNNER_TEMP/Ovis-linux-x64.AppImage" https://ovis.sh/Ovis-linux-x64.AppImage
           chmod +x "$RUNNER_TEMP/Ovis-linux-x64.AppImage"
       - name: 'Step 2: open it and start an agent'
-        working-directory: app/electron
+        working-directory: apps/desktop
         run: bun scripts/e2e.ts "$RUNNER_TEMP/Ovis-linux-x64.AppImage" --out "$RUNNER_TEMP/first-run"
       - name: 'Steps 3 and 4: the sign-in page, the web app and the relays answer'
         run: |

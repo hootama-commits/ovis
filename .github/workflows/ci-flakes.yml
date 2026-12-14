@@ -2,6 +2,9 @@ name: CI flakes
 # Once a day, the browser scripts that failed or passed only on their automatic second run in the last
 # 24 hours of ci.yml runs, ranked, in one open issue that each run rewrites: scripts/ci-flakes-issue.ts
 # (`bun scripts/ci-flakes.ts --hours 24` gives the same list locally). It reads runs, jobs, logs and annotations and writes that issue only.
+# Then the flake ledger's daily report (scripts/flake-ledger.ts daily), in one pinned issue it rewrites: the flaky tests to
+# fix and those fixed, watching; the taken ones older than 72 hours that no pull request links; and the week's sightings
+# by test and by host type.
 on:
   schedule:
     - cron: "41 5 * * *"
@@ -36,3 +39,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: bun scripts/ci-flakes-issue.ts --hours 24 --repo "$REPO"
+      - name: Write the flake ledger's daily report
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: bun scripts/flake-ledger.ts daily --repo "$REPO"

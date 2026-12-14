@@ -48,10 +48,12 @@ export async function checkFolderFilter(page: Page, dialog: Locator, createReque
     await until(async () => releaseDirectory !== null, "the child listing request is held");
     await until(async () => eye.isDisabled(), "Show hidden waits while a folder opens");
     assert.equal(await eye.isDisabled(), true, "Show hidden cannot replace the folder being opened");
-    releaseDirectory?.();
+    // set inside the route handler, which the flow analysis cannot see
+    (releaseDirectory as (() => void) | null)?.();
     await until(async () => (await filter.inputValue()) === "", "navigation clears the filter");
   } finally {
-    releaseDirectory?.();
+    // set inside the route handler, which the flow analysis cannot see
+    (releaseDirectory as (() => void) | null)?.();
     await page.unroute("**/api/workspace/directories**", holdDirectory);
   }
   const directory = dialog.getByLabel(/^Directory/);

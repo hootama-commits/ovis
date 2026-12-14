@@ -7,11 +7,11 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { withDemoBrowser } from "./demo-browser.ts";
 import { appFaces } from "./app-faces.ts";
-import { CLEAR_HISTORY } from "../server/herdr-core/attach-session.ts";
-import { SUPPORTED_ENTRIES } from "../src/lib/themes.generated.ts";
+import { CLEAR_HISTORY } from "../apps/host/herdr-core/attach-session.ts";
+import { SUPPORTED_ENTRIES } from "../apps/web/src/lib/themes.generated.ts";
 import { openLens } from "./header-lens.ts";
 
 interface Frame { type: string; pane_id?: string; data?: string; features?: string[] }

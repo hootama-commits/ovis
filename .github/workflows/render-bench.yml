@@ -1,0 +1,121 @@
+name: Render bench
+# Terminal rendering at 1, 15 and 50 panes, the base revision against this one in the same job
+# (scripts/render-bench-panes). Advisory: no ruleset requires it, and it does not run for the merge queue, whose groups
+# can hold a fork's change and would reach a self-hosted runner here. Making it required means giving it a hosted route
+# for merge_group first. Its verdict job reports whenever the bench runs or is skipped.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: render-bench-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  changes:
+    name: Detect renderer changes
+    # light: same-repository runs take a self-hosted Linux runner (CI_LIGHT_LABELS), fork pull requests stay GitHub-hosted
+    # (scripts/light-runner-workflow.test.ts)
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || fromJSON(github.ref == 'refs/heads/main' && vars.CI_MAIN_SELF_HOSTED_LABELS || vars.CI_LIGHT_LABELS || vars.CI_SELF_HOSTED_LABELS || '["self-hosted","self-hosted-ovis"]') }}
+    outputs:
+      renderer: ${{ steps.paths.outputs.renderer }}
+      base: ${{ steps.paths.outputs.base }}
+      linux: ${{ steps.route.outputs.linux }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: paths
+        name: Compare with the base revision
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # the base: a pull request's merge commit's first parent (the main it was made on, as ci.yml takes it), a push's
+          # previous main, and for a manual run the commit before this one. A base that cannot be found fails the run.
+          # a push whose previous main is not here is measured against HEAD^ whatever it changed, never skipped
+          known=true
+          if [ "$GITHUB_EVENT_NAME" = push ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            base=$BEFORE
+          else
+            base=$(git rev-parse --verify 'HEAD^1')
+            if [ "$GITHUB_EVENT_NAME" = push ]; then known=false; fi
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || [ "$known" = false ] || git diff --name-only "$base" HEAD \
+            | grep -qE '^(packages/ghostty-wasm/|(apps/web/)?src/lib/|(apps/web/)?src/fonts/|(apps/web/)?src/components/PaneTerminal|scripts/render-bench-panes/|scripts/(chrome-path|app-context)\.ts$|scripts/(ci-chromium|ci-drop-microsoft-apt)\.sh$|package\.json$|bun\.lock$|\.github/workflows/render-bench\.yml$)'; then
+            echo "renderer=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "renderer=false" >> "$GITHUB_OUTPUT"
+          fi
+      - id: route
+        name: Pick the runner
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          VM_LABELS: ${{ vars.CI_VM_LABELS }}
+        run: |
+          # the cloud VM runners, the class baseline.json was recorded on; a fork's pull request never leaves the hosted
+          # image (the runners refuse its code too: scripts/self-hosted-runner/job-started.sh), nor does a run where
+          # CI_VM_LABELS is not a self-hosted label list. On the hosted image the busier rows are reported inconclusive
+          vm=$(jq -ce 'if type == "array" and length > 0 and all(.[]; type == "string") and any(.[]; . == "self-hosted") then . else error("no") end' <<<"$VM_LABELS" 2>/dev/null || true)
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then vm=""; fi
+          echo "linux=${vm:-\"ubuntu-24.04\"}" >> "$GITHUB_OUTPUT"
+  bench:
+    name: Render bench (advisory)
+    needs: changes
+    if: needs.changes.outputs.renderer == 'true'
+    runs-on: ${{ fromJSON(needs.changes.outputs.linux) }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.4'
+          no-cache: true
+      - name: Measure the base and this revision
+        env:
+          BASE: ${{ needs.changes.outputs.base }}
+          ON_MAIN: ${{ github.event_name == 'push' }}
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/render-bench-panes.XXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir "$scratch/base"
+          git archive "$BASE" | tar -x -C "$scratch/base"
+          # both sides are measured by this revision's harness
+          rm -rf "$scratch/base/scripts/render-bench-panes"
+          cp -R scripts/render-bench-panes "$scratch/base/scripts/"
+          (cd "$scratch/base" && bun install --frozen-lockfile)
+          bun install --frozen-lockfile
+          chrome=$(bash scripts/ci-chromium.sh)
+          main=()
+          if [ "$ON_MAIN" = true ]; then main=(--main); fi
+          CHROME_PATH="$chrome" bun scripts/render-bench-panes/run.ts --base "$scratch/base" --out "$RUNNER_TEMP/render-bench-panes.json" "${main[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: render-bench-panes
+          path: ${{ runner.temp }}/render-bench-panes.json
+          if-no-files-found: ignore
+  verdict:
+    name: Render bench verdict
+    needs: [changes, bench]
+    if: always()
+    # light, as Detect renderer changes
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || fromJSON(github.ref == 'refs/heads/main' && vars.CI_MAIN_SELF_HOSTED_LABELS || vars.CI_LIGHT_LABELS || vars.CI_SELF_HOSTED_LABELS || '["self-hosted","self-hosted-ovis"]') }}
+    steps:
+      - name: Pass when the bench passed or had nothing to measure
+        env:
+          RESULT: ${{ needs.bench.result }}
+          CHANGES: ${{ needs.changes.result }}
+        run: |
+          if [ "$CHANGES" != success ]; then echo "render bench: change detection $CHANGES"; exit 1; fi
+          case "$RESULT" in
+            success|skipped) exit 0 ;;
+            *) echo "render bench: $RESULT"; exit 1 ;;
+          esac

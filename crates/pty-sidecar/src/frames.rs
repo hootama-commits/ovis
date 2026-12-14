@@ -1,4 +1,3 @@
-
 use serde_json::Value;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -25,7 +24,10 @@ pub fn parse(line: &str) -> Option<Frame> {
             Some(Value::String(text)) => Some(Frame::Input(text)),
             _ => None,
         },
-        "r" => Some(Frame::Resize(js_dimension(value.get("c")), js_dimension(value.get("r")))),
+        "r" => Some(Frame::Resize(
+            js_dimension(value.get("c")),
+            js_dimension(value.get("r")),
+        )),
         "p" => Some(Frame::Pause(value.get("paused")?.as_bool()?)),
         "w" => Some(Frame::Winch),
         _ => None,
@@ -40,7 +42,10 @@ pub fn js_parse_int(text: &str) -> Option<i64> {
         Some(b'+') => (false, &text[1..]),
         _ => (false, text),
     };
-    let end = digits.bytes().position(|byte| !byte.is_ascii_digit()).unwrap_or(digits.len());
+    let end = digits
+        .bytes()
+        .position(|byte| !byte.is_ascii_digit())
+        .unwrap_or(digits.len());
     if end == 0 {
         return None;
     }
@@ -62,7 +67,10 @@ fn js_dimension(value: Option<&Value>) -> u16 {
         Some(Value::Number(number)) => match number.as_i64() {
             Some(int) => Some(int),
             // String() of a float under 1e21 is its decimal form, which parseInt cuts at the point
-            None => number.as_f64().filter(|float| float.abs() < 1e21).map(|float| float.trunc() as i64),
+            None => number
+                .as_f64()
+                .filter(|float| float.abs() < 1e21)
+                .map(|float| float.trunc() as i64),
         },
         Some(Value::String(text)) => js_parse_int(text),
         _ => None,
@@ -93,7 +101,8 @@ pub fn replace_lone_surrogates(json: &str) -> Option<String> {
             at += 2;
             continue;
         };
-        let paired = (0xD800..0xDC00).contains(&unit) && unit_at(at + 6).is_some_and(|low| (0xDC00..0xE000).contains(&low));
+        let paired = (0xD800..0xDC00).contains(&unit)
+            && unit_at(at + 6).is_some_and(|low| (0xDC00..0xE000).contains(&low));
         if paired {
             at += 12;
         } else if (0xD800..0xE000).contains(&unit) {
@@ -118,11 +127,26 @@ mod tests {
 
     #[test]
     fn reads_every_frame() {
-        assert_eq!(parse(r#"{"t":"i","d":"ls\r"}"#), Some(Frame::Input("ls\r".into())));
-        assert_eq!(parse(r#"{"t":"i","d":"\u001b[A한🙂"}"#), Some(Frame::Input("\u{1b}[A한🙂".into())));
-        assert_eq!(parse(r#"{"t":"r","c":93,"r":37}"#), Some(Frame::Resize(93, 37)));
-        assert_eq!(parse(r#"{"t":"p","paused":true}"#), Some(Frame::Pause(true)));
-        assert_eq!(parse(r#"{"t":"p","paused":false}"#), Some(Frame::Pause(false)));
+        assert_eq!(
+            parse(r#"{"t":"i","d":"ls\r"}"#),
+            Some(Frame::Input("ls\r".into()))
+        );
+        assert_eq!(
+            parse(r#"{"t":"i","d":"\u001b[A한🙂"}"#),
+            Some(Frame::Input("\u{1b}[A한🙂".into()))
+        );
+        assert_eq!(
+            parse(r#"{"t":"r","c":93,"r":37}"#),
+            Some(Frame::Resize(93, 37))
+        );
+        assert_eq!(
+            parse(r#"{"t":"p","paused":true}"#),
+            Some(Frame::Pause(true))
+        );
+        assert_eq!(
+            parse(r#"{"t":"p","paused":false}"#),
+            Some(Frame::Pause(false))
+        );
         assert_eq!(parse(r#"{"t":"w"}"#), Some(Frame::Winch));
     }
 
@@ -137,11 +161,23 @@ mod tests {
 
     #[test]
     fn clamps_sizes_as_parse_int_does() {
-        assert_eq!(parse(r#"{"t":"r","c":0,"r":-3}"#), Some(Frame::Resize(1, 1)));
-        assert_eq!(parse(r#"{"t":"r","c":5000,"r":1000}"#), Some(Frame::Resize(1000, 1000)));
-        assert_eq!(parse(r#"{"t":"r","c":93.9,"r":"41px"}"#), Some(Frame::Resize(93, 41)));
+        assert_eq!(
+            parse(r#"{"t":"r","c":0,"r":-3}"#),
+            Some(Frame::Resize(1, 1))
+        );
+        assert_eq!(
+            parse(r#"{"t":"r","c":5000,"r":1000}"#),
+            Some(Frame::Resize(1000, 1000))
+        );
+        assert_eq!(
+            parse(r#"{"t":"r","c":93.9,"r":"41px"}"#),
+            Some(Frame::Resize(93, 41))
+        );
         assert_eq!(parse(r#"{"t":"r","c":null}"#), Some(Frame::Resize(1, 1)));
-        assert_eq!(parse(r#"{"t":"r","c":1e300,"r":true}"#), Some(Frame::Resize(1, 1)));
+        assert_eq!(
+            parse(r#"{"t":"r","c":1e300,"r":true}"#),
+            Some(Frame::Resize(1, 1))
+        );
     }
 
     #[test]
@@ -156,9 +192,18 @@ mod tests {
 
     #[test]
     fn writes_a_lone_surrogate_as_the_replacement_character() {
-        assert_eq!(parse(r#"{"t":"i","d":"a\ud83db"}"#), Some(Frame::Input("a\u{fffd}b".into())));
-        assert_eq!(parse(r#"{"t":"i","d":"\udc00\ud83d"}"#), Some(Frame::Input("\u{fffd}\u{fffd}".into())));
-        assert_eq!(parse(r#"{"t":"i","d":"\ud83d\ude42\ud83d"}"#), Some(Frame::Input("🙂\u{fffd}".into())));
+        assert_eq!(
+            parse(r#"{"t":"i","d":"a\ud83db"}"#),
+            Some(Frame::Input("a\u{fffd}b".into()))
+        );
+        assert_eq!(
+            parse(r#"{"t":"i","d":"\udc00\ud83d"}"#),
+            Some(Frame::Input("\u{fffd}\u{fffd}".into()))
+        );
+        assert_eq!(
+            parse(r#"{"t":"i","d":"\ud83d\ude42\ud83d"}"#),
+            Some(Frame::Input("🙂\u{fffd}".into()))
+        );
         assert_eq!(replace_lone_surrogates(r#"{"d":"\\ud83d"}"#), None);
         assert_eq!(replace_lone_surrogates(r#"{"d":"plain"}"#), None);
     }

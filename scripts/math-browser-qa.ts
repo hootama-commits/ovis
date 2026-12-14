@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "playwright-core";
-import { transcriptPage } from "../server/conversation.ts";
-import type { ConversationResponse } from "../shared/protocol.ts";
+import { transcriptPage } from "../apps/host/panes/transcript-pages.ts";
+import type { ConversationResponse } from "../packages/protocol/protocol.ts";
 import { withViteFixtureBrowser } from "./fixture-browser-harness.ts";
 
 let conversation!: ConversationResponse;
@@ -96,34 +96,51 @@ await withViteFixtureBrowser({
     await failedChunk;
     assert.equal(await offline.locator(".katex").count(), 0);
     assert.equal(await offline.getByText("\\(x^2\\)").count(), 1, "an expression KaTeX could not reach shows its source");
-    // the first load may abort several chunks (Vite preloads KaTeX's with its loader); count them once
+    // the first load asks for KaTeX's chunks as preloads and, without waiting for them, for its entry
+    // again as the import: each abort can be heard after the first failure, so count once all are over
+    // waitForFunction awaits the hook's promise once, under a deadline, where evaluate would wait for it unbounded
+    assert.equal(await (await offline.waitForFunction(() => window.qa.katex(), undefined, { timeout: 10_000 })).jsonValue(), "failed");
+    await offline.waitForFunction(() => (window as unknown as { preloading: number }).preloading === 0);
     const abortedFirst = aborted;
     write("Later: \\(z^2\\)");
     await offline.evaluate(() => window.qa.refresh());
     await offline.getByText("\\(z^2\\)").waitFor();
-    // a later expression does not ask again: Chrome would answer from the failed import without a
-    // fetch, so the recovery is the reload line (lib/lazyChunk.ts), not a retry
-    assert.equal(aborted, abortedFirst, "later expressions reuse the failed load without retrying");
     assert.equal(await offline.locator(".katex").count(), 0);
     const notice = offline.locator(".update-notice.is-warning");
     await notice.getByText("Part of the app could not load.").waitFor({ timeout: 5_000 });
+    // a later expression does not ask again: the recovery is the reload line (lib/lazyChunk.ts), not a retry
+    assert.equal(aborted, abortedFirst, "later expressions reuse the failed load without retrying");
     assert.equal(reloads, 0, "the page is not reloaded until it is asked to be");
     await offline.unroute("**/*.js");
     await Promise.all([offline.waitForEvent("load"), notice.getByRole("button", { name: "Reload app" }).click()]);
     assert.equal(reloads, 1, "Reload app reloads the page");
-  });
+  }, (offline) => offline.addInitScript(() => {
+    // Vite's loader preloads with <link rel=modulepreload>: each tells by load or error that it is over
+    const page = window as unknown as { preloading: number };
+    page.preloading = 0;
+    new MutationObserver((records) => {
+      for (const record of records) for (const node of record.addedNodes) {
+        if (!(node instanceof HTMLLinkElement) || node.rel !== "modulepreload") continue;
+        page.preloading++;
+        const over = (): void => { page.preloading--; };
+        node.addEventListener("load", over, { once: true });
+        node.addEventListener("error", over, { once: true });
+      }
+    }).observe(document, { childList: true, subtree: true });
+  }));
 
   // a diagram chunk Mermaid loads on its own: its entry and the flowchart chunk load, then the
   // sequence diagram's is gone (a tab older than the server's build). Mermaid makes that a failed
   // render, as a diagram that does not parse is; Vite's loader still tells of it (lib/lazyChunk.ts)
   write("```mermaid\ngraph LR\n  A[Start] --> B[End]\n```");
   await open(async (diagrams) => {
-    await diagrams.locator(".markdown-mermaid svg").waitFor({ timeout: 15_000 });
+    // settled either way, so a render that failed is told apart from one still to come
+    await diagrams.locator(".markdown-mermaid svg, .markdown-code[data-state=failed]").first().waitFor({ timeout: 15_000 });
+    assert.equal(await diagrams.locator(".markdown-mermaid svg").count(), 1, "a diagram that loads is drawn");
     assert.equal(await diagrams.locator(".update-notice").count(), 0, "a diagram that loads asks for no reload");
     write("```mermaid\ngraph LR\n  A[Start --> \n```");
     await diagrams.evaluate(() => window.qa.refresh());
-    await diagrams.locator(".markdown-code").first().waitFor();
-    await diagrams.waitForTimeout(800); // fixed wait: no reload notice may appear for the syntax error
+    await diagrams.locator(".markdown-code[data-state=failed]").waitFor();
     assert.equal(await diagrams.locator(".update-notice").count(), 0, "a syntax error asks for no reload");
     const goneChunk = diagrams.waitForEvent("requestfailed", { predicate: (request) => /\/sequenceDiagram-[^/]+\.js$/.test(request.url()), timeout: 5_000 });
     await diagrams.route(/\/sequenceDiagram-[^/]+\.js$/, (route) => route.abort());

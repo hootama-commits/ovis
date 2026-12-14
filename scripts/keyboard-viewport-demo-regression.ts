@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { checkMobileViewport } from "./mobile-viewport-regression.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 

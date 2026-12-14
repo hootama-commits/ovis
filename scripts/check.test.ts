@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { CI_NODE_MAJOR, TEMP_FREE_FILES_MIN, tempFolders, tempShortage, DESK_WAIT_MS, HOST_LIMITS, MAX_LOCK_PORT, MAX_RUNS_LIMIT, acquire, acquireWaiting, takeTicket, ticketDesk, ticketPorts, applyHostLimits, checkoutIdentity, describeGroup, describeHolders, endGroup, holdFile, isolate, isolateParent, lock, lockPort, maxRuns, needsLock, plan, processStart, sanitizeCommand, slotsDir, takeoverLock, stopSessions, teardown, waitSeconds, warnNodeVersionMismatch } from "./check.ts";
+import { checkWithActionlintFixture } from "./check-actionlint-fixture.ts";
+import { withBuiltClient, CI_NODE_MAJOR, TEMP_FREE_FILES_MIN, tempFolders, tempShortage, DESK_WAIT_MS, HOST_LIMITS, MAX_LOCK_PORT, MAX_RUNS_LIMIT, acquire, acquireWaiting, takeTicket, ticketDesk, ticketPorts, applyHostLimits, checkoutIdentity, describeGroup, describeHolders, endGroup, holdFile, isolate, isolateParent, lock, lockPort, maxRuns, needsLock, plan, processStart, slotPort, slotsDir, takeoverLock, stopSessions, teardown, waitSeconds, warnNodeVersionMismatch } from "./check.ts";
+import { sanitizeCommand } from "./check-command.ts";
 
 const made: string[] = [];
 afterEach(() => { for (const path of made.splice(0)) rmSync(path, { recursive: true, force: true }); });
@@ -32,7 +34,8 @@ function freePortRange(count: number): number {
     const base = 20_000 + Math.floor(Math.random() * 12_000);
     const held: { stop: (force?: boolean) => void }[] = [];
     try {
-      for (let index = 0; base + index <= ticketPorts(base, count, count).at(-1)!; index++) held.push(Bun.listen({ hostname: "127.0.0.1", port: base + index, socket: { data() {} } }));
+      const last = Math.max(ticketPorts(base, count, count).at(-1)!, slotPort(base, count - 1));
+      for (let index = 0; base + index <= last; index++) held.push(Bun.listen({ hostname: "127.0.0.1", port: base + index, socket: { data() {} } }));
       return base;
     } catch {} finally {
       for (const listener of held) listener.stop(true);
@@ -85,14 +88,44 @@ describe("check environment", () => {
 
   it("acquires every slot and the admission port at the highest CHECK_LOCK_PORT it accepts", async () => {
     const base = lockPort({ CHECK_LOCK_PORT: String(MAX_LOCK_PORT) });
-    expect(ticketPorts(base, MAX_RUNS_LIMIT, MAX_RUNS_LIMIT).at(-1)).toBe(65535);
+    expect(slotPort(base, MAX_RUNS_LIMIT - 1)).toBe(65535);
     const top = { slots: MAX_RUNS_LIMIT, scan: MAX_RUNS_LIMIT, pid: process.pid, checkout: `/top-${process.pid}` };
     const held = await acquireWaiting({ ...top, base }, { waitMs: 10_000, pollMs: 20 });
     if (!("release" in held)) throw new Error(`the top lock range is held on this PC: ${describeHolders(held.holders)}`);
     held.release();
-    // one port higher and the last ticket port would be past 65535: that base is refused
-    expect(ticketPorts(MAX_LOCK_PORT + 1, MAX_RUNS_LIMIT, MAX_RUNS_LIMIT).at(-1)).toBe(65536);
+    // one port higher and the last slot's port would be past 65535: that base is refused
+    expect(slotPort(MAX_LOCK_PORT + 1, MAX_RUNS_LIMIT - 1)).toBe(65536);
     expect(() => lockPort({ CHECK_LOCK_PORT: String(MAX_LOCK_PORT + 1) })).toThrow("CHECK_LOCK_PORT");
+  });
+
+  it("keeps the admission port, the desk and the tickets where a check.ts that knew eight slots looks, and the slots past eight after the last ticket", () => {
+    const base = 41737;
+    // what that check.ts used: slots base..base+7, admission base+8, desk base+9, tickets base+10 to base+33
+    const before = { slots: Array.from({ length: 8 }, (_, index) => base + index), desk: base + 9, tickets: Array.from({ length: 24 }, (_, index) => base + 10 + index) };
+    expect(ticketDesk(base, 8, MAX_RUNS_LIMIT)).toBe(before.desk);
+    expect(ticketPorts(base, 3, MAX_RUNS_LIMIT)).toEqual(before.tickets);
+    expect(Array.from({ length: 8 }, (_, index) => slotPort(base, index))).toEqual(before.slots);
+    const later = Array.from({ length: MAX_RUNS_LIMIT - 8 }, (_, index) => slotPort(base, 8 + index));
+    expect(later).toEqual([41771, 41772, 41773, 41774]);
+    for (const port of later) expect([...before.slots, base + 8, before.desk, ...before.tickets]).not.toContain(port);
+  });
+
+  it("holds a ninth slot past the tickets when eight runs hold the first eight", async () => {
+    const base = freePortRange(MAX_RUNS_LIMIT);
+    const held: { release: () => void }[] = [];
+    try {
+      for (let index = 0; index < 8; index++) {
+        const result = await lock(slotPort(base, index), 600 + index, `/held-${index}`);
+        if (!("release" in result)) throw new Error("a slot port was taken");
+        held.push(result);
+      }
+      const ninth = await acquire({ slots: 9, scan: MAX_RUNS_LIMIT, base, pid: 700, checkout: "/ninth" });
+      if (!("release" in ninth)) throw new Error(`refused: ${describeHolders(ninth.holders)}`);
+      expect(ninth.port).toBe(slotPort(base, 8));
+      ninth.release();
+    } finally {
+      for (const each of held) each.release();
+    }
   });
 
   it("warns only when the local Node major differs from CI", () => {
@@ -595,7 +628,7 @@ describe("slots", () => {
         }
       });
       await Promise.all(ready);
-      for (const child of children) child.stdin.write("GO");
+      await Promise.all(children.map(async (child) => { await child.stdin.write("GO"); }));
       const outcomes = await Promise.all(readers.map(async (reader, index) => {
         while (!/RESULT .*\n/.test(output[index] ?? "")) {
           const { value, done } = await within(reader.read(), 5_000, `cross-base contender ${index} gave no result in round ${round}`);
@@ -605,7 +638,7 @@ describe("slots", () => {
         const result = /RESULT (.*)/.exec(output[index] ?? "")?.[1];
         return result?.startsWith("held ") ? "held" : result;
       }));
-      for (const child of children) { child.stdin.write("RELEASE"); child.stdin.end(); }
+      await Promise.all(children.map(async (child) => { await child.stdin.write("RELEASE"); await child.stdin.end(); }));
       await Promise.all(children.map(async (child) => {
         const stderr = await new Response(child.stderr).text();
         expect(await within(child.exited, 5_000, `cross-base contender timed out in round ${round}`), stderr).toBe(0);
@@ -900,7 +933,7 @@ describe("slots", () => {
     for (const value of ["7201", "-1", "1.5", "ten", " 30"]) expect(() => waitSeconds({ CHECK_WAIT_SECONDS: value })).toThrow("CHECK_WAIT_SECONDS");
   });
 
-  it("reads CHECK_MAX_RUNS as 1 to 8, else one slot per eight cores, from 1 to 2", () => {
+  it("reads CHECK_MAX_RUNS as 1 to 12, else one slot per eight cores, from 1 to 2", () => {
     expect(maxRuns({}, 32)).toBe(2);
     expect(maxRuns({}, 64)).toBe(2);
     expect(maxRuns({}, 16)).toBe(2);
@@ -908,8 +941,8 @@ describe("slots", () => {
     expect(maxRuns({}, 4)).toBe(1);
     expect(maxRuns({ CHECK_MAX_RUNS: "" }, 32)).toBe(2);
     expect(maxRuns({ CHECK_MAX_RUNS: "1" }, 32)).toBe(1);
-    expect(maxRuns({ CHECK_MAX_RUNS: "8" }, 4)).toBe(8);
-    for (const value of ["0", "9", "-1", "1.5", "two", " 3"]) expect(() => maxRuns({ CHECK_MAX_RUNS: value }, 32)).toThrow("CHECK_MAX_RUNS");
+    expect(maxRuns({ CHECK_MAX_RUNS: "12" }, 4)).toBe(12);
+    for (const value of ["0", "13", "-1", "1.5", "two", " 3"]) expect(() => maxRuns({ CHECK_MAX_RUNS: value }, 32)).toThrow("CHECK_MAX_RUNS");
   });
 
   it("lets a CI host's own limits replace the workflow's, and leaves them when the host names none", () => {
@@ -921,7 +954,7 @@ describe("slots", () => {
     const plain: Record<string, string | undefined> = { ...workflow };
     applyHostLimits(plain);
     expect(plain).toEqual(workflow);
-    const bad: Record<string, string | undefined> = { CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: "12" };
+    const bad: Record<string, string | undefined> = { CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: "13" };
     applyHostLimits(bad);
     expect(() => maxRuns(bad, 32)).toThrow("CHECK_MAX_RUNS");
   });
@@ -936,7 +969,7 @@ describe("slots", () => {
     expect(maxRuns(unnamed, 32)).toBe(3);
     const before: Record<string, string | undefined> = { CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: sentence };
     applyHostLimits(before);
-    expect(() => maxRuns(before, 32)).toThrow(`CHECK_MAX_RUNS must be a whole number from 1 to 8, not "${sentence}"`);
+    expect(() => maxRuns(before, 32)).toThrow(`CHECK_MAX_RUNS must be a whole number from 1 to 12, not "${sentence}"`);
     const plain: Record<string, string | undefined> = { CHECK_MAX_RUNS: "3", CHECK_SLOTS_MAX_RUNS: "6" };
     applyHostLimits(plain);
     expect(maxRuns(plain, 32)).toBe(3);
@@ -951,14 +984,14 @@ describe("slots", () => {
   });
 
   it("applies a CI host's limits before a run takes a slot", () => {
-    const env: Record<string, string | undefined> = { ...process.env, CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: "12" };
+    const env: Record<string, string | undefined> = { ...process.env, CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: "13" };
     for (const name of ["CHECK_DIR", "CHECK_REPORT", ...SLOTS_DIR_ENV]) delete env[name];
     const result = spawnSync(process.execPath, [fileURLToPath(new URL("./check.ts", import.meta.url)), "run", "--", "true"], {
       env, encoding: "utf8", timeout: 30_000,
     });
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(2);
-    expect(result.stderr).toContain("CHECK_MAX_RUNS must be a whole number from 1 to 8, not \"12\"");
+    expect(result.stderr).toContain("CHECK_MAX_RUNS must be a whole number from 1 to 12, not \"13\"");
   });
 
   it("refuses the paused contender when an earlier holder turns over to its checkout", async () => {
@@ -1708,7 +1741,8 @@ describe("check CLI teardown", () => {
   it.skipIf(process.platform !== "linux")("takes its slot in CHECK_SLOTS_DIR as a self-hosted runner's launcher names it, stops where a file is missing, and keeps a lock range of its own", () => {
     const { cwd, runCheck } = fixture(false);
     const dir = scratch();
-    for (let port = 41737; port <= ticketPorts(41737, MAX_RUNS_LIMIT, MAX_RUNS_LIMIT).at(-1)!; port++) writeFileSync(join(dir, String(port)), "");
+    const last = Math.max(ticketPorts(41737, MAX_RUNS_LIMIT, MAX_RUNS_LIMIT).at(-1)!, slotPort(41737, MAX_RUNS_LIMIT - 1));
+    for (let port = 41737; port <= last; port++) writeFileSync(join(dir, String(port)), "");
     const probe = `"${process.execPath}" -e 'const { lock } = await import(process.env.CHECK_SCRIPT); console.log("SLOT " + JSON.stringify(await lock(41737, 1, "/probe", process.env.CHECK_SLOTS_DIR)));'`;
     const held = runCheck(probe, { CHECK_LOCK_PORT: undefined, CHECK_SLOTS_DIR: dir, CHECK_SCRIPT: checkScript, RUNNER_NAME: "runner-7" });
     expect(held.status).toBe(0);
@@ -1917,6 +1951,7 @@ describe("check CLI", () => {
         "generate:types": noOp,
         "generate:themes": noOp,
         typecheck: noOp,
+        lint: noOp,
         build: fixtureBuild,
         "test:unit": noOp,
       },
@@ -1924,17 +1959,13 @@ describe("check CLI", () => {
     git(cwd, "add", ".gitignore", "package.json");
     git(cwd, "commit", "-qm", "fixture");
 
-    const actionlintDirectory = join(cwd, "node_modules", ".cache", "actionlint-1.7.12");
-    mkdirSync(actionlintDirectory, { recursive: true });
-    const actionlint = join(actionlintDirectory, "actionlint");
-    writeFileSync(actionlint, "#!/bin/sh\nexit 0\n");
-    chmodSync(actionlint, 0o755);
+    const script = checkWithActionlintFixture(cwd);
 
     const env: Record<string, string | undefined> = { ...process.env, CHECK_DIR: ".check" };
     delete env["CHECK_REPORT"];
     delete env["GITHUB_EVENT_NAME"];
     delete env["GITHUB_EVENT_PATH"];
-    const runCheck = () => spawnSync(process.execPath, [fileURLToPath(new URL("./check.ts", import.meta.url)), "fast"], {
+    const runCheck = () => spawnSync(process.execPath, [script, "fast"], {
       cwd,
       env,
       encoding: "utf8",
@@ -1962,6 +1993,7 @@ describe("check CLI", () => {
         "generate:types": noOp,
         "generate:themes": noOp,
         typecheck: noOp,
+        lint: noOp,
         build: fixtureBuild,
         "test:unit": "git init -q nested && node -e \"require('node:fs').writeFileSync('nested/source.txt','fixture')\"",
       },
@@ -1991,7 +2023,7 @@ describe("check CLI", () => {
     rmSync(join(cwd, "dist"), { recursive: true });
     writeFileSync(join(cwd, "package.json"), JSON.stringify({
       name: "check-cli-fixture",
-      scripts: { "generate:types": noOp, "generate:themes": noOp, typecheck: noOp, build: noOp, "test:unit": noOp },
+      scripts: { "generate:types": noOp, "generate:themes": noOp, typecheck: noOp, lint: noOp, build: noOp, "test:unit": noOp },
     }));
     const missingBuild = runCheck();
     expect(missingBuild.status).toBe(1);
@@ -2015,16 +2047,13 @@ describe("check CLI", () => {
         "generate:types": 'node -e "require(\'node:fs\').writeFileSync(\'ran\',\'\')" --',
         "generate:themes": noOp,
         typecheck: noOp,
+        lint: noOp,
         build: 'node -e "const fs=require(\'node:fs\');fs.mkdirSync(\'dist\',{recursive:true});fs.writeFileSync(\'dist/index.html\',\'fixture\')"',
         "test:unit": noOp,
       },
     }));
     git(cwd, "add", ".gitignore", "package.json");
     git(cwd, "commit", "-qm", "fixture");
-    const actionlintDirectory = join(cwd, "node_modules", ".cache", "actionlint-1.7.12");
-    mkdirSync(actionlintDirectory, { recursive: true });
-    writeFileSync(join(actionlintDirectory, "actionlint"), "#!/bin/sh\nexit 0\n");
-    chmodSync(join(actionlintDirectory, "actionlint"), 0o755);
     const marker = join(cwd, "node_modules", ".cache", "check", "checkout.lock.check-lock");
     mkdirSync(join(cwd, "node_modules", ".cache", "check"), { recursive: true });
     const holder = JSON.stringify({ pid: process.pid, checkout: "/the-other-run" });
@@ -2056,20 +2085,18 @@ describe("check CLI", () => {
         "generate:types": noOp,
         "generate:themes": noOp,
         typecheck: noOp,
+        lint: noOp,
         build: 'node -e "const fs=require(\'node:fs\');fs.mkdirSync(\'dist\',{recursive:true});fs.writeFileSync(\'dist/index.html\',\'fixture\')"',
         "test:unit": 'node -e "require(\'node:fs\').writeFileSync(\'tracked.txt\',\'after\')"',
       },
     }));
     git(cwd, "add", ".gitignore", "package.json", "tracked.txt");
     git(cwd, "commit", "-qm", "fixture");
-    const actionlintDirectory = join(cwd, "node_modules", ".cache", "actionlint-1.7.12");
-    mkdirSync(actionlintDirectory, { recursive: true });
-    writeFileSync(join(actionlintDirectory, "actionlint"), "#!/bin/sh\nexit 0\n");
-    chmodSync(join(actionlintDirectory, "actionlint"), 0o755);
+    const script = checkWithActionlintFixture(cwd);
     const env: Record<string, string | undefined> = { ...process.env, CHECK_DIR: ".check" };
     for (const name of ["CHECK_REPORT", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH"]) delete env[name];
 
-    const result = spawnSync(process.execPath, [fileURLToPath(new URL("./check.ts", import.meta.url)), "fast"], { cwd, env, encoding: "utf8", timeout: 30_000 });
+    const result = spawnSync(process.execPath, [script, "fast"], { cwd, env, encoding: "utf8", timeout: 30_000 });
 
     expect(result.status).toBe(1);
     const reportPath = join(cwd, ".check", "report.json");
@@ -2096,21 +2123,19 @@ describe("check CLI", () => {
       scripts: {
         "generate:types": noOp,
         "generate:themes": noOp,
-        typecheck: 'node -e "require(\'node:fs\').readFileSync(\'node_modules/handshake\');process.exit(2)"',
+        typecheck: 'node -e "const fs=require(\'node:fs\');fs.writeFileSync(\'node_modules/pc-row-rule\',String(process.env.OVIS_PC_ROW_RULE));fs.readFileSync(\'node_modules/handshake\');process.exit(2)"',
         build: 'node -e "const fs=require(\'node:fs\');fs.mkdirSync(\'dist\',{recursive:true});fs.writeFileSync(\'dist/index.html\',\'fixture\')"',
         "test:unit": 'node -e "require(\'node:fs\').writeFileSync(\'node_modules/handshake\',\'unit tests started\')"',
       },
     }));
     git(cwd, "add", ".gitignore", "package.json");
     git(cwd, "commit", "-qm", "fixture");
-    const actionlintDirectory = join(cwd, "node_modules", ".cache", "actionlint-1.7.12");
-    mkdirSync(actionlintDirectory, { recursive: true });
-    writeFileSync(join(actionlintDirectory, "actionlint"), "#!/bin/sh\nexit 0\n");
-    chmodSync(join(actionlintDirectory, "actionlint"), 0o755);
-    const env: Record<string, string | undefined> = { ...process.env, CHECK_DIR: ".check" };
+    const script = checkWithActionlintFixture(cwd);
+    // "0" from the caller, so the "1" typecheck gets can only come from check itself
+    const env: Record<string, string | undefined> = { ...process.env, CHECK_DIR: ".check", OVIS_PC_ROW_RULE: "0" };
     for (const name of ["CHECK_REPORT", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH"]) delete env[name];
 
-    const result = spawnSync(process.execPath, [fileURLToPath(new URL("./check.ts", import.meta.url)), "fast"], { cwd, env, encoding: "utf8", timeout: 30_000 });
+    const result = spawnSync(process.execPath, [script, "fast"], { cwd, env, encoding: "utf8", timeout: 30_000 });
 
     expect(result.status).toBe(2);
     const report = JSON.parse(readFileSync(join(cwd, ".check", "report.json"), "utf8")) as { steps: { name: string; status: string; exitCode: number | null }[]; errors: string[] };
@@ -2119,5 +2144,15 @@ describe("check CLI", () => {
     expect(step("build")).toMatchObject({ status: "success" });
     expect(step("unit tests")).toMatchObject({ status: "success" });
     expect(report.errors).toEqual(["typecheck exited with code 2"]);
+    expect(readFileSync(join(cwd, "node_modules", "pc-row-rule"), "utf8"), "a check run asks typecheck for the PC row rule").toBe("1");
   }, 60_000);
+});
+
+describe("withBuiltClient", () => {
+  it("hands the commands and lanes after this run's build its dist/ through a variable the browser scripts alone read, never OVIS_ASSETS", () => {
+    expect(withBuiltClient({ PATH: "/bin" }, "/repo")).toEqual({ PATH: "/bin", OVIS_TEST_CLIENT_DIR: "/repo/dist" });
+    // a server a command runs as an install of its own still reads the OVIS_ASSETS it was given, or none
+    expect(withBuiltClient({ OVIS_ASSETS: "/srv/ovis" }, "/repo")).toEqual({ OVIS_ASSETS: "/srv/ovis", OVIS_TEST_CLIENT_DIR: "/repo/dist" });
+    expect(withBuiltClient({ OVIS_TEST_CLIENT_DIR: "/given/dist" }, "/repo")).toEqual({ OVIS_TEST_CLIENT_DIR: "/given/dist" });
+  });
 });

@@ -1,17 +1,19 @@
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { PcAccountState } from "../server/account/pc-binding.ts";
-import { RelayService } from "../server/relay/service.ts";
-import { startBunRelay } from "../relay/bun.ts";
-import { FakeAccountService } from "../shared/account-service-fake.ts";
+import { createServer } from "../apps/host/index.ts";
+import { PcAccountState } from "../apps/host/account/pc-binding.ts";
+import { RelayService } from "../apps/host/relay/service.ts";
+import { startBunRelay } from "../apps/relay/bun.ts";
+import { FakeAccountService } from "../packages/mux/account-service-fake.ts";
 import { chromePath } from "./chrome-path.ts";
 import { openSettingsPage, sheetRisen } from "./settings-page.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
+await ensureBuiltClient("pc-add-guidance-regression");
+await import("./test-herdr.ts");
 const dir = mkdtempSync(join(tmpdir(), "pc-add-guidance-"));
 const evidence = process.env["UI_EVIDENCE_DIR"];
 if (!evidence) throw new Error("UI_EVIDENCE_DIR must name disposable evidence storage");
@@ -28,7 +30,7 @@ const service = new RelayService({ stateDir: dir, relay: `wss://127.0.0.1:${rela
   const target = new URL(url);
   return new WebSocket(`ws://127.0.0.1:${relay.port}${target.pathname}${target.search}`);
 } });
-const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir: dir, token: "", platform: "linux",
+const app = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", stateDir: dir, token: "", platform: "linux",
   accountOpensAll: true, tailscaleOwner: "fixture@example.test", sidecar: false, registerBridge: false,
   relay: service, accountService: { url: serviceUrl, fetch: account.fetch } });
 const base = `http://127.0.0.1:${app.port}`;
@@ -78,6 +80,6 @@ try {
     } finally { await context.close(); }
   }
 } finally {
-  await browser.close(); await app.stop(); await service.shutdown(); relay.stop();
+  await browser.close(); await app.stop(); await service.shutdown(); await relay.stop();
   rmSync(dir, { recursive: true, force: true });
 }

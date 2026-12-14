@@ -1,11 +1,11 @@
 import { join } from "node:path";
-import { zstdStream } from "../shared/terminal-zstd.ts";
+import { zstdStream } from "../packages/protocol/terminal-zstd.ts";
 
 interface PtyFrame { pane_id: string; data: string; zstd?: string; flow?: { stream_id: string; offset: number } }
 
 /**
  * The terminal text of each `pty-data` frame one socket receives, as the app reads it: a check that taps the browser's
- * WebSocket sees the wire, where output the app offered to take compressed comes as `zstd` (shared/terminal-zstd.ts).
+ * WebSocket sees the wire, where output the app offered to take compressed comes as `zstd` (packages/protocol/terminal-zstd.ts).
  * One reader per socket, fed every frame of that socket in order.
  */
 export function ptyFrameText(): (frame: PtyFrame) => string {

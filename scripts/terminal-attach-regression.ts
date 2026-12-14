@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import { workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import type { Browser, Page, Response } from "playwright-core";
 
 const quoted = (path: string): string => `'${path.replaceAll("'", "'\\''")}'`;

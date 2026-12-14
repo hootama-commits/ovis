@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { isolate } from "./check.ts";
+import { refuseHeavyHere } from "./no-heavy-here.ts";
 
 /**
  * Runs `run` on a herdr session, config and state of its own, and stops that session after: a browser script
@@ -7,9 +8,19 @@ import { isolate } from "./check.ts";
  * it, though both inherit the lane's one `check run` session. `what` names the run in its errors. Call it before
  * anything imports scripts/test-herdr.ts, which starts the session the environment names.
  */
-export async function runOnOwnHerdr(what: string, run: () => Promise<unknown>): Promise<void> {
+/**
+ * What refuses `what` before it touches anything: a PC marked no-heavy-here, a live run (HERDR_TEST_LIVE=1) and a unit
+ * run (HERDR_TEST_MODE=unit). A runner that prepares something first (scripts/ui-contexts-run.ts builds the web client)
+ * asks this before it.
+ */
+export function refuseOwnHerdr(what: string): void {
+  refuseHeavyHere(what);
   if (process.env.HERDR_TEST_LIVE === "1") throw new Error(`Cannot run live ${what} with HERDR_TEST_LIVE=1`);
   if (process.env.HERDR_TEST_MODE === "unit") throw new Error(`HERDR_TEST_MODE=unit cannot run live ${what}`);
+}
+
+export async function runOnOwnHerdr(what: string, run: () => Promise<unknown>): Promise<void> {
+  refuseOwnHerdr(what);
 
   const herdr = process.env.OVIS_HERDR_BIN || Bun.which("herdr");
   if (!herdr) throw new Error(`${what} require OVIS_HERDR_BIN or a herdr binary on PATH`);
@@ -45,7 +56,7 @@ export async function runOnOwnHerdr(what: string, run: () => Promise<unknown>): 
     });
     stopped = result.exitCode === 0;
     if (stopped) {
-      const { ping } = await import("../server/herdr/client.ts");
+      const { ping } = await import("../apps/host/herdr/client.ts");
       const deadline = Date.now() + 10_000;
       while (await ping(socket).then(() => true, () => false)) {
         if (Date.now() >= deadline) {

@@ -5,14 +5,14 @@
  */
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { withDemoBrowser } from "./demo-browser.ts";
 import { openSettingsFolds } from "./settings-page.ts";
 import { shownRows } from "./shown-rows.ts";
 import { squarePng } from "./terminal-demo-pictures.ts";
 
 interface ImagesFixture { print(data: string): void }
-interface ImagesConfig { core?: boolean; first?: string }
+interface ImagesConfig { core?: boolean; first?: string | undefined }
 declare global { interface Window { imagesFixture: ImagesFixture; imagesConfig?: ImagesConfig } }
 
 function installImagesFixture(): void {

@@ -1,11 +1,11 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { normalizeThemeValue } from "../src/lib/themeCss.ts";
-import { terminalTheme, themeColor } from "../src/lib/settings.ts";
+import { normalizeThemeValue } from "../apps/web/src/lib/themeCss.ts";
+import { terminalTheme, themeColor } from "../apps/web/src/lib/settings.ts";
 
 // Freezes the six legacy palette-modes (amber, charcoal, catppuccin in dark and light) as
-// src/lib/themes.legacy-baseline.json, the permanent parity oracle src/lib/themes.parity.test.ts
-// checks the current src/styles.css against. One shot: it ran once on the pre-refactor tree and
+// apps/web/src/lib/themes.legacy-baseline.json, the permanent parity oracle apps/web/src/lib/themes.parity.test.ts
+// checks the current apps/web/src/styles.css against. One shot: it ran once on the pre-refactor tree and
 // refuses to overwrite the baseline, which is never regenerated.
 
 export type LegacyMode = "dark" | "light";
@@ -58,7 +58,7 @@ const sorted = (value: unknown): unknown =>
     ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, inner]) => [key, sorted(inner)]))
     : value;
 
-export const BASELINE_PATH = join(import.meta.dir, "..", "src", "lib", "themes.legacy-baseline.json");
+export const BASELINE_PATH = join(import.meta.dir, "../apps/web/src/lib/themes.legacy-baseline.json");
 
 if (import.meta.main) {
   if (existsSync(BASELINE_PATH)) throw new Error(`${BASELINE_PATH} is frozen: the legacy baseline is never regenerated`);
@@ -67,8 +67,8 @@ if (import.meta.main) {
     if (run.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr.toString()}`);
     return run.stdout.toString().trim();
   };
-  if (git("status", "--porcelain", "--", "src/styles.css") !== "") throw new Error("src/styles.css differs from HEAD: the baseline is taken from a committed stylesheet");
-  const css = readFileSync(join(import.meta.dir, "..", "src", "styles.css"), "utf8");
+  if (git("status", "--porcelain", "--", "apps/web/src/styles.css") !== "") throw new Error("apps/web/src/styles.css differs from HEAD: the baseline is taken from a committed stylesheet");
+  const css = readFileSync(join(import.meta.dir, "../apps/web/src/styles.css"), "utf8");
   const cascades = LEGACY_COMBOS.map(({ palette, mode }) => ({ palette, mode, ...legacyCascade(css, palette, mode) }));
   const colors = new Set(cascades.flatMap(({ resolved }) => Object.keys(resolved).filter((name) => COLOR.test(resolved[name]!))));
   const pick = (values: Record<string, string>) => Object.fromEntries(Object.entries(values).filter(([name]) => colors.has(name)));
@@ -78,7 +78,7 @@ if (import.meta.main) {
     terminal: terminalTheme(mode, palette),
     themeColor: themeColor(mode, palette),
   }]));
-  const source = { commit: git("rev-parse", "HEAD"), css: "src/styles.css", terminal: "src/lib/settings.ts terminalTheme()", themeColor: "src/lib/settings.ts themeColor()" };
+  const source = { commit: git("rev-parse", "HEAD"), css: "apps/web/src/styles.css", terminal: "apps/web/src/lib/settings.ts terminalTheme()", themeColor: "apps/web/src/lib/settings.ts themeColor()" };
   writeFileSync(BASELINE_PATH, `${JSON.stringify(sorted({ source, combos }), null, 2)}\n`);
   console.log(`froze ${Object.keys(combos).length} combos x ${colors.size} color properties from ${source.commit} into ${BASELINE_PATH}`);
 }

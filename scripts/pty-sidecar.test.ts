@@ -1,15 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { ACP_KEEPER, architectures, assetFile, crateTree, expectedArchitectures, install, OVIS_LAUNCHER, TREE_RELEASE, type Manifest } from "./pty-sidecar.ts";
+import { dirname, join } from "node:path";
+import { architectures, assetFile, crateTree, expectedArchitectures, install, OVIS_LAUNCHER, TREE_RELEASE, type Manifest } from "./pty-sidecar.ts";
 
+import { parseWorkflow, runScript } from "./shell-workflow-rules.ts";
+import { tagTree } from "./tag-tree.ts";
 import { generateKeyPair, PTY_ASSETS, SERVER_PLATFORMS, releaseFile, DIST_ARCHIVE, signManifest, writeManifest, RELEASE_PUBLIC_KEY } from "./server-manifest.ts";
+import { testGitEnv } from "./test-git.ts";
 
 const version = (JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { version: string }).version;
 const HOST = "#!/bin/sh\nprintf 'pty-sidecar: usage: fixture\\n' >&2\nexit 2\n";
-const KEEPER = "#!/bin/sh\nprintf 'Usage: ovis-acp-keeper ROOT -- AGENT\\n' >&2\nexit 2\n";
 const LAUNCHER = "#!/bin/sh\nprintf 'Usage: ovis-launcher PLAN-COMMAND\\n' >&2\nexit 2\n";
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
@@ -144,14 +146,11 @@ describe("install", () => {
     files.clear();
     expect((await install({ releases, target: target(), platform: "linux-x64" })).message).toContain("HTTP 404");
     expect((await install({ releases, target: target(), platform: "win32-x64" })).message).toContain("no Rust PTY host for win32-x64");
-    expect((await install({ releases, target: target(), platform: "win32-x64", part: ACP_KEEPER })).message).toContain("no ACP keeper for win32-x64");
   });
 
-  describe.skipIf(!("tree" in crateTree(undefined, OVIS_LAUNCHER.crate)) || !("tree" in crateTree(undefined, ACP_KEEPER.crate)))("the Ovis launcher", () => {
+  describe.skipIf(!("tree" in crateTree(undefined, OVIS_LAUNCHER.crate)))("the Ovis launcher", () => {
     const launcherSources = crateTree(undefined, OVIS_LAUNCHER.crate);
     const launcherTree = "tree" in launcherSources ? launcherSources.tree : "";
-    const keeperSources = crateTree(undefined, ACP_KEEPER.crate);
-    const keeperTree = "tree" in keeperSources ? keeperSources.tree : "";
     const launcher = (at: string, binary: string, platform = "linux-x64", manifest: Partial<Manifest> = {}) => {
       const file = assetFile(OVIS_LAUNCHER, platform === "win32-x64" ? "windows-x64" : platform);
       files.set(`${at}/${file}`, binary);
@@ -170,80 +169,29 @@ describe("install", () => {
       // the manifest names the .exe for Windows; the fixture runs here, so the download and checks are what is tested
       expect((await install({ releases, target: launcherTarget(), platform: "win32-x64", part: OVIS_LAUNCHER })).ok).toBe(true);
       files.clear();
-      launcher(`/v${version}`, KEEPER, "linux-x64", { assets: { "linux-x64": { file: "ovis-launcher-linux-x64", sha256: sha256(KEEPER) } } });
+      launcher(`/v${version}`, HOST, "linux-x64", { assets: { "linux-x64": { file: "ovis-launcher-linux-x64", sha256: sha256(HOST) } } });
       const refused = launcherTarget();
       expect((await install({ releases, target: refused, platform: "linux-x64", part: OVIS_LAUNCHER })).message).toContain("does not run on this PC");
       expect(existsSync(refused)).toBe(false);
     });
 
-    it("takes it from the prerelease named for all three crate trees, never from a host-and-keeper one", async () => {
+    it("takes it from the prerelease named for both crate trees, never from a host-only one", async () => {
       files.clear();
       launcher(`/v${version}`, LAUNCHER, "linux-x64", { crate: "0".repeat(40) });
-      launcher(`/${TREE_RELEASE}${tree}-${keeperTree}`, LAUNCHER, "linux-x64", { crate: "1".repeat(40) });
-      launcher(`/${TREE_RELEASE}${tree}-${keeperTree}-${launcherTree}`, LAUNCHER, "linux-x64", { version: "0.0.1" });
+      launcher(`/${TREE_RELEASE}${tree}`, LAUNCHER, "linux-x64", { crate: "1".repeat(40) });
+      launcher(`/${TREE_RELEASE}${tree}-${launcherTree}`, LAUNCHER, "linux-x64", { version: "0.0.1" });
       const path = launcherTarget();
       expect((await install({ releases, target: path, platform: "linux-x64", part: OVIS_LAUNCHER })).ok).toBe(true);
       expect(readFileSync(path, "utf8")).toBe(LAUNCHER);
     });
   });
-
-  describe("the ACP keeper", () => {
-    const keeperSources = crateTree(undefined, ACP_KEEPER.crate);
-    const keeperTree = "tree" in keeperSources ? keeperSources.tree : "";
-    const keeper = (at: string, binary: string, manifest: Partial<Manifest> = {}) => {
-      files.set(`${at}/ovis-acp-keeper-linux-x64`, binary);
-      files.set(`${at}/ovis-acp-keeper.json`, JSON.stringify({
-        version, crate: keeperTree, assets: { "linux-x64": { file: "ovis-acp-keeper-linux-x64", sha256: sha256(KEEPER) } }, ...manifest,
-      }));
-    };
-    const keeperTarget = () => join(dir, crypto.randomUUID(), "ovis-acp-keeper");
-
-    it("installs from its own manifest, checked against its own crate tree, and a failure of either binary leaves the other's install alone", async () => {
-      files.clear();
-      publish(HOST);
-      keeper(`/v${version}`, KEEPER);
-      const [host, path] = [target(), keeperTarget()];
-      const results = await Promise.all([install({ releases, target: host, platform: "linux-x64" }), install({ releases, target: path, platform: "linux-x64", part: ACP_KEEPER })]);
-      expect(results).toEqual([{ ok: true, message: expect.stringContaining("Rust PTY host") }, { ok: true, message: expect.stringContaining("installed the ACP keeper") }]);
-      expect(readFileSync(path, "utf8")).toBe(KEEPER);
-      expect(JSON.parse(readFileSync(`${path}.json`, "utf8"))).toEqual({ crate: keeperTree, sha256: sha256(KEEPER), version });
-
-      keeper(`/v${version}`, `${KEEPER}# tampered\n`);
-      const broken = await Promise.all([install({ releases, target: target(), platform: "linux-x64" }), install({ releases, target: keeperTarget(), platform: "linux-x64", part: ACP_KEEPER })]);
-      expect(broken.map((result) => result.ok)).toEqual([true, false]);
-      expect(broken[1]!.message).toContain("does not match its SHA-256");
-
-      keeper(`/v${version}`, KEEPER);
-      publish(`${HOST}# tampered\n`);
-      const other = await Promise.all([install({ releases, target: target(), platform: "linux-x64" }), install({ releases, target: keeperTarget(), platform: "linux-x64", part: ACP_KEEPER })]);
-      expect(other.map((result) => result.ok)).toEqual([false, true]);
-    });
-
-    it("refuses a keeper that runs as the PTY host, or one built from other sources", async () => {
-      files.clear();
-      keeper(`/v${version}`, HOST, { assets: { "linux-x64": { file: "ovis-acp-keeper-linux-x64", sha256: sha256(HOST) } } });
-      expect((await install({ releases, target: keeperTarget(), platform: "linux-x64", part: ACP_KEEPER })).message).toContain("does not run on this PC");
-      keeper(`/v${version}`, KEEPER, { crate: tree });
-      expect((await install({ releases, target: keeperTarget(), platform: "linux-x64", part: ACP_KEEPER })).message).toContain("other crates/acp-keeper sources");
-    });
-
-    it("takes the keeper from the prerelease for both crate trees when the old host-only tag has another keeper", async () => {
-      files.clear();
-      keeper(`/v${version}`, KEEPER, { crate: "0".repeat(40) });
-      keeper(`/${TREE_RELEASE}${tree}`, KEEPER, { crate: "1".repeat(40) });
-      keeper(`/${TREE_RELEASE}${tree}-${keeperTree}`, KEEPER, { version: "0.0.1" });
-      const path = keeperTarget();
-      expect(await install({ releases, target: path, platform: "linux-x64", part: ACP_KEEPER })).toEqual({ ok: true, message: expect.stringContaining(`prerelease ${TREE_RELEASE}${tree.slice(0, 12)}`) });
-      expect(readFileSync(path, "utf8")).toBe(KEEPER);
-    });
-  });
 });
 
-describe.skipIf(!("tree" in crateTree()) || !("tree" in crateTree(undefined, ACP_KEEPER.crate)) || !("tree" in crateTree(undefined, OVIS_LAUNCHER.crate)))("manifest", () => {
+describe.skipIf(!("tree" in crateTree()) || !("tree" in crateTree(undefined, OVIS_LAUNCHER.crate)))("manifest", () => {
   const MANIFEST_CLI = join(import.meta.dir, "pty-sidecar.ts");
   function set(extra: string[] = []): string {
     const dir = mkdtempSync(join(tmpdir(), "ovis-pty-sidecar-manifest-"));
-    for (const name of ["ovis-pty-sidecar", "ovis-acp-keeper"]) for (const asset of ["linux-x64", "linux-arm64", "darwin-universal"]) writeFileSync(join(dir, `${name}-${asset}`), `${name} ${asset}`);
+    for (const asset of ["linux-x64", "linux-arm64", "darwin-universal"]) writeFileSync(join(dir, `ovis-pty-sidecar-${asset}`), `ovis-pty-sidecar ${asset}`);
     for (const asset of OVIS_LAUNCHER.assets) writeFileSync(join(dir, assetFile(OVIS_LAUNCHER, asset)), `ovis-launcher ${asset}`);
     for (const name of extra) writeFileSync(join(dir, name), "x");
     return dir;
@@ -254,128 +202,287 @@ describe.skipIf(!("tree" in crateTree()) || !("tree" in crateTree(undefined, ACP
     try {
       const run = Bun.spawnSync([process.execPath, MANIFEST_CLI, "manifest", dir], { stdout: "pipe", stderr: "pipe" });
       expect(run.exitCode).toBe(0);
-      for (const [name, crate] of [["ovis-pty-sidecar", crateTree()], ["ovis-acp-keeper", crateTree(undefined, ACP_KEEPER.crate)]] as const) {
-        const manifest = JSON.parse(readFileSync(join(dir, `${name}.json`), "utf8")) as Manifest;
-        expect(manifest.version).toBe(version);
-        expect(manifest.crate).toBe("tree" in crate ? crate.tree : "");
-        expect(manifest.assets["darwin-arm64"]).toEqual({ file: `${name}-darwin-universal`, sha256: sha256(`${name} darwin-universal`) });
-        expect(Object.keys(manifest.assets).sort()).toEqual(["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]);
-      }
+      const hostCrate = crateTree();
+      const manifest = JSON.parse(readFileSync(join(dir, "ovis-pty-sidecar.json"), "utf8")) as Manifest;
+      expect(manifest.version).toBe(version);
+      expect(manifest.crate).toBe("tree" in hostCrate ? hostCrate.tree : "");
+      expect(manifest.assets["darwin-arm64"]).toEqual({ file: "ovis-pty-sidecar-darwin-universal", sha256: sha256("ovis-pty-sidecar darwin-universal") });
+      expect(Object.keys(manifest.assets).sort()).toEqual(["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]);
       const launcher = JSON.parse(readFileSync(join(dir, "ovis-launcher.json"), "utf8")) as Manifest;
       const launcherTree = crateTree(undefined, OVIS_LAUNCHER.crate);
       expect(launcher.crate).toBe("tree" in launcherTree ? launcherTree.tree : "");
       expect(Object.keys(launcher.assets).sort()).toEqual(["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"]);
       expect(launcher.assets["win32-x64"]).toEqual({ file: "ovis-launcher-windows-x64.exe", sha256: sha256("ovis-launcher windows-x64") });
       const sums = readFileSync(join(dir, "SHA256SUMS"), "utf8").trim().split("\n");
-      expect(sums).toHaveLength(10);
-      expect(sums).toContain(`${sha256("ovis-acp-keeper linux-x64")}  ovis-acp-keeper-linux-x64`);
+      expect(sums).toHaveLength(7);
+      expect(sums).toContain(`${sha256("ovis-launcher linux-x64")}  ovis-launcher-linux-x64`);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it("refuses a set with a file no manifest names", () => {
-    const dir = set(["ovis-acp-keeper-win32-x64"]);
+    const dir = set(["ovis-launcher-win32-x64"]);
     try {
       const run = Bun.spawnSync([process.execPath, MANIFEST_CLI, "manifest", dir], { stdout: "pipe", stderr: "pipe" });
       expect(run.exitCode).not.toBe(0);
       expect(run.stderr.toString()).toContain("Unexpected files");
-      expect(existsSync(join(dir, "ovis-acp-keeper.json"))).toBe(false);
+      expect(existsSync(join(dir, "ovis-launcher.json"))).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
 
-describe("pty-sidecar-attach.sh", () => {
-  const ATTACH = join(import.meta.dir, "pty-sidecar-attach.sh");
+describe("pty-sidecar-attach.yml", () => {
   const LAUNCHERS = ["ovis-launcher-linux-x64", "ovis-launcher-linux-arm64", "ovis-launcher-darwin-universal", "ovis-launcher-windows-x64.exe"];
-  function attach(view: string | null, signed?: "good" | "changed", launcher = false): { code: number; uploads: string[]; stderr: string } {
-    const dir = mkdtempSync(join(tmpdir(), "ovis-pty-attach-"));
+  const KEEPERS = PTY_ASSETS.map((build) => "ovis-acp-keeper-" + build);
+  const SERVER = "ovis-server.json\novis-server.json.sig";
+  const COMPANION = "ovis-launcher-server.json\novis-launcher-server.json.sig";
+  const workflow = parseWorkflow(join(import.meta.dir, "..", ".github/workflows/pty-sidecar-attach.yml"));
+  const script = (job: string, name: string): string => workflow.jobs[job]!.steps!.find((step) => step.name === name)!.run!;
+  const STAGE = script("prepare", "Stage the Rust PTY host for the release");
+  const ATTACH = script("attach", "Attach the Rust PTY host to the release");
+  /** Runs between the two jobs: `staged` is attach's download, `assets` the release's asset list, `docs` its published files. */
+  type Between = (at: { staged: string; assets: string; docs: string }) => void;
+  type Result = { code: number; uploads: string[]; stderr: string; staged: boolean };
+  const uploads = (log: string): string[] => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((call) => call.startsWith("release upload")) : []);
+  const outputs = (text: string): Record<string, string> => Object.fromEntries([...text.matchAll(/^(\w+)<<(\w+)\n([\s\S]*?)\n\2$/gm)].map((match) => [match[1]!, match[3]!]));
+  /** A built set as the build job hands it over, in `checkout`'s pty-sidecar folder. */
+  function builtSet(checkout: string): string {
+    const set = join(checkout, "pty-sidecar");
+    mkdirSync(set, { recursive: true });
+    writeFileSync(join(set, "ovis-pty-sidecar.json"), JSON.stringify({ version }));
+    for (const build of PTY_ASSETS) writeFileSync(join(set, "ovis-pty-sidecar-" + build), "ovis-pty-sidecar" + build);
+    for (const name of ["ovis-launcher.json", "SHA256SUMS"]) writeFileSync(join(set, name), "metadata");
+    for (const file of LAUNCHERS) writeFileSync(join(set, file), file);
+    return set;
+  }
+  /** The published files a signed release holds besides the host, from the set's own bytes: what the tag's writeManifest signs. */
+  function publishedFiles(set: string, docs: string, companions: string[]): void {
+    for (const build of PTY_ASSETS) copyFileSync(join(set, "ovis-pty-sidecar-" + build), join(docs, "ovis-pty-sidecar-" + build));
+    for (const file of companions) {
+      if (existsSync(join(set, file))) copyFileSync(join(set, file), join(docs, file));
+      else writeFileSync(join(docs, file), file);
+    }
+    for (const file of [...SERVER_PLATFORMS.map(releaseFile), DIST_ARCHIVE]) writeFileSync(join(docs, file), file);
+  }
+  /** prepare's stage step in `checkout` (the tag's scripts), then, when it passes, attach's step on what it staged (as the artifact would carry it), against a fake gh serving `docs`. */
+  async function run(checkout: string, docs: string, view: string | null, between?: Between): Promise<Result> {
+    const dir = mkdtempSync(join(tmpdir(), "ovis-pty-attach-run-"));
     try {
-      const set = join(dir, "set");
-      mkdirSync(set);
-      writeFileSync(join(set, "ovis-pty-sidecar.json"), JSON.stringify({ version }));
-      for (const build of PTY_ASSETS) for (const prefix of ["ovis-pty-sidecar", "ovis-acp-keeper"]) writeFileSync(join(set, prefix + "-" + build), prefix + build);
-      for (const name of ["ovis-acp-keeper.json", "ovis-launcher.json", "SHA256SUMS"]) writeFileSync(join(set, name), "metadata");
-      for (const file of LAUNCHERS) writeFileSync(join(set, file), file);
-      const docs = join(dir, "docs"); mkdirSync(docs);
-      let script = ATTACH;
-      if (signed) {
-        const key = generateKeyPair();
-        for (const build of PTY_ASSETS) for (const prefix of ["ovis-pty-sidecar", "ovis-acp-keeper"]) copyFileSync(join(set, prefix + "-" + build), join(docs, prefix + "-" + build));
-        if (launcher) for (const file of LAUNCHERS) copyFileSync(join(set, file), join(docs, file));
-        for (const file of [...SERVER_PLATFORMS.map(releaseFile), DIST_ARCHIVE]) writeFileSync(join(docs, file), file);
-        writeManifest(docs, { version, sources: { server: "a".repeat(40), shared: "b".repeat(40) } }); signManifest(docs, key.privateKeyPem);
-        script = join(dir, "pty-sidecar-attach.sh");
-        for (const f of ["pty-sidecar-attach.sh", "verify-repair.ts", "release-assets.ts", "server-release-files.ts", "server-manifest.ts"]) copyFileSync(join(import.meta.dir, f), join(dir, f));
-        const verifier = join(dir, "server-manifest.ts"); writeFileSync(verifier, readFileSync(verifier, "utf8").replace(RELEASE_PUBLIC_KEY, key.publicKey));
-        if (signed === "changed") writeFileSync(join(set, "ovis-acp-keeper-linux-arm64"), "different build");
-      }
       const bin = join(dir, "bin");
       mkdirSync(bin);
       const log = join(dir, "gh.log");
       const assets = join(dir, "assets.txt");
-      if (view !== null) writeFileSync(assets, `${view}\n`);
-      const answer = view === null ? `echo "HTTP 502: Bad Gateway" >&2; exit 1` : `cat "${assets}"`;
-      writeFileSync(join(bin, "gh"), `#!/bin/sh\necho "$*" >> "${log}"\ncase "$2" in view) ${answer} ;; download) cp "${docs}/$5" "$7" ;; upload) exit 0 ;; esac\n`, { mode: 0o755 });
-      const run = Bun.spawnSync(["bash", script, `v${version}`, set], { env: { ...process.env, PATH: `${bin}:${process.env["PATH"]}` }, stdout: "pipe", stderr: "pipe" });
-      const calls = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : [];
-      return { code: run.exitCode, uploads: calls.filter((call) => call.startsWith("release upload")), stderr: run.stderr.toString() };
+      if (view !== null) writeFileSync(assets, view + "\n");
+      const answer = view === null ? 'echo "HTTP 502: Bad Gateway" >&2; exit 1' : 'cat "' + assets + '"';
+      writeFileSync(join(bin, "gh"), "#!/bin/sh\necho \"$*\" >> \"" + log + "\"\ncase \"$2\" in view) " + answer + " ;; download) cp \"" + docs + "/$5\" \"$7\" ;; upload) exit 0 ;; esac\n", { mode: 0o755 });
+      const output = join(dir, "output");
+      writeFileSync(output, "");
+      const env = { PATH: bin + ":" + dirname(process.execPath) + ":" + process.env["PATH"], RELEASE_TAG: "v" + version, GH_REPO: "o/r", GH_TOKEN: "t" };
+      const prepare = await runScript(STAGE, checkout, { ...env, GITHUB_OUTPUT: output });
+      if (prepare.code !== 0) return { code: prepare.code, uploads: uploads(log), stderr: prepare.output, staged: false };
+      const passed = outputs(readFileSync(output, "utf8"));
+      const runner = join(dir, "runner");
+      mkdirSync(runner);
+      cpSync(join(checkout, "pty-sidecar-attach"), join(runner, "pty-sidecar-attach"), { recursive: true });
+      between?.({ staged: join(runner, "pty-sidecar-attach"), assets, docs });
+      const attached = await runScript(ATTACH, runner, { ...env, SUMS: passed["sums"] ?? "", RELEASE_DOCS: passed["docs"] ?? "" });
+      return { code: attached.code, uploads: uploads(log), stderr: attached.output, staged: true };
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+  /** A repair checked by this checkout's checker, which reads no keeper. */
+  async function attach(view: string | null, signed?: "good" | "changed" | "host-changed", between?: Between): Promise<Result> {
+    const dir = mkdtempSync(join(tmpdir(), "ovis-pty-attach-"));
+    try {
+      const checkout = join(dir, "checkout");
+      const set = builtSet(checkout);
+      mkdirSync(join(checkout, "scripts"));
+      for (const f of ["verify-repair.ts", "release-assets.ts", "server-release-files.ts", "server-manifest.ts"]) copyFileSync(join(import.meta.dir, f), join(checkout, "scripts", f));
+      const docs = join(dir, "docs"); mkdirSync(docs);
+      if (signed) {
+        const key = generateKeyPair();
+        publishedFiles(set, docs, LAUNCHERS);
+        writeManifest(docs, { version, sources: { server: "a".repeat(40), shared: "b".repeat(40) } }); signManifest(docs, key.privateKeyPem);
+        const verifier = join(checkout, "scripts", "server-manifest.ts"); writeFileSync(verifier, readFileSync(verifier, "utf8").replace(RELEASE_PUBLIC_KEY, key.publicKey));
+        if (signed === "changed") writeFileSync(join(set, "ovis-launcher-linux-arm64"), "different build");
+        if (signed === "host-changed") writeFileSync(join(set, "ovis-pty-sidecar-" + PTY_ASSETS[0]), "different build");
+      }
+      return await run(checkout, docs, view, between);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
 
-  it("never uploads when the published keeper companion cannot be authenticated", () => {
-    const result = attach("ovis-acp-keeper-server.json\novis-acp-keeper-server.json.sig");
+  it("never uploads when the published launcher companion cannot be authenticated", async () => {
+    const result = await attach("ovis-server.json\n" + COMPANION);
     expect(result.code).not.toBe(0);
     expect(result.uploads).toEqual([]);
   });
 
-  it("refuses a rebuilt keeper that differs from the authenticated published bytes", () => {
-    const result = attach("ovis-acp-keeper-server.json", "changed");
+  it("refuses a rebuilt launcher that differs from the authenticated published bytes", async () => {
+    const result = await attach(SERVER + "\n" + COMPANION, "changed");
     expect(result.code).not.toBe(0);
+    expect(result.staged).toBe(false);
     expect(result.uploads).toEqual([]);
   });
 
-  it("repairs only the host on releases that never signed keepers", () => {
-    const result = attach("Ovis.dmg");
-    expect(result.code).toBe(0);
+  it("repairs only the host on releases that never signed launchers", async () => {
+    const result = await attach("Ovis.dmg");
+    expect(result.code, result.stderr).toBe(0);
     expect(result.uploads).toHaveLength(2);
-    expect(result.uploads.join(" ")).not.toContain("ovis-acp-keeper");
+    expect(result.uploads.join(" ")).not.toContain("ovis-launcher");
   });
 
-  it("uploads nothing when the release lookup fails, so a complete set is never half replaced", () => {
-    const result = attach(null);
+  it("checks the hosts against the signed server manifest on a release without launchers, and attaches no launcher", async () => {
+    const result = await attach(SERVER, "good");
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.uploads).toHaveLength(2);
+    expect(result.uploads.join(" ")).not.toContain("ovis-launcher");
+  });
+
+  it("refuses a rebuilt host that differs from the signed server manifest on a release without launchers", async () => {
+    const result = await attach(SERVER, "host-changed");
+    expect(result.code).not.toBe(0);
+    expect(result.staged).toBe(false);
+    expect(result.uploads).toEqual([]);
+  });
+
+  it("uploads nothing when the release lookup fails, so a complete set is never half replaced", async () => {
+    const result = await attach(null);
     expect(result.code).toBe(1);
     expect(result.uploads).toEqual([]);
     expect(result.stderr).toContain("nothing was uploaded");
   });
 
-  it("uploads nothing to a release that already has the host", () => {
-    const result = attach("ovis-pty-sidecar-linux-x64\novis-pty-sidecar.json");
+  it("uploads nothing to a release that already has the host", async () => {
+    const result = await attach("ovis-pty-sidecar-linux-x64\novis-pty-sidecar.json");
     expect(result.code).toBe(1);
     expect(result.uploads).toEqual([]);
   });
 
-  it("uploads the binaries before the manifests, and the host's last, to a release without the host", () => {
-    const result = attach("ovis-acp-keeper-server.json", "good");
-    expect(result.code).toBe(0);
+  it("attaches the launchers, Windows' included, only to a release with their own signed companion", async () => {
+    const result = await attach(SERVER + "\n" + COMPANION, "good");
+    expect(result.code, result.stderr).toBe(0);
     expect(result.uploads).toHaveLength(3);
-    expect(result.uploads[0]).toContain("--clobber");
-    expect(result.uploads[0]).toMatch(/ovis-pty-sidecar-linux-x64 .*ovis-acp-keeper-linux-x64 .*SHA256SUMS/);
+    expect(result.uploads[0]).toMatch(/ovis-pty-sidecar-linux-x64 .*ovis-launcher-windows-x64\.exe .*SHA256SUMS --clobber$/);
     expect(result.uploads[0]).not.toContain(".json");
-    expect(result.uploads[0]).not.toContain("ovis-launcher");
-    expect(result.uploads[1]).toMatch(/ovis-acp-keeper\.json --clobber$/);
+    expect(result.uploads[1]).toMatch(/ovis-launcher\.json --clobber$/);
     expect(result.uploads[2]).toMatch(/ovis-pty-sidecar\.json$/);
   });
 
-  it("attaches the launchers, Windows' included, only to a release with their own signed companion", () => {
-    const result = attach("ovis-acp-keeper-server.json\novis-launcher-server.json", "good", true);
-    expect(result.code, result.stderr).toBe(0);
-    expect(result.uploads).toHaveLength(4);
-    expect(result.uploads[0]).toMatch(/ovis-acp-keeper-linux-x64 .*ovis-launcher-windows-x64\.exe .*SHA256SUMS --clobber$/);
-    expect(result.uploads[2]).toMatch(/ovis-launcher\.json --clobber$/);
-    expect(result.uploads[3]).toMatch(/ovis-pty-sidecar\.json$/);
+  it("never repairs a launcher whose companion is missing from the release", async () => {
+    const result = await attach(SERVER + "\novis-launcher-linux-x64", "good");
+    expect(result.code).not.toBe(0);
+    expect(result.uploads).toEqual([]);
   });
 
-  it("never repairs a launcher whose companion is missing from the release", () => {
-    const result = attach("ovis-acp-keeper-server.json\novis-launcher-linux-x64", "good");
+  it("attach uploads nothing when a staged file changed after prepare hashed it", async () => {
+    const result = await attach(SERVER + "\n" + COMPANION, "good", ({ staged }) => writeFileSync(join(staged, "ovis-launcher-linux-x64"), "swapped"));
+    expect(result.staged).toBe(true);
+    expect(result.code).not.toBe(0);
+    expect(result.uploads).toEqual([]);
+  });
+
+  it("attach uploads nothing when the download holds a file prepare did not stage", async () => {
+    const result = await attach("Ovis.dmg", undefined, ({ staged }) => writeFileSync(join(staged, "install.sh"), "echo"));
+    expect(result.staged).toBe(true);
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("not the ones prepare staged");
+    expect(result.uploads).toEqual([]);
+  });
+
+  // the release read again right before the first upload must show the signing documents prepare decided on
+  const changed: [string, string, Between][] = [
+    ["the launcher's signed companion is gone", SERVER + "\n" + COMPANION, ({ assets }) => writeFileSync(assets, SERVER + "\n")],
+    ["the companion's signature is gone", SERVER + "\n" + COMPANION, ({ assets }) => writeFileSync(assets, SERVER + "\novis-launcher-server.json\n")],
+    ["the server manifest's signature is gone", SERVER + "\n" + COMPANION, ({ assets }) => writeFileSync(assets, "ovis-server.json\n" + COMPANION + "\n")],
+    ["the companion was replaced by other bytes under its name", SERVER + "\n" + COMPANION, ({ docs }) => writeFileSync(join(docs, "ovis-launcher-server.json.sig"), "another signature\n")],
+    ["the server manifest was replaced by other bytes under its name", SERVER + "\n" + COMPANION, ({ docs }) => writeFileSync(join(docs, "ovis-server.json"), "{}\n")],
+    ["a launcher companion appeared on a release prepare saw without one", SERVER, ({ assets }) => writeFileSync(assets, SERVER + "\n" + COMPANION + "\n")],
+  ];
+  for (const [what, view, between] of changed) {
+    it("attach uploads nothing when " + what + " after prepare", async () => {
+      const result = await attach(view, "good", between);
+      expect(result.staged).toBe(true);
+      expect(result.code).not.toBe(0);
+      expect(result.uploads).toEqual([]);
+    });
+  }
+
+  // a signature the release did not list when prepare read it is never fetched and checked as if it had been
+  const unlisted: [string, string][] = [
+    ["the server manifest's signature", "ovis-server.json\n" + COMPANION],
+    ["the launcher companion's signature", SERVER + "\novis-launcher-server.json"],
+  ];
+  for (const [what, view] of unlisted) {
+    it("prepare stops when the release does not list " + what + ", even though its download would succeed", async () => {
+      const result = await attach(view, "good");
+      expect(result.staged).toBe(false);
+      expect(result.code).not.toBe(0);
+      expect(result.uploads).toEqual([]);
+    });
+  }
+
+  it("attach uploads nothing when a signed server manifest appeared after prepare staged a legacy host", async () => {
+    const result = await attach("Ovis.dmg", undefined, ({ assets }) => writeFileSync(assets, "Ovis.dmg\n" + SERVER + "\n"));
+    expect(result.staged).toBe(true);
+    expect(result.code).not.toBe(0);
+    expect(result.uploads).toEqual([]);
+  });
+
+  // Each generation of the checker a release tag holds, run as the tag holds it: v0.5.10 to v0.5.13 read hosts and the
+  // ACP keeper, v0.5.14 to v0.5.16 also the launcher. Both require the keeper's signed companion and hash the keepers.
+  // ci.yml fetches each tag in the jobs that run this file.
+  const CHECKERS = [["v0.5.10", "dcada8ffbce2deb3fb1e9dda0934931e4b90da21"], ["v0.5.16", "8556abc1dba265355fd9d83a0ea121e3a887c142"]] as const;
+  /** A signed repair of a release that shipped keepers, checked by `tag`'s own checker, its key swapped for a test key. */
+  async function historical(tag: string, commit: string, launchers: boolean, spoil?: (docs: string) => void): Promise<Result> {
+    const tree = await tagTree(tag, commit, ["scripts/verify-repair.ts"]);
+    const dir = mkdtempSync(join(tmpdir(), "ovis-pty-attach-tag-"));
+    try {
+      const manifest = await import(join(tree.root, "scripts/server-manifest.ts")) as typeof import("./server-manifest.ts");
+      const key = manifest.generateKeyPair();
+      const set = builtSet(tree.root);
+      const docs = join(dir, "docs"); mkdirSync(docs);
+      publishedFiles(set, docs, [...KEEPERS, ...(launchers ? LAUNCHERS : [])]);
+      manifest.writeManifest(docs, { version, sources: { server: "a".repeat(40), shared: "b".repeat(40) } });
+      manifest.signManifest(docs, key.privateKeyPem);
+      const verifier = join(tree.root, "scripts", "server-manifest.ts");
+      writeFileSync(verifier, readFileSync(verifier, "utf8").replace(RELEASE_PUBLIC_KEY, key.publicKey));
+      spoil?.(docs);
+      return await run(tree.root, docs, readdirSync(docs).join("\n"));
+    } finally { rmSync(dir, { recursive: true, force: true }); tree.remove(); }
+  }
+  for (const [tag, commit] of CHECKERS) {
+    it(tag + "'s checker passes a correctly signed repair of a release with keepers, and no keeper is attached", async () => {
+      const result = await historical(tag, commit, false);
+      expect(result.code, result.stderr).toBe(0);
+      expect(result.uploads).toHaveLength(2);
+      expect(result.uploads.join(" ")).not.toContain("keeper");
+      expect(result.uploads.join(" ")).not.toContain("ovis-launcher");
+    });
+
+    it(tag + "'s checker stops a repair whose server manifest signature is bad", async () => {
+      const result = await historical(tag, commit, false, (docs) => writeFileSync(join(docs, "ovis-server.json.sig"), Buffer.alloc(64, 1).toString("base64") + "\n"));
+      expect(result.code).not.toBe(0);
+      expect(result.staged).toBe(false);
+      expect(result.uploads).toEqual([]);
+    });
+
+    it(tag + "'s checker stops a repair whose keeper companion signature is bad", async () => {
+      const result = await historical(tag, commit, false, (docs) => writeFileSync(join(docs, "ovis-acp-keeper-server.json.sig"), Buffer.alloc(64, 1).toString("base64") + "\n"));
+      expect(result.code).not.toBe(0);
+      expect(result.uploads).toEqual([]);
+    });
+  }
+
+  it("v0.5.16's checker passes a signed repair with launchers, and attaches the launchers but no keeper", async () => {
+    const result = await historical(...CHECKERS[1], true);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.uploads).toHaveLength(3);
+    expect(result.uploads[0]).toMatch(/ovis-launcher-windows-x64\.exe .*SHA256SUMS --clobber$/);
+    expect(result.uploads.join(" ")).not.toContain("keeper");
+  });
+
+  it("v0.5.10's checker, which never reads a launcher, refuses to stage launchers", async () => {
+    const result = await historical(...CHECKERS[0], false, (docs) => {
+      for (const file of ["ovis-launcher-server.json", "ovis-launcher-server.json.sig"]) writeFileSync(join(docs, file), file);
+    });
     expect(result.code).not.toBe(0);
     expect(result.uploads).toEqual([]);
   });
@@ -385,7 +492,7 @@ describe("crateTree", () => {
   it("refuses crate sources that differ from HEAD", () => {
     const repo = mkdtempSync(join(tmpdir(), "ovis-pty-sidecar-git-"));
     try {
-      const git = (...args: string[]) => expect(Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: repo }).exitCode).toBe(0);
+      const git = (...args: string[]) => expect(Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: repo, env: testGitEnv() }).exitCode).toBe(0);
       git("init", "-q");
       mkdirSync(join(repo, "crates/pty-sidecar/src"), { recursive: true });
       writeFileSync(join(repo, "crates/pty-sidecar/src/main.rs"), "fn main() {}\n");
@@ -397,12 +504,12 @@ describe("crateTree", () => {
       git("checkout", "-q", "--", ".");
       writeFileSync(join(repo, "crates/pty-sidecar/src/extra.rs"), "");
       expect(crateTree(repo)).toEqual({ error: expect.stringContaining("not committed") });
-      expect(crateTree(repo, ACP_KEEPER.crate)).toEqual({ error: expect.stringContaining("not a git checkout") });
-      mkdirSync(join(repo, "crates/acp-keeper/src"), { recursive: true });
-      writeFileSync(join(repo, "crates/acp-keeper/src/main.rs"), "fn main() {}\n");
-      git("add", "crates/acp-keeper");
-      git("commit", "-qm", "keeper");
-      expect("tree" in crateTree(repo, ACP_KEEPER.crate)).toBe(true);
+      expect(crateTree(repo, OVIS_LAUNCHER.crate)).toEqual({ error: expect.stringContaining("not a git checkout") });
+      mkdirSync(join(repo, "crates/ovis-launcher/src"), { recursive: true });
+      writeFileSync(join(repo, "crates/ovis-launcher/src/main.rs"), "fn main() {}\n");
+      git("add", "crates/ovis-launcher");
+      git("commit", "-qm", "launcher");
+      expect("tree" in crateTree(repo, OVIS_LAUNCHER.crate)).toBe(true);
     } finally { rmSync(repo, { recursive: true, force: true }); }
   });
 });

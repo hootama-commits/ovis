@@ -1,5 +1,5 @@
 /**
- * Preloaded (BUN_OPTIONS) into every command scripts/plugin.test.ts runs, and the Bun processes those start: serving
+ * Preloaded (BUN_OPTIONS) into every command apps/cli/plugin.test.ts runs, and the Bun processes those start: serving
  * on, connecting to or fetching from a port this PC's own Ovis may be on (REAL_PORTS) throws instead, before anything
  * reaches it, and is written to OVIS_TEST_REAL_PORTS_LOG, which the test checks. A command that would fall back to
  * DEFAULT_PORT on a path the test did not foresee is stopped there, even when it catches the error.

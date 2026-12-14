@@ -1,24 +1,39 @@
-name: Merge queue flakes
-# Once a merge queue run of CI has ended: the tests that failed and then passed when run again there, which did not fail
-# their job (scripts/queue-flakes.ts), raised into one tracking issue, one comment per test the first time it is seen
-# (scripts/queue-flakes-issue.ts). A job of its own holds the issues: write token, so no test job gets one. It reads the
-# run's warnings, never its artifacts, and as a workflow_run it runs main's copy of this file and of the script, never
-# the queued pull request's.
+name: Flake ledger
+# Once a run of CI or Soak has ended: the flaky tests it recorded (scripts/queue-flakes.ts) and, from a run's second
+# attempt on, its jobs that failed and passed when rerun, written into the flake ledger, one issue per test and one
+# comment per sighting (scripts/flake-ledger.ts record). A first look, with gh alone, skips a green first attempt that
+# wrote no record (most runs) before anything is installed, and only when it could read it all
+# (scripts/flake-ledger-probe.sh). A job of its own holds the issues: write token, so no test
+# job gets one. It reads the run's warnings and logs, never its artifacts, and as a workflow_run it runs main's copy of
+# this file and of the script, never the pull request's. A fork's run is never read.
+# Run by hand, it folds the old stores into the ledger with this workflow's token, which then owns every ledger issue:
+# the merge queue's tracking issue (and closes it), and pr-merge's flakes.log, pasted as the input.
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Soak]
     types: [completed]
+  workflow_dispatch:
+    inputs:
+      import_issue:
+        description: The old tracking issue to fold in and close (a number), or empty
+        required: false
+        default: ''
+      import_log:
+        description: pr-merge's flakes.log lines to fold in, or empty
+        required: false
+        default: ''
 permissions:
   contents: read
-# one group per CI run, never one for all: GitHub keeps one waiting run a group and cancels the one it replaces, which
-# would drop that run's flakes. Two runs that end together may then both comment on a test both saw, which loses nothing.
+# one group per recorded run attempt, never one for all: GitHub keeps one waiting run a group and cancels the one it
+# replaces, which would drop that run's flakes. Two runs that open an issue for one test at once keep the older one
+# (scripts/flake-ledger.ts). Imports by hand share one group, so that two never post the same sighting at once.
 concurrency:
-  group: queue-flakes-${{ github.event.workflow_run.id }}
+  group: ${{ github.event_name == 'workflow_dispatch' && 'flake-ledger-import' || format('flake-ledger-{0}-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) }}
   cancel-in-progress: false
 jobs:
   record:
-    name: Record merge queue flakes
-    if: github.event.workflow_run.event == 'merge_group'
+    name: Record flakes in the ledger
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.head_repository.full_name == github.repository
     # GitHub-hosted: it needs gh and Bun only, and holds issues: write
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -27,17 +42,67 @@ jobs:
       actions: read
       checks: read
       issues: write
+    env:
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      RUN_EVENT: ${{ github.event.workflow_run.event }}
+      RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+      RUN_NAME: ${{ github.event.workflow_run.name }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look for anything to record
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/flake-ledger-probe.sh >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-ci
+        if: steps.look.outputs.found == 'true'
+        with:
+          cache: none
+      - name: Record the run's flakes in the ledger
+        if: steps.look.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun scripts/flake-ledger.ts record --repo "$REPO" --run "$RUN_ID" --attempt "$RUN_ATTEMPT"
+  import:
+    name: Fold the old flake stores into the ledger
+    if: github.event_name == 'workflow_dispatch'
+    # GitHub-hosted: it needs gh and Bun only, and holds issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    env:
+      REPO: ${{ github.repository }}
+      IMPORT_ISSUE: ${{ inputs.import_issue }}
+      IMPORT_LOG: ${{ inputs.import_log }}
+    steps:
+      # main's reviewed code only: a branch's own scripts never run with this job's issues: write token
+      - name: Main only
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::An import runs from main only, not $GITHUB_REF"
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-ci
         with:
           cache: none
-      - name: Raise the run's flakes into the tracking issue
+      - name: Fold pr-merge's flakes.log in
+        if: inputs.import_log != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-        run: bun scripts/queue-flakes-issue.ts --repo "$REPO" --run "$RUN_ID" --attempt "$RUN_ATTEMPT"
+        run: printf '%s\n' "$IMPORT_LOG" | bun scripts/flake-ledger.ts import-log - --repo "$REPO"
+      - name: Fold the old tracking issue in and close it
+        if: inputs.import_issue != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$IMPORT_ISSUE" =~ ^[0-9]+$ ]] || { echo "::error::import_issue must be an issue number"; exit 1; }
+          bun scripts/flake-ledger.ts import-issue "$IMPORT_ISSUE" --repo "$REPO" --close

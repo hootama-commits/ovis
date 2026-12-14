@@ -1,6 +1,6 @@
 # ovis-pty-sidecar
 
-The PTY host of every terminal the server runs itself (`server/pty/session.ts`), written in Rust. It
+The PTY host of every terminal the server runs itself (`apps/host/pty/session.ts`), written in Rust. It
 takes `<cols> <rows> <command> [args...]` as argv and newline-delimited JSON control frames on stdin
 (`i` input, `r` resize, `p` pause/resume output reads, `w` SIGWINCH at the current size), and gives
 the pty's bytes on stdout and the child's exit code. Linux and macOS only.
@@ -30,8 +30,8 @@ bun run server
 
 `OVIS_PTY_SIDECAR_BIN` points at a binary elsewhere (a leading `~/` is expanded, as the plugin's
 `env` file is not a shell). Name the binary itself, or a wrapper that `exec`s it, so that the
-server sees how the host ended. The Node sidecar was removed: an `OVIS_PTY_SIDECAR=node` left from
-an older setup is reported once and changes nothing.
+server sees how the host ended. `OVIS_PTY_SIDECAR=node` is reported once and changes nothing: this
+is the only host.
 
 ## When it cannot run
 
@@ -54,10 +54,10 @@ Remote PC bundles carry this host too. Windows has no Rust host, so herdr's pane
 
 ```bash
 cargo test --manifest-path crates/pty-sidecar/Cargo.toml   # frame parsing
-bun test server/pty/host.test.ts                           # PtySession on this host
-bun test server/pty/session.test.ts                        # the session's own tests, on this host
+bun test apps/host/pty/host.test.ts                           # PtySession on this host
+bun test apps/host/pty/session.test.ts                        # the session's own tests, on this host
 ```
 
-The Rust checks in `server/pty/host.test.ts` are skipped when the binary has not been built. CI's
-Rust PTY host job builds it on GitHub's Ubuntu image and runs `cargo test`, `host.test.ts` and
-`session.test.ts` on it; the other jobs run without it.
+The Rust checks in `apps/host/pty/host.test.ts` are skipped when the binary has not been built. CI's
+Rust PTY host job builds it and runs `cargo test`, `host.test.ts` and `session.test.ts` on it; the
+other jobs run without it.

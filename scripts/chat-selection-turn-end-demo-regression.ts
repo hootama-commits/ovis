@@ -1,7 +1,7 @@
 /** All files and HTTP traffic stay in this disposable, loopback-only app; no herdr session is opened. */
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { withDemoBrowser } from "./demo-browser.ts";
 
 const PANE = panes.api;
@@ -11,7 +11,7 @@ const PLAN = "Here is the plan for the sync rework:\n\n1. Add a `revision` colum
 const INTERIM = "The counter is wired into the replay path; next I run the metrics tests.";
 const LATER = "backfill it from updated_at";
 const FOLDED_UNDER = "wired into the replay path";
-/** the demo transport ends its opening turn on a timer of this length (site/demo/transport.ts) */
+/** the demo transport ends its opening turn on a timer of this length (apps/web/site/demo/transport.ts) */
 const TURN_END_MS = 4500;
 
 const frames = (page: Page): Promise<void> => page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));

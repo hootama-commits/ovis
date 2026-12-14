@@ -103,7 +103,7 @@ it("bundles a standalone Node module that pi can load", async () => {
 
   expect(output.split("\n")[0]).toBe(PI_INTEGRATION_OWNERSHIP_BANNER);
   expect(output).toContain("@eko24ive/pi-ask:submit");
-  expect(output).not.toMatch(/from ["']\.\.\/(?:server|shared)\//);
+  expect(output).not.toMatch(/from ["'](?:\.\.\/)+(?:server|shared|packages)\//);
   const loaded = await import(path) as { default: unknown };
   expect(typeof loaded.default).toBe("function");
   // pi's own package is left to pi, which maps it as it loads the extension, and asked for only on a model read:

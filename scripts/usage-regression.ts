@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Browser, BrowserContext, BrowserContextOptions, Page } from "playwright-core";
-import { AGENT_CATALOG, catalogRow } from "../shared/agent-catalog.ts";
-import type { UsageReport } from "../shared/protocol.ts";
+import { AGENT_CATALOG, catalogRow } from "../packages/protocol/agent-catalog.ts";
+import type { UsageReport } from "../packages/protocol/protocol.ts";
+import { FONT_LOAD_TIMEOUT_MS } from "../apps/web/src/lib/fontFamily.ts";
 import { openSettingsPage } from "./settings-page.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
 async function openUsageDrawer(page: Page): Promise<void> {
   await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
@@ -560,14 +562,14 @@ export async function checkUsageSignInAgain(browser: Browser, origin: string): P
         const events: string[] = [];
         Object.assign(window, { usageLoginEvents: events });
         const original = window.fetch;
-        window.fetch = async (input, init) => {
+        window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
           const url = String(input);
           if (url.endsWith("/api/usage/login") && init?.method === "POST"
             && typeof init.body === "string" && !JSON.parse(init.body).follow) events.push("tab");
           const response = await original(input, init);
           if (url.endsWith("/api/usage/login/cancel")) events.push("cancel");
           return response;
-        };
+        }) as typeof window.fetch;
       });
       await context.route("**/api/usage/login/cancel", async (route) => {
         cancelled.push(route.request().postDataJSON());
@@ -641,7 +643,7 @@ export async function checkUsageSignInAgain(browser: Browser, origin: string): P
       assert.deepEqual(posted, [followed, followed, inTab, followed, followed, inTab], "the server is asked by the account's key, never a path: followed, and in a tab once Open terminal is chosen");
       assert.deepEqual(cancelled, Array(2).fill({ login: "00000000-0000-4000-8000-000000000009" }), "Open terminal stops the followed sign-in before the tab starts");
       assert.deepEqual(events, ["follow", "follow", "cancel", "tab", "follow", "follow", "cancel", "tab"], "each tab starts after its followed sign-in was cancelled");
-      assert.deepEqual(await page.evaluate(() => (window as Window & { usageLoginEvents: string[] }).usageLoginEvents),
+      assert.deepEqual(await page.evaluate(() => (window as unknown as { usageLoginEvents: string[] }).usageLoginEvents),
         ["cancel", "tab", "cancel", "tab"], "the browser awaits each cancel response before issuing a tab start");
       assert.deepEqual(errors, []);
     } finally {
@@ -677,19 +679,118 @@ export async function checkUsageSignInAgain(browser: Browser, origin: string): P
   console.log("PASS Sign in again: offered only for an expired account on this PC, in the popover and its Settings row, refusal shown, tab handed over, phone fit, none on a watching device");
 }
 
+interface FontWaits { fontWaits: { attached: string[]; held(): number[]; release(): void } }
+
+const isTerminalFont = (url: URL): boolean => /\/JetBrainsMono-Regular-[^/]*\.woff2$/.test(url.pathname);
+const WAIT_MS = 10_000;
+
+/**
+ * A desktop terminal whose first font lands late (a slow runner) attaches then, and must leave the keyboard on
+ * the usage strip pressed while it waited: the popover that press opened closes when the strip loses it. Once
+ * on the page's own pane, and once on a pane a shortcut switched to from the strip, pressed again after.
+ */
+export async function checkUsagePopoverKeepsKeyboard(browser: Browser, origin: string): Promise<void> {
+  const on = await fetch(`${origin}/api/preferences`, { method: "PUT", headers: { "content-type": "application/json", origin }, body: JSON.stringify({ settings: { showUsage: true } }) });
+  assert.equal(on.status, 200, "the meters are on");
+  for (const switched of [false, true]) {
+    const context = await usageContext(browser, { viewport: { width: 1280, height: 800 }, locale: "en-US" });
+    try {
+      await context.route("**/api/usage*", (route) => route.fulfill({ json: expiredReport() }));
+      await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ showUsage: true })));
+      // the font's own bounds (loadFontStack's cap, the attach's backstop) wait with the font: a runner slower
+      // than they are must not attach the pane before the popover opens
+      await context.addInitScript((delays: number[]) => {
+        const attached: string[] = [];
+        const send = WebSocket.prototype.send;
+        WebSocket.prototype.send = function (this: WebSocket, data: Parameters<WebSocket["send"]>[0]): void {
+          if (typeof data === "string" && data.startsWith('{"type":"attach"')) attached.push((JSON.parse(data) as { pane_id: string }).pane_id);
+          send.call(this, data);
+        };
+        const set = window.setTimeout.bind(window);
+        const clear = window.clearTimeout.bind(window);
+        const held = new Map<number, { delay: number; start: () => void }>();
+        const started = new Map<number, number>();
+        let holding = true;
+        let next = -1;
+        window.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]): number => {
+          if (!holding || timeout === undefined || !delays.includes(timeout)) return set(handler, timeout, ...args);
+          const id = next--;
+          held.set(id, { delay: timeout, start: () => { started.set(id, set(handler, timeout, ...args)); } });
+          return id;
+        }) as typeof window.setTimeout;
+        window.clearTimeout = ((id?: number): void => {
+          if (id === undefined || id >= 0) return clear(id);
+          held.delete(id);
+          clear(started.get(id));
+        }) as typeof window.clearTimeout;
+        const waits: FontWaits["fontWaits"] = { attached, held: () => [...held.values()].map((timer) => timer.delay), release: () => { holding = false; for (const timer of held.values()) timer.start(); held.clear(); } };
+        Object.assign(window, { fontWaits: waits });
+      }, [FONT_LOAD_TIMEOUT_MS, FONT_LOAD_TIMEOUT_MS + 1000]);
+      let fontLands = (): void => undefined;
+      const font = new Promise<void>((resolve) => { fontLands = resolve; });
+      await context.route(isTerminalFont, async (route) => { await font; await route.continue(); });
+      // the context's, not the page's: the service worker asks for the font
+      const fontAsked = context.waitForEvent("request", { predicate: (request) => isTerminalFont(new URL(request.url())), timeout: WAIT_MS });
+      const page = await context.newPage();
+      await page.goto(origin);
+      await fontAsked;
+      const owner = ".pane-frame.is-current .terminal-stack[data-pane-owner]";
+      const first = (await page.locator(owner).getAttribute("data-pane-owner"))!;
+      let pane = first;
+      const strip = page.locator(".usage-strip");
+      if (switched) {
+        await strip.focus();
+        await page.keyboard.press("Control+Shift+ArrowDown");
+        await page.waitForFunction(([selector, before]) => { const now = document.querySelector(selector)?.getAttribute("data-pane-owner"); return now != null && now !== before; }, [owner, first] as const, { timeout: WAIT_MS });
+        pane = (await page.locator(owner).getAttribute("data-pane-owner"))!;
+        // the pane switched to takes the keyboard from the strip; the strip's press takes it back below, to the
+        // element that held it when the pane's wait for its font began
+        await page.waitForFunction((id) => document.activeElement?.closest(".terminal-stack")?.getAttribute("data-pane-owner") === id, pane, { timeout: WAIT_MS });
+      }
+      await strip.click();
+      const popover = page.getByRole("dialog", { name: "Subscription usage", exact: true });
+      await popover.waitFor();
+      const waits = () => page.evaluate(() => { const { fontWaits } = window as unknown as FontWaits; return { attached: [...fontWaits.attached], held: fontWaits.held() }; });
+      const before = await waits();
+      assert.deepEqual(before.attached, [], "no pane attached while its font was held");
+      for (const delay of [FONT_LOAD_TIMEOUT_MS, FONT_LOAD_TIMEOUT_MS + 1000]) {
+        assert.ok(before.held.includes(delay), `a ${delay} ms timer, the font's cap or the attach's backstop, was held (${before.held.join(", ")})`);
+      }
+      fontLands();
+      await page.evaluate(() => (window as unknown as FontWaits).fontWaits.release());
+      await page.waitForFunction((id) => (window as unknown as FontWaits).fontWaits.attached.includes(id), pane, { timeout: WAIT_MS });
+      assert.equal(await strip.evaluate((element) => element === document.activeElement), true, "the strip keeps the keyboard when the pane attaches");
+      assert.deepEqual(await popover.locator(".usage-note.is-problem").allTextContents(), [
+        "Sign-in expired.", "Sign-in expired. Open Codex to renew it.", "Sign-in expired. Open Antigravity to renew it.",
+      ]);
+      if (switched) {
+        await page.keyboard.press("Escape");
+        await popover.waitFor({ state: "detached" });
+        await page.keyboard.press("Control+Shift+ArrowUp");
+        await page.waitForFunction(([selector, back]) => document.querySelector(selector)?.getAttribute("data-pane-owner") === back, [owner, first] as const, { timeout: WAIT_MS });
+      }
+    } finally {
+      await context.close();
+    }
+  }
+  console.log("PASS the usage popover stays open when a terminal's late font attaches it, on the page's pane and on one a shortcut switched to");
+}
+
 if (import.meta.main) {
+  await ensureBuiltClient("usage-regression");
   await import("./test-herdr.ts");
   const { mkdtempSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { chromium } = await import("playwright-core");
   const { chromePath } = await import("./chrome-path.ts");
-  const { createServer } = await import("../server/index.ts");
-  const { systemUsageContext, UsageService } = await import("../server/usage.ts");
+  const { createServer } = await import("../apps/host/index.ts");
+  const { UsageService } = await import("../apps/host/services/usage/usage.ts");
+  const { systemUsageContext } = await import("../apps/host/services/usage/usage-system.ts");
   const root = mkdtempSync(join(tmpdir(), "herdr-usage-meters-"));
   let server: ReturnType<typeof createServer> | undefined;
   let browser: Browser | undefined;
   try {
-    server = createServer({
+    server = createServer({ distDir: runClientDir(),
       port: 0, hostname: "127.0.0.1", token: "", stateDir: root,
       usage: new UsageService({ ...systemUsageContext(), home: root, env: {} }, []),
     });
@@ -698,7 +799,7 @@ if (import.meta.main) {
     await checkUsageSignInAgain(browser, `http://127.0.0.1:${server.port}`);
   } finally {
     await browser?.close();
-    server?.stop();
+    await server?.stop();
     rmSync(root, { recursive: true, force: true });
   }
 }

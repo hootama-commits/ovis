@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { demoIndexWithTransport, withDemoBrowser } from "./demo-browser.ts";
 import { DEMO_PREFIX, serveDemo } from "./demo-server.ts";
 import { installRenderFixture, measureRender, type RenderSample } from "./render-bench-page.ts";
@@ -65,7 +65,7 @@ await withDemoBrowser({ tempPrefix: "ovis-render-bench-", ...injection }, async 
       }
     }
   } finally {
-    baseline.stop(true);
+    await baseline.stop(true);
   }
 });
 

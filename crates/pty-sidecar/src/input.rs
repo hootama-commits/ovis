@@ -1,4 +1,3 @@
-
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard};
 
@@ -10,7 +9,11 @@ pub struct LineSplitter {
 
 impl LineSplitter {
     pub fn new(limit: usize) -> Self {
-        Self { limit, partial: Vec::new(), skipping: false }
+        Self {
+            limit,
+            partial: Vec::new(),
+            skipping: false,
+        }
     }
 
     pub fn feed(&mut self, mut chunk: &[u8], mut frame: impl FnMut(&[u8])) -> usize {
@@ -80,11 +83,21 @@ pub struct InputQueue {
 
 impl InputQueue {
     pub fn new(limit: usize) -> Self {
-        Self { limit, queued: Mutex::new(Queued { frames: VecDeque::new(), bytes: 0, overflowing: false }), arrived: Condvar::new() }
+        Self {
+            limit,
+            queued: Mutex::new(Queued {
+                frames: VecDeque::new(),
+                bytes: 0,
+                overflowing: false,
+            }),
+            arrived: Condvar::new(),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Queued> {
-        self.queued.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.queued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn push(&self, data: Vec<u8>) -> Pushed {
@@ -96,7 +109,11 @@ impl InputQueue {
         if queued.bytes > 0 && queued.bytes + cost > self.limit {
             let first = !queued.overflowing;
             queued.overflowing = true;
-            return if first { Pushed::FirstOverflow } else { Pushed::StillOverflowing };
+            return if first {
+                Pushed::FirstOverflow
+            } else {
+                Pushed::StillOverflowing
+            };
         }
         queued.bytes += cost;
         queued.frames.push_back(data);
@@ -110,7 +127,10 @@ impl InputQueue {
             if let Some(data) = queued.frames.pop_front() {
                 return data;
             }
-            queued = self.arrived.wait(queued).unwrap_or_else(|poisoned| poisoned.into_inner());
+            queued = self
+                .arrived
+                .wait(queued)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
 
@@ -139,15 +159,24 @@ mod tests {
     fn joins_a_frame_split_across_reads() {
         let mut splitter = LineSplitter::new(16);
         assert_eq!(split(&mut splitter, b"{\"t\":"), (vec![], 0));
-        assert_eq!(split(&mut splitter, b"\"w\"}\nab"), (vec![b"{\"t\":\"w\"}".to_vec()], 0));
-        assert_eq!(split(&mut splitter, b"c\n\n"), (vec![b"abc".to_vec(), b"".to_vec()], 0));
+        assert_eq!(
+            split(&mut splitter, b"\"w\"}\nab"),
+            (vec![b"{\"t\":\"w\"}".to_vec()], 0)
+        );
+        assert_eq!(
+            split(&mut splitter, b"c\n\n"),
+            (vec![b"abc".to_vec(), b"".to_vec()], 0)
+        );
     }
 
     #[test]
     fn keeps_a_frame_of_exactly_the_limit() {
         let mut splitter = LineSplitter::new(4);
         assert_eq!(split(&mut splitter, b"ab"), (vec![], 0));
-        assert_eq!(split(&mut splitter, b"cd\nwxyz\n"), (vec![b"abcd".to_vec(), b"wxyz".to_vec()], 0));
+        assert_eq!(
+            split(&mut splitter, b"cd\nwxyz\n"),
+            (vec![b"abcd".to_vec(), b"wxyz".to_vec()], 0)
+        );
     }
 
     #[test]
@@ -162,9 +191,15 @@ mod tests {
     #[test]
     fn discards_a_whole_frame_past_the_limit_in_one_read() {
         let mut splitter = LineSplitter::new(4);
-        assert_eq!(split(&mut splitter, b"abcdef\nok\n"), (vec![b"ok".to_vec()], 1));
+        assert_eq!(
+            split(&mut splitter, b"abcdef\nok\n"),
+            (vec![b"ok".to_vec()], 1)
+        );
         assert_eq!(split(&mut splitter, b"ab"), (vec![], 0));
-        assert_eq!(split(&mut splitter, b"cde\nok\n"), (vec![b"ok".to_vec()], 1));
+        assert_eq!(
+            split(&mut splitter, b"cde\nok\n"),
+            (vec![b"ok".to_vec()], 1)
+        );
     }
 
     #[test]
@@ -192,7 +227,9 @@ mod tests {
     #[test]
     fn charges_each_frame_its_cost_so_tiny_frames_stop_well_before_their_bytes_reach_the_limit() {
         let queue = InputQueue::new(10 * (1 + FRAME_COST));
-        let taken = (0..10_000).take_while(|_| queue.push(vec![b'a']) == Pushed::Queued).count();
+        let taken = (0..10_000)
+            .take_while(|_| queue.push(vec![b'a']) == Pushed::Queued)
+            .count();
         assert_eq!(taken, 10);
     }
 

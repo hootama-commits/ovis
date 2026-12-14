@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import type { BrowserContext, CDPSession, Locator, Page } from "playwright-core";
-import { KEY_BAR_FULL_ITEMS, KEY_BAR_LEAN_ITEMS, type KeyBarItem } from "../src/lib/keyBar.ts";
-import panes from "../site/demo/fixtures/panes.json";
-import terminalFixture from "../site/demo/fixtures/terminal.json";
+import { KEY_BAR_FULL_ITEMS, KEY_BAR_LEAN_ITEMS, type KeyBarItem } from "../apps/web/src/lib/keyBar.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import terminalFixture from "../apps/web/site/demo/fixtures/terminal.json";
 import { withDemoBrowser } from "./demo-browser.ts";
 import { shownRows } from "./shown-rows.ts";
 
@@ -41,7 +41,7 @@ async function centerOf(key: Locator): Promise<Point> {
   return { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
 }
 
-// The demo's shell replays a recording on attach, frame by frame at fixed rows (site/demo/transport.ts): a line
+// The demo's shell replays a recording on attach, frame by frame at fixed rows (apps/web/site/demo/socket.ts): a line
 // typed before its last frame is drawn over by the rest of it, so typing waits until that frame was written
 const lastFrame = terminalFixture.frames.at(-1)!.data.slice(-512);
 const replayed = (page: Page): Promise<unknown> => page.waitForFunction((tail) => {

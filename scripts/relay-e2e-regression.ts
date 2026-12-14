@@ -2,7 +2,7 @@
  * The relay end to end, cross-origin as in production: the hosted shell (dist-shell/, served as
  * Cloudflare Pages serves it by scripts/pages-static.ts, under its real _headers and _redirects)
  * on one loopback origin, two PCs (`createServer`, each with its own mkdtemp state dir, on the
- * isolated herdr test session) on others, and one Bun relay (relay/bun.ts) between them. The page
+ * isolated herdr test session) on others, and one Bun relay (apps/relay/bun.ts) between them. The page
  * never reaches a PC except through the relay WebSocket. Run after `bun run build:shell`.
  *
  * The shell accepts only a wss: relay and a PC only a wss: relay origin, so both name
@@ -37,11 +37,11 @@ import { join, resolve } from "node:path";
 import { $ } from "bun";
 import { chromium } from "playwright-core";
 import type { Browser, BrowserContext, Page } from "playwright-core";
-import { startBunRelay } from "../relay/bun.ts";
-import type { BunRelay } from "../relay/bun.ts";
-import { paneRead, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import { decodeOffer, encodeOffer } from "../shared/relay-offer.ts";
-import type { RelayOffer } from "../shared/relay-offer.ts";
+import { startBunRelay } from "../apps/relay/bun.ts";
+import type { BunRelay } from "../apps/relay/bun.ts";
+import { paneRead, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
+import { decodeOffer, encodeOffer } from "../packages/mux/relay-offer.ts";
+import type { RelayOffer } from "../packages/mux/relay-offer.ts";
 import { chromePath } from "./chrome-path.ts";
 import { assertCspClean, watchCsp } from "./csp-violations.ts";
 import type { CspWatch } from "./csp-violations.ts";
@@ -61,6 +61,9 @@ if (skewAt !== -1) {
   await $`git worktree add --detach ${tree} ${tag}`.cwd(repo);
   try {
     await $`bun install --frozen-lockfile`.cwd(tree);
+    // an install of the tag puts its release's Rust PTY host in place (every plugin install, update and install.sh run):
+    // without it the old PC mirrors herdr's panes, a mode no install of that release runs in
+    if (existsSync(join(tree, "scripts/pty-sidecar.ts"))) await $`bun scripts/pty-sidecar.ts install --strict`.cwd(tree);
     const run = await $`bun ${import.meta.path}`.cwd(repo).env({ ...process.env, RELAY_E2E_SERVER_DIR: tree }).nothrow();
     process.exitCode = run.exitCode;
   } finally {
@@ -343,7 +346,10 @@ async function main(): Promise<void> {
     // name that opens #4909's words and Retry, never a card over the list that names no PC
     const lostMark = page.locator(".machine-group header .machine-lost");
     const listCard = page.locator("#workspace-drawer > .error-state");
-    await frames(page, "the lost carrier told once its grace ran out", async () => await lostMark.count() + await listCard.count() > 0, 15_000);
+    // the session is held for a resume (DESIGN 2.5), so the roster's event stream outlives the carrier and says nothing:
+    // the first read to fail is the roster's next backstop read (STREAM_BACKSTOP_MS, 30 s, lib/useMachineRoster.ts), and
+    // the row tells CARRIER_GRACE_MS (10 s) after it, well inside the 60 s resume window
+    await frames(page, "the lost carrier told once its grace ran out", async () => await lostMark.count() + await listCard.count() > 0, 45_000);
     if (evidence) await phoneDrawerShots(page, "task-23-carrier-lost");
     assert.equal(await listCard.count(), 0, "no card over the list for a lost carrier");
     assert.equal(await lostMark.getAttribute("aria-label"), "Could not reach this machine");
@@ -425,8 +431,8 @@ async function main(): Promise<void> {
   } finally {
     for (const context of contexts) await context.close().catch(() => undefined);
     await browser?.close();
-    site.stop(true);
-    for (const pc of pcs) { await pc.service.shutdown(); pc.app.stop(); }
+    await site.stop(true);
+    for (const pc of pcs) { await pc.service.shutdown(); await pc.app.stop(); }
     await relay?.stop();
     for (const id of workspaces) await workspaceClose(id).catch(() => undefined);
     rmSync(root, { recursive: true, force: true });

@@ -95,34 +95,41 @@ describe("cacheKey", () => {
 
   it("never uses the cache while ignored files sit where the build reads them", () => {
     const root = checkout();
-    mkdirSync(join(root, "public"));
-    writeFileSync(join(root, "public/extra.log"), "copied into dist/ by Vite");
+    mkdirSync(join(root, "apps", "web", "public"), { recursive: true });
+    writeFileSync(join(root, "apps", "web", "public", "extra.log"), "copied into dist/ by Vite");
     expect(cacheKey(root, {}, [])).toEqual({ bypass: "ignored files where the build reads" });
-    rmSync(join(root, "public/extra.log"));
+    rmSync(join(root, "apps", "web", "public", "extra.log"));
     writeFileSync(join(root, "top.log"), "not read by the build");
     expect("key" in cacheKey(root, {}, [])).toBe(true);
-    // what typecheck emits for shared/vendor/paseo-e2ee, which Vite never bundles; elsewhere a .d.ts still counts
-    mkdirSync(join(root, "public/dist"), { recursive: true });
-    writeFileSync(join(root, "public/dist/x.d.ts"), "");
+    // what typecheck emits for packages/crypto/vendor/paseo-e2ee, which Vite never bundles; elsewhere a .d.ts still counts
+    mkdirSync(join(root, "apps", "web", "public", "dist"), { recursive: true });
+    writeFileSync(join(root, "apps", "web", "public", "dist", "x.d.ts"), "");
     expect(cacheKey(root, {}, [])).toEqual({ bypass: "ignored files where the build reads" });
-    rmSync(join(root, "public/dist"), { recursive: true });
-    mkdirSync(join(root, "shared/vendor/x/dist"), { recursive: true });
-    writeFileSync(join(root, "shared/vendor/x/a.ts"), "export {};\n");
-    git(root, "add", "-f", "shared/vendor/x/a.ts");
+    rmSync(join(root, "apps", "web", "public", "dist"), { recursive: true });
+    mkdirSync(join(root, "packages", "crypto", "vendor", "x", "dist"), { recursive: true });
+    writeFileSync(join(root, "packages", "crypto", "vendor", "x", "a.ts"), "export {};\n");
+    git(root, "add", "-f", "packages/crypto/vendor/x/a.ts");
     git(root, "commit", "-q", "-m", "vendor");
-    for (const name of ["a.d.ts", "a.d.ts.map", "tsconfig.tsbuildinfo"]) writeFileSync(join(root, "shared/vendor/x/dist", name), "");
+    for (const name of ["a.d.ts", "a.d.ts.map", "tsconfig.tsbuildinfo"]) writeFileSync(join(root, "packages", "crypto", "vendor", "x", "dist", name), "");
     expect("key" in cacheKey(root, {}, [])).toBe(true);
-    writeFileSync(join(root, "shared/vendor/x/dist/a.js"), "");
+    writeFileSync(join(root, "packages", "crypto", "vendor", "x", "dist", "a.js"), "");
     expect(cacheKey(root, {}, [])).toEqual({ bypass: "ignored files where the build reads" });
   });
 
   it("never uses the cache while the commit tracks a link where the build reads", () => {
     const root = checkout();
-    mkdirSync(join(root, "src"));
-    symlinkSync("/etc/hostname", join(root, "src/link"));
-    git(root, "add", "src/link");
+    mkdirSync(join(root, "apps", "web", "src"), { recursive: true });
+    symlinkSync("/etc/hostname", join(root, "apps", "web", "src", "link"));
+    git(root, "add", "apps/web/src/link");
     git(root, "commit", "-q", "-m", "link");
     expect(cacheKey(root, {}, [])).toEqual({ bypass: "a tracked link where the build reads" });
+  });
+
+  it("reads the account client's package as a build input", () => {
+    const root = checkout();
+    mkdirSync(join(root, "packages", "account"), { recursive: true });
+    writeFileSync(join(root, "packages", "account", "extra.log"), "ignored, beside the package's sources");
+    expect(cacheKey(root, {}, [])).toEqual({ bypass: "ignored files where the build reads" });
   });
 
   it("does not use the cache outside a git checkout", () => {

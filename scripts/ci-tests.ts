@@ -1,26 +1,38 @@
 /**
  * In a parallel unit run, off Windows, each file runs in a process group of its own: a test that signals its own group
  * (kill(0), kill(-pgid)) ends only its file, which then fails by that signal, instead of the whole run, which `bun run
- * check` runs in one group and which would otherwise end with no failure named. What a file leaves running is ended
- * with it. A unit run without `sh` (native Windows) and the integration files share this runner's group.
+ * check` runs in one group and which would otherwise end with no failure named. What a file leaves running once its
+ * tests end (in its group, or on Linux started with its RUN_TOKEN, as a detached child is) is ended, and fails the file,
+ * named by pid and command (scripts/test-leftovers.ts). A unit run without `sh` (native Windows) and the integration
+ * files share this runner's group.
  *
  * In a merge queue run, a file that failed (or printed no result) runs once more, alone, after every file has run: one
  * that passes then is a flake, recorded and not failed (scripts/queue-flakes.ts). Anywhere else a failed file fails the
  * run. A unit run without `sh` runs every file in one bun process, and none again.
  */
+import { randomUUID } from "node:crypto";
 import { availableParallelism } from "node:os";
-import { probeRustHost, RUST_HOST_FIX, rustSidecarPath } from "../server/pty/host.ts";
-import { readTestTimings, testFiles, testQueue } from "./ci-test-timings.ts";
+import { probeRustHost, RUST_HOST_FIX, rustSidecarPath } from "../apps/host/pty/host.ts";
+import { readTestTimings, suiteTestFiles, testFiles, testQueue } from "./ci-test-timings.ts";
 import { install, PTY_HOST } from "./pty-sidecar.ts";
 import { retryAlone, type FileRun } from "./queue-flakes.ts";
+import { refuseHeavyHere } from "./no-heavy-here.ts";
+import { reportResources, resourceClock, type Resources } from "./runner-resources.ts";
+import { collectOutput, endLeftovers, fileExit, leftoverReport, RUN_TOKEN } from "./test-leftovers.ts";
 
 const suite = process.argv[2];
 if (suite !== "unit" && suite !== "integration") throw new Error("Usage: bun scripts/ci-tests.ts unit|integration");
+refuseHeavyHere(`bun scripts/ci-tests.ts ${suite}`);
 const kind: "unit" | "integration" = suite;
-const files = testFiles(process.cwd());
-// The legacy updater suite mixes Git-only cases with real bridge restart/rollback cases.
-const needsHerdr = (file: string) => file.endsWith(".contract.test.ts") || file === "server/updater.test.ts" || file.startsWith("server/herdr/") || file.startsWith("server/pty/");
-const selected = files.filter((file) => needsHerdr(file) === (suite === "integration"));
+// from the runner's start, its setup included: what the tests ran under (scripts/runner-resources.ts)
+const clock = resourceClock();
+const timings = readTestTimings();
+// CI splits each suite into parts by the files' seconds: INTEGRATION_SHARD, UNIT_SHARD ("k/n"). The part is this
+// runner's alone: a test that starts check.ts or this script again must not inherit it
+const shard = process.env[suite === "integration" ? "INTEGRATION_SHARD" : "UNIT_SHARD"]?.trim();
+delete process.env["INTEGRATION_SHARD"];
+delete process.env["UNIT_SHARD"];
+const selected = suiteTestFiles(testFiles(process.cwd()), suite, { timings, shard });
 if (!selected.length) throw new Error(`No ${suite} tests found`);
 const herdr = process.env["OVIS_HERDR_BIN"] || "herdr";
 if (suite === "integration" && !Bun.which(herdr)) {
@@ -40,7 +52,7 @@ if (process.platform !== "win32" && !probeRustHost(rustSidecarPath()).ok) {
 console.log(`${suite}: ${selected.length} test files`);
 
 const totals = { pass: 0, fail: 0, skip: 0 };
-const failures: { file: string; output: string }[] = [];
+const failures: { file: string; output: string; resources: Resources }[] = [];
 const unread: string[] = [];
 const startedAt = Date.now();
 
@@ -54,12 +66,13 @@ function tally(file: string, { code, output }: FileRun): void {
   for (const word of ["pass", "fail", "skip"] as const) totals[word] += count(word);
   const readable = /^\s*\d+ pass$/m.test(plain) || /^\s*\d+ fail$/m.test(plain);
   if (!readable) unread.push(file);
-  if (code !== 0 || !readable) failures.push({ file, output });
+  if (code !== 0 || !readable) failures.push({ file, output, resources: clock.since() });
 }
 
 async function finish(summary: string, rerun: (file: string) => Promise<FileRun>): Promise<number> {
   const { failed } = await retryAlone(kind, failures, rerun);
   console.log(`\n${summary}`);
+  reportResources(kind, clock.since());
   for (const file of failed) console.log(`${unread.includes(file) ? "NO RESULT" : "FAILED"} ${file}`);
   return failed.length ? 1 : 0;
 }
@@ -78,12 +91,14 @@ if (suite === "unit") {
       env: { ...process.env, HERDR_TEST_MODE: suite },
       windowsHide: true, stdin: "inherit", stdout: "inherit", stderr: "inherit",
     });
-    process.exit(await child.exited);
+    const code = await child.exited;
+    reportResources(kind, clock.since());
+    process.exit(code);
   }
 
   console.log(`Running with ${effectiveWorkers} parallel workers`);
   // Longest first (scripts/ci-test-timings.json): a long file started last would run on alone.
-  const queue = testQueue(selected, readTestTimings(), (file) => Bun.file(file).size);
+  const queue = testQueue(selected, timings, (file) => Bun.file(file).size);
   // The files' groups are not this process's: a Ctrl+C, or check.ts ending its step, reaches only
   // this one, and check.ts cannot reach them either.
   const running = new Map<number, Promise<number>>();
@@ -107,22 +122,48 @@ if (suite === "unit") {
     });
   }
 
+  // the group's leader: the tests in the background of its group (their stdin from nowhere, their stderr with their
+  // output), their exit on its own stderr once they end, then its stdout closed and nothing more until its stdin closes
+  const ANCHOR = '"$@" </dev/null 2>&1 & tests=$!; trap \'kill -TERM "$tests" 2>/dev/null\' TERM INT HUP; wait "$tests"; code=$?; exec 1>&-; echo "$code" >&2; read -r _; exit "$code"';
+  /** The tests' exit, as the anchor says it on its stderr; the anchor's own exit if it ended without saying. */
+  async function anchoredExit(stderr: ReadableStream<Uint8Array>, exited: Promise<number>): Promise<number> {
+    const reader = stderr.getReader();
+    let said = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      said += new TextDecoder().decode(value);
+      const line = /^(\d+)\n/.exec(said);
+      if (line) { reader.releaseLock(); return Number(line[1]); }
+    }
+    return exited;
+  }
+
+  // what the file left may hold its output open past every kill: the read stops this long after the leftovers are ended
+  const OUTPUT_LIMIT_MS = 10_000;
   async function runFile(file: string, label: string): Promise<FileRun> {
     const fileStartedAt = Date.now();
-    const child = Bun.spawn(["sh", "-c", 'exec "$@" 2>&1', "sh", process.execPath, "test", "--timeout", "60000", `./${file}`], {
-      env: { ...process.env, HERDR_TEST_MODE: suite! },
-      // Windows (Git's sh on PATH) has no process groups for the kills below to reach
-      stdin: "ignore", stdout: "pipe", stderr: "inherit", detached: process.platform !== "win32",
+    const token = randomUUID();
+    const windows = process.platform === "win32";
+    // Windows (Git's sh on PATH) has no process groups: its sh is the test process. Elsewhere sh leads the group and
+    // anchors it (ANCHOR): it runs the tests, says their exit on stderr, and stays until this runner has searched the
+    // group and closes its stdin, so that no other process can be given the group's number meanwhile
+    const child = Bun.spawn(["sh", "-c", windows ? 'exec "$@" 2>&1' : ANCHOR, "sh", process.execPath, "test", "--timeout", "60000", `./${file}`], {
+      env: { ...process.env, HERDR_TEST_MODE: suite!, [RUN_TOKEN]: token },
+      stdin: windows ? "ignore" : "pipe", stdout: "pipe", stderr: windows ? "inherit" : "pipe", detached: !windows,
     });
     running.set(child.pid, child.exited);
-    const read = new Response(child.stdout).text();
-    const code = await child.exited;
-    // what the file left in its group, which may still hold its output open
-    let leftover = false;
-    try { process.kill(-child.pid, "SIGKILL"); leftover = true; } catch {}
+    const read = collectOutput(child.stdout);
+    const exit = windows ? await child.exited : await anchoredExit(child.stderr as ReadableStream<Uint8Array>, child.exited);
+    const { left, unknown } = windows ? { left: [], unknown: false } : await endLeftovers(child.pid, token, undefined, undefined, [process.pid, child.pid]);
+    if (!windows) { await (child.stdin as import("bun").FileSink).end(); await child.exited; }
     running.delete(child.pid);
-    const output = (await read) + (leftover ? "\nci-tests: ended processes the file left running" : "")
-      + (child.signalCode ? `\nci-tests: the file's test process was ended by ${child.signalCode}` : "");
+    const { text, complete } = await read.within(OUTPUT_LIMIT_MS);
+    const code = fileExit(exit, left, unknown, complete);
+    const output = text + (left.length > 0 ? `\n${leftoverReport(left)}` : "")
+      + (unknown ? "\nci-tests: the processes the file may have left could not be listed" : "")
+      + (complete ? "" : `\nci-tests: the file's output was still held open ${OUTPUT_LIMIT_MS / 1000}s after its tests ended, by something it started that this runner did not find; the rest of it was not read`)
+      + (windows ? (child.signalCode ? `\nci-tests: the file's test process was ended by ${child.signalCode}` : "") : exit > 128 ? `\nci-tests: the file's test process was ended by signal ${exit - 128}` : "");
     console.log(`\n--- ${file} (${label}, ${((Date.now() - fileStartedAt) / 1000).toFixed(1)}s, exit ${code})\n${output.trimEnd()}`);
     return { code, output };
   }
@@ -145,7 +186,7 @@ const baseSession = process.env["HERDR_TEST_SESSION"] || "ovis-test";
 // which run beside this suite in CI (scripts/ci-lanes.ts) and must never share a herdr with it.
 const sessions = Array.from({ length: shards }, (_, index) => `${baseSession}-${index + 1}`);
 // Longest first (scripts/ci-test-timings.json): a long file started last would run on alone.
-const queue = testQueue(selected, readTestTimings(), (file) => Bun.file(file).size);
+const queue = testQueue(selected, timings, (file) => Bun.file(file).size);
 
 async function runIntegrationFile(file: string, session: string, label: string): Promise<FileRun> {
   const fileStartedAt = Date.now();

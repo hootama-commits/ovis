@@ -41,7 +41,7 @@ export async function checkSafariIme(browser: Browser, origin: string, pane: str
         window.WebSocket = class extends Native {
           override send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
             if (typeof data === "string" && data.startsWith('{"type":"ping"')) w.pinged = true;
-            super.send(data);
+            super.send(data as Parameters<WebSocket["send"]>[0]);
           }
         };
       });
@@ -58,7 +58,13 @@ export async function checkSafariIme(browser: Browser, origin: string, pane: str
         });
         socket.onMessage((raw) => {
           const frame = JSON.parse(String(raw));
-          if (frame.type === "input") { sent.push(frame); signals.emit(`input:${frame.text}`); }
+          if (frame.type === "input") {
+            sent.push(frame);
+            // input is kept from the pane, so answer it as the bridge does once it wrote it: a page that hears
+            // nothing back while it types starts its idle liveness probe, which holds the next key
+            if (frame.id !== undefined) toPage({ type: "input-result", id: frame.id, pane_id: frame.pane_id, ok: true });
+            signals.emit(`input:${frame.text}`);
+          }
           else if (frame.type === "ping" && holdPings) { heldPings.push(String(raw)); signals.emit("ping"); }
           else server.send(raw);
         });

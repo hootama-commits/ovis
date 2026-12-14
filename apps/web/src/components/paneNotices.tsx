@@ -1,0 +1,69 @@
+import { ArrowUp, ClipboardCheck, Clock, SquareTerminal, Trash2, TriangleAlert, Unplug } from "lucide-react";
+import { pageAddress, reloadOnPlainClick } from "../lib/pageQuery.ts";
+import { draftIsEmpty, type InputDraft } from "../lib/draft.ts";
+import type { StillOpen } from "../lib/paneTerminalShared.ts";
+import type { Translate } from "../lib/i18n.ts";
+import { paneStorageId } from "../../../../packages/protocol/machines.ts";
+import type { ComposerNoticeRow } from "./ComposerNotices.tsx";
+
+function reconnectHref(machineId: string, paneId: string): string {
+  return pageAddress(window.location.pathname, `?machine=${encodeURIComponent(machineId)}&pane=${encodeURIComponent(paneId)}`, "");
+}
+
+export interface PaneNoticeInputs {
+  paneId: string | null;
+  machineId: string;
+  observing: boolean;
+  canTakeOver: boolean;
+  onOpenHere: (pane: string) => void;
+  held: boolean;
+  outputError: string | null;
+  ended: boolean;
+  connected: boolean;
+  draft: InputDraft;
+  secretActive: boolean;
+  sendDraft: () => void;
+  discardDraft: () => void;
+  clipboardNote: string | null;
+  stillOpen: StillOpen | null;
+  showStillOpen: () => void;
+  t: Translate;
+}
+
+/** The rows the chat lens docks over its composer in place of the terminal's banners. */
+export function paneNoticeItems({ paneId, machineId, observing, canTakeOver, onOpenHere, held, outputError, ended, connected, draft, secretActive, sendDraft, discardDraft, clipboardNote, stillOpen, showStillOpen, t }: PaneNoticeInputs): ComposerNoticeRow[] {
+  const noticeItems: ComposerNoticeRow[] = [];
+  if (paneId !== null) {
+    const owner = paneStorageId(machineId, paneId);
+    const takeOver = !observing && canTakeOver;
+    if (held) noticeItems.push({
+      id: `${owner}:held`, priority: "urgent", revision: takeOver ? "open-here" : "", warning: true, mark: <Unplug />,
+      text: t("Another app has this pane open. It connects here as soon as that app lets go."),
+      actions: takeOver && <button type="button" className="composer-notice-action" title={t("Take this pane from another web app or terminal attach. That connection will close.")} onClick={() => onOpenHere(paneId)}>{t("Open here")}</button>,
+    });
+    if (outputError) noticeItems.push({
+      id: `${owner}:output`, priority: "urgent", revision: outputError, warning: true, mark: <TriangleAlert />, text: outputError,
+      actions: <a className="composer-notice-action" href={reconnectHref(machineId, paneId)} onClick={(event) => reloadOnPlainClick(event)}>{t("Reconnect")}</a>,
+    });
+    if (!ended && connected && !draftIsEmpty(draft)) noticeItems.push({
+      id: `${owner}:draft`, priority: "activity", revision: `${draft.truncated ? "…" : ""}${draft.text}`, warning: false, mark: <Clock />,
+      text: <>
+        <span className="visually-hidden">{t("Input held:")}</span>
+        {draft.text.length > 0 && <code title={draft.text}>{draft.text}</code>}
+        {draft.truncated && <> {t("Some input was too long to hold and was left out.")}</>}
+      </>,
+      actions: <>
+        <button type="button" className="icon-button" aria-label={t("Send held input")} title={t("Send held input")} disabled={draft.text.length === 0 || observing || secretActive || held} onClick={sendDraft}><ArrowUp aria-hidden="true" /></button>
+        <button type="button" className="icon-button" aria-label={t("Discard held input")} title={t("Discard held input")} onClick={discardDraft}><Trash2 aria-hidden="true" /></button>
+      </>,
+    });
+    if (clipboardNote) noticeItems.push({ id: `${owner}:clipboard`, priority: "notice", revision: clipboardNote, warning: false, mark: <ClipboardCheck />, text: clipboardNote });
+    // a peek ended by hand over a screen still open in the terminal: the next message would land in it
+    if (stillOpen !== null && stillOpen.pane === paneId) noticeItems.push({
+      id: `${owner}:still-open`, priority: "urgent", revision: stillOpen.named ? stillOpen.command : "", warning: false, mark: <SquareTerminal />,
+      text: stillOpen.named ? t("{command} is still open in the terminal", { command: stillOpen.command }) : t("A screen is still open in the terminal"),
+      actions: <button type="button" className="composer-notice-action" onClick={showStillOpen}>{t("Show terminal")}</button>,
+    });
+  }
+  return noticeItems;
+}

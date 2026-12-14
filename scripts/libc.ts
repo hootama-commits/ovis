@@ -2,7 +2,7 @@
  * The system's C library through bun:ffi, for the terminal calls and macOS exec-time environment Bun has no API for.
  */
 import { FFIType } from "bun:ffi";
-import { openLibc } from "../tui/host/libc.ts";
+import { openLibc } from "../apps/tui/host/libc.ts";
 
 /**
  * KERN_PROCARGS2 starts with a native int argc, the executable path and NUL padding. Exactly argc

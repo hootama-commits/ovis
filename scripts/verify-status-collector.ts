@@ -5,8 +5,12 @@ import { fail, read, repo } from "./source-scan.ts";
 
 export const pinsFile = ".claude/skills/verify-status-collector/pins.json";
 const declarations = {
-  "server/collector.ts": ["parseStatusFrame", "parseStructureFrame", "resilientSubscription", "startStatusCollector"],
-  "server/herdr/client.ts": ["subscribeEvents"],
+  "apps/host/herdr-host/herdr-lifetime.ts": ["HerdrLifetime"],
+  "apps/host/herdr-host/collector.ts": ["parseStatusFrame", "parseStructureFrame", "collectorLifetime", "resilientSubscription", "startStatusCollector"],
+  "apps/host/herdr/client.ts": ["subscribeEvents"],
+  "apps/host/herdr/runtime-select.ts": ["subscribeRuntime"],
+  "apps/host/herdr/wire.ts": ["wireSubscription"],
+  "apps/host/herdr/legacy/socket.ts": ["socketSubscribe"],
 };
 
 export function collectorPins(source = read) {
@@ -15,7 +19,7 @@ export function collectorPins(source = read) {
   for (const [file, names] of Object.entries(declarations)) {
     const sf = ts.createSourceFile(file, source(file), ts.ScriptTarget.Latest, true);
     for (const name of names) {
-      const decl = sf.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === name);
+      const decl = sf.statements.find(s => (ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s)) && s.name?.text === name);
       if (!decl) continue; // the missing key is drift too; the sync test prints the same procedure
       const code = printer.printNode(ts.EmitHint.Unspecified, decl, sf);
       pins[`${file}#${name}`] = new Bun.CryptoHasher("sha256").update(code).digest("hex");

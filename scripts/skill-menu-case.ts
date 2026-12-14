@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Locator, Page } from "playwright-core";
-import { paneCommands } from "../server/commands.ts";
-import type { SlashCommand } from "../shared/protocol.ts";
+import { paneCommands } from "../apps/host/panes/command-catalog.ts";
+import type { SlashCommand } from "../packages/protocol/protocol.ts";
 
 
 /** the demo's docs pane's folder: no agent's loader finds anything of this machine's there */
@@ -18,6 +18,8 @@ export type ColorScheme = "light" | "dark";
 
 export interface SkillMenuCase {
   agent: string;
+  /** the demo pane it runs in (apps/web/site/demo/fixtures/panes.json), one of its own agent's; else the hermes pane, shown as its agent */
+  pane?: keyof typeof import("../apps/web/site/demo/fixtures/panes.json");
   commands: SlashCommand[];
   turnText: string;
   chips: string[];

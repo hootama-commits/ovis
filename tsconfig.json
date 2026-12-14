@@ -10,8 +10,12 @@
     "moduleResolution": "bundler",
     "jsx": "react-jsx",
     "strict": true,
+    "exactOptionalPropertyTypes": true,
     "noUncheckedIndexedAccess": true,
     "noUnusedLocals": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitOverride": true,
+    "verbatimModuleSyntax": true,
     "skipLibCheck": true,
     "types": [
       "bun",
@@ -22,23 +26,28 @@
     "allowImportingTsExtensions": true,
     "noEmit": true,
     "disableSourceOfProjectReferenceRedirect": true,
-    "resolveJsonModule": true,
-    "paths": {
-      "@shared/*": [
-        "./shared/*"
-      ]
-    }
+    "resolveJsonModule": true
   },
-  "references": [{ "path": "./shared/vendor/paseo-e2ee" }],
-  "exclude": ["shared/vendor/**"],
+  "references": [
+    {
+      "path": "./packages/crypto/vendor/paseo-e2ee"
+    }
+  ],
+  "exclude": [
+    "packages/crypto/vendor/**",
+    "apps/host/package.json",
+    "apps/push-relay/package.json",
+    "apps/relay/package.json",
+    "apps/telemetry/package.json"
+  ],
   "include": [
-    "src",
-    "server",
-    "shared",
-    "telemetry",
-    "push-relay",
-    "relay",
-    "vite.config.ts",
-    "tui/emulator/wasm.d.ts"
+    "apps/web/src",
+    "apps/host",
+    "packages",
+    "apps/telemetry",
+    "apps/push-relay",
+    "apps/relay",
+    "apps/web/vite.config.ts",
+    "apps/tui/emulator/wasm.d.ts"
   ]
 }

@@ -1,13 +1,15 @@
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { herdrRpc, paneSendText, paneSendKeys } from "../server/herdr/client.ts";
+import { createServer } from "../apps/host/index.ts";
+import { herdrRpc, paneSendText, paneSendKeys } from "../apps/host/herdr/client.ts";
 import { chromePath } from "./chrome-path.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
+await ensureBuiltClient("output-browser-qa");
+await import("./test-herdr.ts");
 const root = mkdtempSync(join(tmpdir(), "herdr-output-browser-"));
 const workspaces: string[] = [];
 const panes: string[] = [];
@@ -30,7 +32,7 @@ try {
     panes.push(created.root_pane.pane_id);
   }
   const [paneA, paneB] = panes as [string, string];
-  server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "push") });
+  server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "push") });
   browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
   await context.addInitScript((ids) => {
@@ -114,7 +116,7 @@ try {
   console.log(JSON.stringify({ parserAcks: Object.fromEntries(acks), connections, overloadNotice: true, reconnectAction: true, manualRecovery: true, hiddenRecovery: true, browserErrors: errors }));
 } finally {
   await browser?.close();
-  server?.stop();
+  await server?.stop();
   for (const workspace of workspaces) await herdrRpc("workspace.close", { workspace_id: workspace });
   rmSync(root, { recursive: true, force: true });
   await until(() => Bun.spawnSync(["pgrep", "-P", String(process.pid), "-f", "ovis-pty-sidecar"]).stdout.length === 0, "PTY hosts reaped", 5000);

@@ -14,7 +14,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { coreSocket, userCore } from "../server/herdr-core/core-socket.ts";
+import { coreSocket, userCore } from "../packages/hc/core-socket.ts";
 
 /** the longest unix socket path the OS takes (sun_path less its terminating NUL) */
 const SOCKET_PATH_MAX = 107;
@@ -149,7 +149,7 @@ function provenCore(pid: number, socket: string): boolean {
  * else's. Never for a pid that is missing, 0 or 1, this process's own group, or not a group leader;
  * where there is no /proc, never. Answers whether the signal was sent.
  */
-export function signalChildGroup(child: { pid: number; exitCode: number | null; signalCode: string | null }, signal: NodeJS.Signals | 0): boolean {
+export function signalChildGroup(child: { pid: number; exitCode: number | null; signalCode: string | number | null }, signal: NodeJS.Signals | 0): boolean {
   if (child.exitCode !== null || child.signalCode !== null) return false;
   const pid = child.pid;
   if (!Number.isInteger(pid) || pid <= 1) return false;
@@ -238,7 +238,7 @@ function statusPids(out: string): number[] {
 const surelyRuns = (pids: number[], socket: string) => pids.length > 0 && pids.every(pidAlive) && existsSync(socket);
 
 /** until `done()` holds or `waitMs` passed: hc's core and holder are daemons, whose exit no event announces */
-async function settle(done: () => boolean, waitMs: number): Promise<void> {
+export async function settle(done: () => boolean, waitMs: number): Promise<void> {
   const deadline = Date.now() + waitMs;
   while (!done() && Date.now() < deadline) await Bun.sleep(25);
 }

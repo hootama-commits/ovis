@@ -1,0 +1,35 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "exactOptionalPropertyTypes": true,
+    "lib": [
+      "ES2022",
+      "WebWorker"
+    ],
+    "types": [],
+    "composite": true,
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": ".",
+    "outDir": "../../.tsbuild/relay-worker",
+    "tsBuildInfoFile": "../../.tsbuild/relay-worker.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "../../packages/crypto/tsconfig.web.json"
+    },
+    {
+      "path": "../../packages/protocol/tsconfig.web.json"
+    }
+  ],
+  "include": [],
+  "files": [
+    "worker.ts",
+    "address.ts",
+    "core.ts",
+    "pair-room.ts",
+    "pass.ts",
+    "room-wire.ts"
+  ]
+}

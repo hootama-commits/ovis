@@ -1,13 +1,16 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { MuxEngine } from "../../../shared/relay-mux-engine.ts";
+import { dirname, join, resolve } from "node:path";
+import { MuxEngine } from "../../../packages/mux/relay-mux-engine.ts";
+import { ResumeAdapter } from "../../../packages/mux/relay-resume.ts";
 import { explore, type Bound } from "./explore.ts";
 import type { Rule } from "./oracle.ts";
 
-export const enginePath = "shared/relay-mux-engine.ts";
+export const enginePath = "packages/mux/relay-mux-engine.ts";
+export const resumePath = "packages/mux/relay-resume.ts";
 const root = resolve(import.meta.dir, "../../..");
-interface Mutation { readonly from: string; readonly to: string; readonly rule: Rule }
+/** `file` is the module the change is made in, the engine unless it names the resume adapter. */
+interface Mutation { readonly file?: typeof resumePath; readonly from: string; readonly to: string; readonly rule: Rule }
 interface Run extends Bound { readonly name: string; readonly mutation?: Mutation }
 const broken = (name: string, scenario: Bound["scenario"], mutation: Mutation): Run =>
   ({ name: `broken-${name}`, scenario, deviations: 0, mutation });
@@ -21,6 +24,7 @@ export const runs: readonly Run[] = [
   { name: "credit", scenario: "credit", deviations: 2 },
   { name: "pressure", scenario: "pressure", deviations: 2 },
   { name: "ws-window", scenario: "ws-window", deviations: 1 },
+  { name: "resume", scenario: "resume", deviations: Infinity },
   broken("credit", "credit", { from: "if (blocked) {", to: "if (false && blocked) {", rule: "CreditRespected" }),
   broken("bulk", "pressure", { from: "this.bulkFlight + entry.wire <= MUX_FLIGHT.bulk", to: "true", rule: "FlightCaps" }),
   broken("ordinary", "pressure", { from: "this.ordinaryFlight + entry.wire <= MUX_FLIGHT.ordinary", to: "true", rule: "FlightCaps" }),
@@ -33,22 +37,27 @@ export const runs: readonly Run[] = [
   broken("ws-window", "ws-window", { from: "stream.sendWindow = stream.receiveWindow = LIMITS_V1.ws_window_bytes;", to: "stream.receiveWindow = LIMITS_V1.ws_window_bytes; stream.sendWindow = 65536;", rule: "Progress" }),
   broken("reservation", "http", { from: "this.reserved -= stream.reservation;", to: "this.reserved -= stream.metadataBytes;", rule: "ReservationBalance" }),
   broken("cleanup", "reset", { from: "if (stream.cleanupPending) return;", to: "/* retire without waiting */", rule: "ReservationBalance" }),
+  // each copy numbered one above its frame: the frame at the peer's count is sent again, a resend from >= instead of >
+  { ...broken("resume-replay", "resume", { file: resumePath, from: "this.copies.push({ n: this.submittedCount,", to: "this.copies.push({ n: this.submittedCount + 1n,", rule: "ExactlyOnce" }), deviations: 1 },
+  // a copy dropped when its send resolves, not when the peer acknowledged it: what was in flight at the cut is lost
+  { ...broken("resume-drop", "resume", { file: resumePath, from: "const written = carrier.send(bytes.slice().buffer);", to: "const written = carrier.send(bytes.slice().buffer); const copy = counted(bytes) ? this.copies.at(-1) : undefined; void written.then(() => { const at = copy ? this.copies.indexOf(copy) : -1; if (copy && at >= 0) { this.copies.splice(at, 1); this.copyBytes -= copy.bytes.byteLength; } }, () => {});", rule: "ExactlyOnce" }), deviations: 1 },
 ];
 
 export function mutate(source: string, edit: Mutation): string {
-  if (source.split(edit.from).length !== 2) throw new Error(`mutation must match ${enginePath} exactly once: ${edit.from}`);
+  if (source.split(edit.from).length !== 2) throw new Error(`mutation must match ${edit.file ?? enginePath} exactly once: ${edit.from}`);
   return source.replace(edit.from, edit.to);
 }
 
 export async function check(run: Run) {
   if (!run.mutation) return explore(run);
-  const source = mutate(readFileSync(join(root, enginePath), "utf8"), run.mutation);
+  const target = run.mutation.file ?? enginePath;
+  const source = mutate(readFileSync(join(root, target), "utf8"), run.mutation);
   const scratch = mkdtempSync(join(tmpdir(), "verify-relay-mux-"));
   try {
-    const file = join(scratch, "engine.ts");
-    writeFileSync(file, source.replace(/from "\.\/([^"]+)"/g, (_match, path: string) => `from ${JSON.stringify(join(root, "shared", path))}`));
-    const copy: { MuxEngine: typeof MuxEngine } = await import(file);
-    return await explore(run, copy.MuxEngine);
+    const file = join(scratch, "copy.ts");
+    writeFileSync(file, source.replace(/from "(\.\.?\/[^"]+)"/g, (_match, path: string) => `from ${JSON.stringify(resolve(root, dirname(target), path))}`));
+    const copy: { MuxEngine?: typeof MuxEngine; ResumeAdapter?: typeof ResumeAdapter } = await import(file);
+    return await explore(run, copy.MuxEngine ?? MuxEngine, copy.ResumeAdapter ?? ResumeAdapter);
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }
 

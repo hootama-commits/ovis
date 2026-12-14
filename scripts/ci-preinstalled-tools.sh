@@ -31,6 +31,8 @@ if [[ "${NEED_RUST:-false}" == true ]]; then
   rust_version="$(rustc --version 2>/dev/null)" || fail "The runner image must provide Rust $EXPECTED_RUST_VERSION."
   [[ "$rust_version" == "rustc $EXPECTED_RUST_VERSION "* ]] && cargo --version >/dev/null 2>&1 ||
     fail "The runner image must provide Rust $EXPECTED_RUST_VERSION, not ${rust_version#rustc }."
+  cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1 ||
+    fail "The runner image's Rust $EXPECTED_RUST_VERSION must include rustfmt and clippy: rebuild it (run.sh --build)."
 fi
 
 echo "Using verified tools from the self-hosted runner image"

@@ -12,24 +12,32 @@
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { HerdrError, herdrRpc, ping, sessionSnapshot, workspaceCreate } from "../server/herdr/client.ts";
+import { HerdrError, herdrRpc, ping, sessionSnapshot, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { testShellEnv } from "./test-shell.ts";
+import { refuseHeavyHere } from "./no-heavy-here.ts";
+import { gitConfigIn, isolateGit } from "./test-git.ts";
+
+// Scripts that import this (the UI regression scripts) are Ovis tests too: none runs on a PC marked no-heavy-here.
+refuseHeavyHere("this Ovis test script");
 
 // macOS's temp dir is behind a symlink (/var -> /private/var): herdr reports a pane's cwd
 // resolved, so a fixture made under the unresolved path never matches the pane it is for
 process.env["TMPDIR"] = realpathSync(tmpdir());
 
-// the config folder this run started with: the live-herdr guard (server/herdr/client.ts) refuses its
+// before the test herdr server below starts: it takes its environment from process.env
+isolateGit();
+
+// the config folder this run started with: the live-herdr guard (apps/host/herdr/client.ts) refuses its
 // herdr socket, in this process and the children tests spawn, whatever XDG_CONFIG_HOME a test sets later
 process.env["OVIS_TEST_USER_XDG_CONFIG_HOME"] ??= process.env["XDG_CONFIG_HOME"] ?? "";
 
 // under bun test, no test runs the account's ssh -G or reads its SSH config: addresses resolve as written, and a test that
-// needs another answer replaces the resolver itself (server/ssh-address.ts)
+// needs another answer replaces the resolver itself (apps/host/services/machines/ssh-address.ts)
 if (process.env["NODE_ENV"] === "test") {
-  const { literalAddress, sshAddresses } = await import("../server/ssh-address.ts");
+  const { literalAddress, sshAddresses } = await import("../apps/host/services/machines/ssh-address.ts");
   sshAddresses.resolve = async (target) => literalAddress(target);
-  // nor the real `tailscale whois`: a source with no WhoIs reader of its own names no node (server/tailscale.ts)
-  const { tailscaleWhois } = await import("../server/tailscale.ts");
+  // nor the real `tailscale whois`: a source with no WhoIs reader of its own names no node (apps/host/services/access/tailscale.ts)
+  const { tailscaleWhois } = await import("../apps/host/services/access/tailscale.ts");
   tailscaleWhois.read = async () => null;
 }
 
@@ -168,14 +176,99 @@ export async function useTestHerdr(): Promise<string | null> {
 }
 
 async function startTestHerdr(herdr: string, socket: string): Promise<string> {
+  await serveTestHerdr(herdr, socket);
+  process.env["HERDR_SOCKET"] = socket;
+  return socket;
+}
+
+/** The environment a test herdr server at `socket` runs and is stopped in: none of this process's herdr or agent variables. */
+function serverEnv(socket: string): { clean: Record<string, string | undefined>; own: Record<string, string> } {
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(HERDR|OMO|SENPI|PI)_/.test(name)));
+  return { clean, own: { XDG_CONFIG_HOME: testConfigHome(socket), XDG_STATE_HOME: join(dirname(socket), "state"), HERDR_SOCKET_PATH: socket } };
+}
+
+/**
+ * The label prefix of the workspaces a test file opens in the shared test session: its own `name` and this process's pid,
+ * so that a later run can tell the ones a killed run left (its afterEach never ran) from a live run's.
+ */
+export const runLabel = (name: string): string => `${name}-${process.pid}-`;
+
+/** The workspaces labelled `runLabel(name)` by a process that is gone: what a killed run left in the shared session. */
+export function leftByEndedRuns(workspaces: readonly { workspace_id: string; label?: string | null }[], name: string, isAlive: (pid: number) => boolean = alive): string[] {
+  const own = new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-(\\d+)-`);
+  return workspaces.flatMap(({ workspace_id, label }) => {
+    const pid = Number(own.exec(label ?? "")?.[1] ?? NaN);
+    return Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid && !isAlive(pid) ? [workspace_id] : [];
+  });
+}
+
+/**
+ * Closes the workspaces a test opened in the test herdr, each with the worktree workspaces opened from it (herdr refuses a
+ * repository's workspace while they are open): every one is tried, one the test already closed is no failure, and any
+ * other refusal fails the test, so a run leaves nothing in the shared session.
+ */
+export async function closeTestWorkspaces(ids: Iterable<string | null | undefined>, socket?: string): Promise<void> {
+  const refused: unknown[] = [];
+  for (const id of new Set(ids)) {
+    if (!id) continue;
+    try { await workspaceClose(id, socket, true); }
+    catch (error) { if (!(error instanceof HerdrError && error.code === "workspace_not_found")) refused.push(error); }
+  }
+  if (refused.length === 1) throw refused[0];
+  if (refused.length > 1) throw new AggregateError(refused, "the test herdr refused to close workspaces a test opened");
+}
+
+/** The longest UNIX socket path every platform takes (macOS's sun_path holds 104 bytes, its NUL included). */
+const MAX_SOCKET_BYTES = 103;
+
+/**
+ * A herdr server of a test file's own, at `dir`/herdr.sock (`dir` new: nothing may answer there), set up as the shared test
+ * session is: for a test that reads a whole session (a runtime move plans every pane), which a pane another run left in
+ * the shared one would change. It is this process's child from its spawn: a start that fails ends it, and `stop` asks it
+ * to stop, then waits for it to exit (and kills it past `waitMs`), so its files can go once `stop` returns. The file points
+ * HERDR_SOCKET at `socket` itself, and back.
+ */
+export async function privateTestHerdr(dir: string, waitMs = 15_000): Promise<{ socket: string; stop: () => Promise<void> }> {
+  const herdr = herdrBinary();
+  if (!herdr) throw new Error("no herdr to start a session of its own (OVIS_HERDR_BIN, or herdr on PATH)");
+  const socket = join(dir, "herdr.sock");
+  if (Buffer.byteLength(socket) > MAX_SOCKET_BYTES) throw new Error(`${socket} is longer than a UNIX socket path may be (${MAX_SOCKET_BYTES} bytes): use a shorter folder`);
+  mkdirSync(dir, { recursive: true });
+  if (await answers(socket)) throw new Error(`a herdr already answers at ${socket}: a session of its own needs a new folder`);
+  let child: Bun.Subprocess | null = null;
+  const end = async (): Promise<void> => {
+    if (child === null) return;
+    const exited = child.exited;
+    const { clean, own } = serverEnv(socket);
+    const asked = Bun.spawnSync([herdr, "server", "stop"], { env: { ...clean, ...own }, timeout: waitMs });
+    if (await Promise.race([exited.then(() => true), Bun.sleep(waitMs).then(() => false)])) return;
+    child.kill("SIGKILL");
+    await exited;
+    throw new Error(`The test herdr at ${socket} did not stop when asked (${asked.exitCode === null ? "the stop timed out" : `stop exited ${asked.exitCode}: ${asked.stderr.toString().trim()}`}), and was killed`);
+  };
+  try {
+    // owned from its spawn: a start that fails after it (no answer in time, no resident workspace) still ends it
+    const started = await serveTestHerdr(herdr, socket, (spawned) => { child = spawned; }, waitMs);
+    if (started === null) throw new Error(`a herdr started answering at ${socket} meanwhile`);
+  } catch (error) {
+    await end().catch(() => undefined);
+    throw error;
+  }
+  return { socket, stop: end };
+}
+
+/**
+ * Starts the test herdr at `socket` unless a server set up as this one answers there, and gives it a resident workspace;
+ * the server it started, or null when one answered already.
+ */
+async function serveTestHerdr(herdr: string, socket: string, spawned: (child: Bun.Subprocess) => void = () => {}, waitMs = 15_000): Promise<Bun.Subprocess | null> {
   // herdr runs every plugin in its config folder's plugins.json (XDG_CONFIG_HOME/herdr), in each server it starts:
   // the user's installed Ovis would start the user's own Ovis from inside this session. The server reads a
   // config and state folder of its own instead (no plugins, nor the user's config.toml, nor writes to the user's
   // state), and listens where the session's socket is (HERDR_SOCKET_PATH), so `herdr --session <name> server stop`
   // still stops it. This process stops it by that socket too, whichever herdr answers there.
   const config = testConfigHome(socket);
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(HERDR|OMO|SENPI|PI)_/.test(name)));
-  const own = { XDG_CONFIG_HOME: config, XDG_STATE_HOME: join(dirname(socket), "state"), HERDR_SOCKET_PATH: socket };
+  const { clean, own } = serverEnv(socket);
   // an empty ZDOTDIR: a pane's zsh (macOS's login shell) reads none of the user's own files,
   // where a shell integration can start a CLI herdr takes for an agent, ending the agent a test
   // reported, or set a title that names the pane's tab
@@ -188,7 +281,7 @@ async function startTestHerdr(herdr: string, socket: string): Promise<string> {
   if ((!existsSync(zdotdir) || !existsSync(config) || (standIns !== null && !existsSync(join(standIns, "muse"))) || await runsPlugins(socket)) && await answers(socket)) {
     Bun.spawnSync([herdr, "server", "stop"], { env: { ...clean, ...own } });
     for (const deadline = Date.now() + 15_000; await answers(socket);) {
-      if (Date.now() > deadline) throw new Error(`The test herdr session "${TEST_SESSION}" did not stop`);
+      if (Date.now() > deadline) throw new Error(`The test herdr at ${socket} did not stop`);
       await Bun.sleep(100);
     }
   }
@@ -198,31 +291,34 @@ async function startTestHerdr(herdr: string, socket: string): Promise<string> {
   // A pane reads it when its shell starts, so a server already running needs no restart for it.
   mkdirSync(zdotdir, { recursive: true });
   if (!existsSync(join(zdotdir, ".zshrc"))) writeFileSync(join(zdotdir, ".zshrc"), "");
+  let started: Bun.Subprocess | null = null;
   if (!(await answers(socket))) {
     // no network checks for a new herdr version or agent manifests in a test run
     mkdirSync(join(config, "herdr"), { recursive: true });
     if (!existsSync(join(config, "herdr", "config.toml"))) writeFileSync(join(config, "herdr", "config.toml"), "[update]\nversion_check = false\nmanifest_check = false\n");
     const path = standIns === null ? {} : { PATH: [agentStandIns(standIns), process.env["PATH"]].filter(Boolean).join(delimiter) };
-    Bun.spawn([herdr, "server"], {
+    started = Bun.spawn([herdr, "server"], {
       stdin: "ignore",
       stdout: Bun.file(join(dirname(socket), "test-server.log")),
       stderr: Bun.file(join(dirname(socket), "test-server.log")),
       // run from inside a herdr pane, this process carries that pane's HERDR_* variables; run by
       // an agent, it carries the agent's too (OMO_CODING_AGENT_DIR moves where a pane's omo is
       // read from), and every pane of this server would inherit them
-      env: { ...clean, ...testShellEnv(dirname(socket)), ...path, ZDOTDIR: zdotdir, ...own },
-    }).unref();
-    const deadline = Date.now() + 15_000;
+      // its own git config beside its socket: it outlives the process that starts it, and that process's own config
+      env: { ...clean, ...testShellEnv(dirname(socket)), ...path, ZDOTDIR: zdotdir, ...own, ...gitConfigIn(dirname(socket)) },
+    });
+    started.unref();
+    spawned(started);
+    const deadline = Date.now() + waitMs;
     while (!(existsSync(socket) && await answers(socket))) {
-      if (Date.now() > deadline) throw new Error(`The test herdr session "${TEST_SESSION}" did not start; see ${join(dirname(socket), "test-server.log")}`);
+      if (Date.now() > deadline) throw new Error(`The test herdr at ${socket} did not start; see ${join(dirname(socket), "test-server.log")}`);
       await Bun.sleep(100);
     }
   }
   if ((await sessionSnapshot(socket)).workspaces.length === 0) {
     await workspaceCreate({ cwd: homedir(), label: "ovis-test-resident" }, socket);
   }
-  process.env["HERDR_SOCKET"] = socket;
-  return socket;
+  return started;
 }
 
 await useTestHerdr();

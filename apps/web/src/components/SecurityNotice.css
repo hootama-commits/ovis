@@ -1,0 +1,11 @@
+/* one line above the panes: a long name ellipsizes, its whole text stays in the alert and the title */
+.update-notice.is-security {
+  flex-wrap: nowrap;
+}
+
+.security-notice-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

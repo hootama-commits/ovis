@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { KEPT_PATH, pagePolicy } from "../shared/web-policy.ts";
+import { KEPT_PATH, pagePolicy } from "../packages/protocol/web-policy.ts";
 import { loadPagesSite, pagesResponse } from "./pages-static.ts";
 
 const repo = join(import.meta.dir, "..");

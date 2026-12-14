@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# before any build: a PC marked no-heavy-here refuses at once (scripts/no-heavy-here.ts)
+bun scripts/no-heavy-here.ts scripts/ci-browser.sh
 bun run build:shell
 if [ "${BROWSER_PARALLEL:-}" = "1" ]; then
   exec bun scripts/ci-browser-parallel.ts
@@ -24,7 +26,7 @@ run_script() {
   if [ -n "${CI:-}${CHECK_DIR:-}" ]; then
     # These evidence branches add viewport changes, assertions or font waits, not just captures.
     case "$1" in
-      scripts/ui-regression.ts|scripts/ui-terminal-regression.ts|scripts/ui-ime-regression.ts|scripts/ui-access-regression.ts|scripts/ui-contexts-regression.ts|scripts/ui-contexts-layout-regression.ts|scripts/key-bar-customization-demo-regression.ts) evidence="";;
+      scripts/ui-regression.ts|scripts/ui-terminal-regression.ts|scripts/ui-ime-regression.ts|scripts/ui-access-regression.ts|scripts/ui-contexts-settings-regression.ts|scripts/ui-contexts-terminal-regression.ts|scripts/ui-contexts-layout-regression.ts|scripts/key-bar-customization-demo-regression.ts) evidence="";;
     esac
   fi
   UI_EVIDENCE_DIR="$evidence" bun "$@" 2>&1 | while IFS= read -r line || [ -n "$line" ]; do
@@ -55,7 +57,8 @@ run_script scripts/ui-regression.ts
 run_script scripts/ui-terminal-regression.ts
 run_script scripts/ui-ime-regression.ts
 run_script scripts/ui-access-regression.ts
-run_script scripts/ui-contexts-regression.ts
+run_script scripts/ui-contexts-settings-regression.ts
+run_script scripts/ui-contexts-terminal-regression.ts
 run_script scripts/ui-contexts-layout-regression.ts
 run_script scripts/machine-events-browser-regression.ts
 run_script scripts/workspace-rows-regression.ts
@@ -75,6 +78,7 @@ run_script scripts/core-kept-grid-demo-regression.ts
 run_script scripts/terminal-tap-click-demo-regression.ts
 run_script scripts/terminal-images-demo-regression.ts
 run_script scripts/terminal-ghostty-demo-regression.ts
+run_script scripts/terminal-webgl2-frame-demo-regression.ts
 run_script scripts/tab-switch-keeps-scroll-demo-regression.ts
 run_script scripts/terminal-selection-cell-bg-regression.ts
 run_script scripts/terminal-sync-output-regression.ts
@@ -84,6 +88,7 @@ run_script scripts/key-bar-hold-repeat-regression.ts
 run_script scripts/key-bar-pinned-history-regression.ts
 run_script scripts/settings-pages-demo-regression.ts
 run_script scripts/settings-rows-demo-regression.ts
+run_script scripts/settings-account-layout-regression.ts
 run_script scripts/alignment-demo-regression.ts
 run_script scripts/agent-entry-points-demo-regression.ts
 run_script scripts/setup-dialog-demo-regression.ts
@@ -115,7 +120,6 @@ run_script scripts/math-browser-qa.ts
 run_script scripts/file-viewer-regression.ts
 run_script scripts/web-panel-mobile-regression.ts
 run_script scripts/palette-local-page-demo-regression.ts
-run_script scripts/built-in-browser-demo-regression.ts
 run_script scripts/pwa-update-browser-qa.ts
 run_script scripts/install-state-demo-regression.ts
 run_script scripts/markdown-outline-browser-qa.ts

@@ -1,11 +1,11 @@
-import { expect, it } from "bun:test";
+import { expect, it, onTestFinished } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { socketAddress } from "../server/herdr/client.ts";
-import { descendantProcesses, windowsProcessTable } from "../server/windows-processes.ts";
-import { updateStateDir } from "../server/update-state.ts";
+import { socketAddress } from "../apps/host/herdr/legacy/socket.ts";
+import { descendantProcesses, windowsProcessTable } from "../apps/host/platform/windows-processes.ts";
+import { updateStateDir } from "../apps/host/platform/update-state.ts";
 
 /**
  * Removes a fixture's scratch folder, again while Windows still holds something in it: a process the
@@ -86,74 +86,21 @@ it.skipIf(process.platform !== "win32")("runs the Windows launcher with executab
   }
 }, 70_000);
 
-it("waits for every snapshotted Windows tree member after termination returns", async () => {
-  const root = join(import.meta.dir, "..");
-  const scratch = mkdtempSync(join(tmpdir(), "herdr windows stop tree "));
-  const state = join(scratch, "plugin-state");
-  mkdirSync(state);
-  const rootPid = process.pid;
-  const childPid = process.pid + 100_000_000;
-  const previousRoot = process.env["HERDR_PLUGIN_ROOT"];
-  const previousStateDir = process.env["HERDR_PLUGIN_STATE_DIR"];
-  const previousConfigDir = process.env["HERDR_PLUGIN_CONFIG_DIR"];
-  process.env["HERDR_PLUGIN_ROOT"] = root;
-  process.env["HERDR_PLUGIN_STATE_DIR"] = state;
-  process.env["HERDR_PLUGIN_CONFIG_DIR"] = join(scratch, "config");
-  mkdirSync(join(scratch, "config"));
-  writeFileSync(join(state, "server.pid"), `${rootPid}\n`);
-  let terminated = false;
-  let childAlive = true;
-  let polls = 0;
-  try {
-    const { stop } = await import("./plugin.ts");
-    const rootRow = {
-      pid: rootPid,
-      parent: 0,
-      path: process.execPath,
-      commandLine: `"${process.execPath}" "${join(root, "server", "managed.ts")}"`,
-      started: 1,
-    };
-    const childRow = {
-      pid: childPid,
-      parent: rootPid,
-      path: process.execPath,
-      commandLine: `"${process.execPath}" -e child`,
-      started: 2,
-    };
-    const result = await stop({
-      isWindows: true,
-      isAlive: pid => pid === rootPid ? !terminated : pid === childPid && childAlive,
-      processTable: async () => {
-        if (!terminated) return [rootRow, childRow];
-        polls += 1;
-        if (polls === 4) childAlive = false;
-        return childAlive ? [childRow] : [];
-      },
-      terminateTree: pid => {
-        expect(pid, "control: termination targets the recorded root process").toBe(rootPid);
-        terminated = true;
-        return { status: 0, error: undefined, stderr: "" };
-      },
-    });
-    expect(result, "control: stop returns success after the original tree is gone").toBe(0);
-    expect(childAlive, "regression (fails on main): stop must wait until every snapshotted member reports dead").toBe(false);
-    expect(polls, "control: process liveness was rechecked through the delayed exit").toBe(4);
-  } finally {
-    for (const [key, value] of [
-      ["HERDR_PLUGIN_ROOT", previousRoot],
-      ["HERDR_PLUGIN_STATE_DIR", previousStateDir],
-      ["HERDR_PLUGIN_CONFIG_DIR", previousConfigDir],
-    ] as const) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-    rmSync(scratch, { recursive: true, force: true });
-  }
-}, 15_000);
-
 it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops its owned tree and restarts on Windows", async () => {
+  // CI's runs take 15-21 s; one ran into the 90 s timeout with no word of where (#5454): a run that does not
+  // finish prints every step it took, each with its time, and the server's log
+  const began = Date.now();
+  const steps: string[] = [];
+  const step = (what: string) => { steps.push(`${Date.now() - began} ms ${what}`); };
+  let finished = false;
   const root = join(import.meta.dir, "..");
   const scratch = mkdtempSync(join(tmpdir(), "herdr windows plugin "));
+  onTestFinished(() => {
+    if (finished) return;
+    console.error(["the test ended before its cleanup did; its steps:", ...steps].join("\n"));
+    const log = join(scratch, "plugin-state", "server.log");
+    if (existsSync(log)) console.error(`server.log:\n${readFileSync(log, "utf8").slice(-4000)}`);
+  });
   const bin = join(scratch, ".bun", "bin");
   mkdirSync(bin, { recursive: true });
   copyFileSync(process.execPath, join(bin, "bun.exe"));
@@ -186,7 +133,7 @@ it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops 
   await new Promise<void>((resolve, reject) => { peer.once("error", reject); peer.listen(socketAddress(socket), resolve); });
   const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
   const port = reservation.port!;
-  reservation.stop(true);
+  await reservation.stop(true);
   const config = join(scratch, "config");
   const state = join(scratch, "plugin-state");
   mkdirSync(config);
@@ -202,7 +149,12 @@ it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops 
     const entry = command === "start" ? manifest.startup.find(entry => entry.platforms.includes("windows"))
       : manifest.actions.find(entry => entry.id === `${command}-windows` && entry.platforms?.includes("windows"));
     const child = Bun.spawn(entry!.command, { cwd: root, windowsHide: true, env, stdout: "pipe", stderr: "pipe" });
-    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    step(`${command} started (pid ${child.pid})`);
+    const [out, err, code] = await Promise.all([
+      new Response(child.stdout).text().then(text => { step(`${command} stdout closed`); return text; }),
+      new Response(child.stderr).text().then(text => { step(`${command} stderr closed`); return text; }),
+      child.exited.then(exit => { step(`${command} exited ${exit}`); return exit; }),
+    ]);
     expect(code, err + out + (existsSync(join(state, "server.log")) ? readFileSync(join(state, "server.log"), "utf8") : "")).toBe(expectedCode);
     return out;
   };
@@ -218,7 +170,9 @@ it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops 
     const updates = await (await fetch(`http://127.0.0.1:${port}/api/updates`)).json() as { current_revision: string | null };
     expect(updates.current_revision).toMatch(/^[a-f0-9]{40}$/);
     const pid = Number(readFileSync(join(state, "server.pid"), "utf8").trim());
+    step("process table read");
     const rows = await windowsProcessTable(30_000);
+    step("process table returned");
     // Windows keeps a dead parent's number on its children and hands that number on: a plain parent
     // walk can reach unrelated processes (this test's own runner among them) that never exit
     const owned = new Set([pid, ...descendantProcesses(rows, pid).map(member => member.pid)]);
@@ -237,6 +191,7 @@ it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops 
       expect((await fetch(`http://127.0.0.1:${port}/api/health`)).ok).toBe(true);
     } finally { writeFileSync(join(state, "server.owner"), owner); utimesSync(join(state, "server.pid"), record.atime, record.mtime); }
     await run("stop");
+    step("waiting for the owned tree to end");
     const deadline = Date.now() + 10_000;
     const stillOwned = () => [...owned].filter(member => {
       try { process.kill(member, 0); return true; }
@@ -281,7 +236,7 @@ it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops 
       const preload = join(scratch, "stop-boundaries.ts");
       {
         writeFileSync(join(state, "server.pid"), String(unrelated.pid));
-        const row = { pid: unrelated.pid, parent: 0, path: process.execPath, commandLine: `"${process.execPath}" "${join(root, "server", "managed.ts")}"`, started: 1 };
+        const row = { pid: unrelated.pid, parent: 0, path: process.execPath, commandLine: `"${process.execPath}" "${join(root, "apps", "host", "managed.ts")}"`, started: 1 };
         // the table is read through kernel32, not a command a stand-in could answer (#5555): the stop is handed this one
         writeFileSync(preload, `
           Bun.spawnSync = ({ cmd }) => {
@@ -291,13 +246,15 @@ it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops 
           };
           Bun.spawn = () => { throw new Error("unexpected probe"); };
           Bun.plugin({ name: "stop-boundaries", setup(build) {
-            build.onLoad({ filter: /[\\\\/]server[\\\\/]windows-processes\\.ts$/ }, async ({ path }) => ({ loader: "ts",
+            build.onLoad({ filter: /[\\\\/]apps[\\\\/]host[\\\\/]platform[\\\\/]windows-processes\\.ts$/ }, async ({ path }) => ({ loader: "ts",
               contents: (await Bun.file(path).text()) + ${JSON.stringify(`\nwindowsProcessTable = async () => [${JSON.stringify(row)}];\n`)} }));
           } });
         `);
-        const stop = Bun.spawn([process.execPath, "--preload", preload, join(root, "scripts", "plugin.ts"), "stop"],
+        const stop = Bun.spawn([process.execPath, "--preload", preload, join(root, "apps", "cli", "plugin.ts"), "stop"],
           { cwd: root, windowsHide: true, env, stdout: "pipe", stderr: "pipe" });
+        step("stop on a reused pid started");
         const [out, err, code] = await Promise.all([new Response(stop.stdout).text(), new Response(stop.stderr).text(), stop.exited]);
+        step("stop on a reused pid exited");
         expect(out, "regression (fails on main): taskkill was sent to a number another process holds now").not.toContain("simulated tree termination");
         expect(code, out + err).toBe(1);
         expect(err).toContain("could not stop Ovis: pid");
@@ -312,8 +269,10 @@ it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops 
       }
     }
   } finally {
+    step("cleanup");
     if (existsSync(join(state, "server.pid"))) await run("stop");
     await new Promise<void>(resolve => peer.close(() => resolve()));
     await removeScratch(scratch);
+    finished = true;
   }
 }, 90_000);

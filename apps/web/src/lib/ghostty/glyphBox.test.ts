@@ -1,0 +1,14 @@
+import { expect, test } from "bun:test";
+import { glyphBox } from "./glyphBox.ts";
+
+test("narrows a Powerline separator without shrinking its height", () => {
+  expect(glyphBox({ text: "\ue0b0", wide: false }, 16, 14, 8)).toEqual({ kind: "powerline", scaleX: 0.5 });
+  expect(glyphBox({ text: "\ue000", wide: false }, 16, 14, 8)).toEqual({ kind: "icon", fontSize: 7 });
+  expect(glyphBox({ text: "W", wide: false }, 16, 14, 8)).toBeNull();
+});
+
+test("stretches narrow two-cell glyphs and leaves a full-width glyph alone", () => {
+  const cell = { text: "한", wide: true };
+  expect(glyphBox(cell, 12, 14, 8)).toEqual({ kind: "wide", scale: 1.2 / 1.1, stretch: 1.1 });
+  expect(glyphBox(cell, 16, 14, 8)).toEqual({ kind: "wide", scale: 1, stretch: 1 });
+});

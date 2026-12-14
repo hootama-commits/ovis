@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { withComposerFitDemo, type ComposerScrollGeometry } from "./composer-fit-harness.ts";
+import { applyComposerZoom, withComposerDeadline, withZoomTrace } from "./composer-zoom.ts";
 import { openSettingsPage } from "./settings-page.ts";
-import { MAX_COMPOSER_CHARS } from "../src/lib/compose.ts";
-import { MAX_ATTACHMENT_BYTES } from "../shared/attachments.ts";
+import { MAX_COMPOSER_CHARS } from "../apps/web/src/lib/compose.ts";
+import { MAX_ATTACHMENT_BYTES } from "../packages/protocol/attachments.ts";
 import { openLens } from "./header-lens.ts";
 
 await withComposerFitDemo(async ({ app, browser, withCard }) => {
@@ -471,82 +472,62 @@ await withComposerFitDemo(async ({ app, browser, withCard }) => {
       for (const width of [390, 1440]) await withCard(browser, width, { model: "gpt-5.6-sol", status: "idle" }, async (page) => {
         const box = page.getByRole("textbox", { name: "Message", exact: true });
         const drafts = ["", "A short message. 짧은 메시지", "long_unbroken_text_".repeat(100), Array.from({ length: 40 }, (_, i) => `Line ${i + 1}: a long draft`).join("\n")];
-        for (const text of drafts) {
-          await box.fill(text);
-          for (const zoom of [0.8, 1, 1.25, 1.5, 2, 1]) {
-            await page.evaluate((scale) => {
-              document.documentElement.style.zoom = String(scale);
-              const marked = window as unknown as { zoomFramed?: boolean };
-              marked.zoomFramed = false;
-              requestAnimationFrame(() => requestAnimationFrame(() => { marked.zoomFramed = true; }));
-            }, zoom);
-            // Two frames painted at the new zoom. A page.evaluate awaiting them has no timeout: once
-            // (#5642's CI, vm-pen-cc-06) they never came and the script hung until the runner's 600 s
-            // kill, with nothing said. Bounded, and a miss names where and what the page was running.
-            await page.waitForFunction(() => (window as unknown as { zoomFramed?: boolean }).zoomFramed === true, undefined, { timeout: 10_000 })
-              .catch(async (error: unknown) => {
-                // the original error is what fails the run: a page that crashed or closed has no stack to name
-                if (error instanceof Error && error.name === "TimeoutError") try {
-                  const cdp = await page.context().newCDPSession(page);
-                  const paused = new Promise<{ callFrames: { functionName: string; url: string; location: { lineNumber: number } }[] }>((resolve) => cdp.once("Debugger.paused", (event) => resolve(event)));
-                  const within = <T,>(work: Promise<T>, fallback: T): Promise<T> => Promise.race([work, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), 3_000))]);
-                  await within(cdp.send("Debugger.enable").then(() => cdp.send("Debugger.pause")), undefined);
-                  const stack = await within(paused.then((event) => event.callFrames.slice(0, 15).map((frame) => `${frame.functionName || "(anonymous)"}@${frame.url.split("/").pop()}:${frame.location.lineNumber}`)), null);
-                  console.error(`Zoom frames timeout: ${JSON.stringify({ width, draft: drafts.indexOf(text), zoom, stack: stack ?? "no pause within 3 s: the debugger did not answer or the main thread is not running script" })}`);
-                } catch (cause) {
-                  console.error(`Zoom frames timeout: ${JSON.stringify({ width, draft: drafts.indexOf(text), zoom, diagnosticError: cause instanceof Error ? cause.message : String(cause) })}`);
-                }
-                throw error;
-              });
-            // The width observer commits the automatic height after layout zoom rewraps text.
-            await page.waitForFunction((short) => {
-              const node = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
-              return node.scrollWidth <= node.clientWidth + 1 && (!short || node.scrollHeight <= node.clientHeight + 1);
-            }, text === drafts[0] || text === drafts[1], { timeout: 5_000 });
-            const metrics = await box.evaluate((node) => {
-              const style = getComputedStyle(node);
-              const probe = document.body.appendChild(document.createElement("span"));
-              probe.style.color = "var(--border-strong)";
-              const thumb = getComputedStyle(probe).color;
-              probe.remove();
-              return { scrollbar: style.scrollbarWidth, color: style.scrollbarColor, thumb, gutter: style.scrollbarGutter, overflowY: style.overflowY, height: node.clientHeight, scrollHeight: node.scrollHeight };
-            });
-            // a token that does not exist drops the whole declaration: the colour is then "auto"
-            assert.equal(metrics.color, `${metrics.thumb} rgba(0, 0, 0, 0)`, "the scroll cue is drawn in the theme's border colour on the card's own fill");
-            assert.equal(metrics.scrollbar, "thin", `${width}px at ${zoom}: long drafts keep a narrow scroll cue`);
-            assert.equal(metrics.gutter, "stable", "the scroll cue keeps reserved room beside the draft");
-            assert.equal(metrics.overflowY, "auto", "long drafts remain scrollable");
-            assert.equal(await box.inputValue(), text, "changing zoom preserves the draft");
-            if (text === drafts[0] || text === drafts[1]) assert.ok(metrics.scrollHeight <= metrics.height + 1, "empty and short drafts fit without vertical clipping");
+        // Twice on CI this card's page stopped answering for good: its main thread parked in the browser's
+        // own code, no script running (crbug 436776372 has the same signature). The trace names the call
+        // a stall is parked in.
+        await withZoomTrace(page, async () => {
+          for (const [draft, text] of drafts.entries()) {
+            const draftLabel = `${width}px, draft ${draft}`;
+            await withComposerDeadline(page, `${draftLabel}: fill`, () => box.fill(text));
+            for (const zoom of [0.8, 1, 1.25, 1.5, 2, 1]) {
+              const zoomLabel = `${draftLabel}, zoom ${zoom}`;
+              const short = draft < 2;
+              await applyComposerZoom(page, zoom, short, `${zoomLabel}: reflow`);
+              const metrics = await withComposerDeadline(page, `${zoomLabel}: read metrics`, () => box.evaluate((node: HTMLTextAreaElement) => {
+                const style = getComputedStyle(node);
+                const probe = document.body.appendChild(document.createElement("span"));
+                probe.style.color = "var(--border-strong)";
+                const thumb = getComputedStyle(probe).color;
+                probe.remove();
+                return { scrollbar: style.scrollbarWidth, color: style.scrollbarColor, thumb, gutter: style.scrollbarGutter, overflowY: style.overflowY, height: node.clientHeight, scrollHeight: node.scrollHeight, value: node.value };
+              }));
+              // a token that does not exist drops the whole declaration: the colour is then "auto"
+              assert.equal(metrics.color, `${metrics.thumb} rgba(0, 0, 0, 0)`, "the scroll cue is drawn in the theme's border colour on the card's own fill");
+              assert.equal(metrics.scrollbar, "thin", `${width}px at ${zoom}: long drafts keep a narrow scroll cue`);
+              assert.equal(metrics.gutter, "stable", "the scroll cue keeps reserved room beside the draft");
+              assert.equal(metrics.overflowY, "auto", "long drafts remain scrollable");
+              assert.equal(metrics.value, text, "changing zoom preserves the draft");
+              if (short) assert.ok(metrics.scrollHeight <= metrics.height + 1, "empty and short drafts fit without vertical clipping");
+            }
           }
-        }
-        const endKey = process.platform === "darwin" ? "Meta+ArrowDown" : "Control+End";
-        await box.press(endKey);
-        await page.waitForFunction(() => {
-          const node = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
-          return node.selectionStart === node.value.length && node.scrollTop > 0;
-        }, undefined, { timeout: 5_000 });
-        const endScroll = await box.evaluate((node) => node.scrollTop);
-        await box.press(process.platform === "darwin" ? "Meta+ArrowUp" : "Control+Home");
-        // Native caret scrolling trims different amounts of padding/leading across platforms.
-        // Check keyboard movement independently from reaching the absolute wheel boundary.
-        await page.waitForFunction((end) => {
-          const node = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
-          return node.selectionStart === 0 && node.scrollTop < end;
-        }, endScroll, { timeout: 5_000 });
-        await box.hover();
-        await page.mouse.wheel(0, -2000);
-        await page.waitForFunction(() => document.querySelector(".composer-text")!.scrollTop <= 1, undefined, { timeout: 5_000 });
-        await page.mouse.wheel(0, 400);
-        await page.waitForFunction(() => document.querySelector(".composer-text")!.scrollTop > 1, undefined, { timeout: 5_000 });
-        const wheelScroll = await box.evaluate((node) => node.scrollTop);
-        await box.press(endKey);
-        await page.waitForFunction((before) => {
-          const node = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
-          return node.selectionStart === node.value.length && node.scrollTop > before;
-        }, wheelScroll, { timeout: 5_000 });
-        assert.equal(await box.inputValue(), drafts[3], "wheel and keyboard scrolling preserve the draft");
-        if (width === 1440 && process.env.COMPOSER_FIT_SCREENSHOT) await page.locator(".composer").screenshot({ path: process.env.COMPOSER_FIT_SCREENSHOT });
+          const endKey = process.platform === "darwin" ? "Meta+ArrowDown" : "Control+End";
+          await box.press(endKey);
+          await page.waitForFunction(() => {
+            const node = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
+            return node.selectionStart === node.value.length && node.scrollTop > 0;
+          }, undefined, { timeout: 5_000 });
+          const endScroll = await withComposerDeadline(page, `${width}px: read the scroll at the end`, () => box.evaluate((node) => node.scrollTop));
+          await box.press(process.platform === "darwin" ? "Meta+ArrowUp" : "Control+Home");
+          // Native caret scrolling trims different amounts of padding/leading across platforms.
+          // Check keyboard movement independently from reaching the absolute wheel boundary.
+          await page.waitForFunction((end) => {
+            const node = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
+            return node.selectionStart === 0 && node.scrollTop < end;
+          }, endScroll, { timeout: 5_000 });
+          await box.hover();
+          await withComposerDeadline(page, `${width}px: wheel up`, () => page.mouse.wheel(0, -2000));
+          await page.waitForFunction(() => document.querySelector(".composer-text")!.scrollTop <= 1, undefined, { timeout: 5_000 });
+          await withComposerDeadline(page, `${width}px: wheel down`, () => page.mouse.wheel(0, 400));
+          await page.waitForFunction(() => document.querySelector(".composer-text")!.scrollTop > 1, undefined, { timeout: 5_000 });
+          const wheelScroll = await withComposerDeadline(page, `${width}px: read the scroll after the wheel`, () => box.evaluate((node) => node.scrollTop));
+          await box.press(endKey);
+          await page.waitForFunction((before) => {
+            const node = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
+            return node.selectionStart === node.value.length && node.scrollTop > before;
+          }, wheelScroll, { timeout: 5_000 });
+          assert.equal(await box.inputValue(), drafts[3], "wheel and keyboard scrolling preserve the draft");
+          if (width === 1440 && process.env.COMPOSER_FIT_SCREENSHOT) await page.locator(".composer").screenshot({ path: process.env.COMPOSER_FIT_SCREENSHOT });
+        });
       });
       console.log("PASS stable thin scrollbars, wrapped drafts and wheel/keyboard scrolling at 80–200% CSS layout zoom");
 });

@@ -1,0 +1,216 @@
+import { afterEach, beforeEach, expect, it, mock, spyOn } from "bun:test";
+import { act } from "react";
+import { openPage, type Page } from "../lib/page.fixture.ts";
+import { Composer, type ComposerProps } from "./Composer.tsx";
+import * as settingsModule from "../lib/settings.ts";
+import { type Settings, DEFAULT_SETTINGS } from "../lib/settings-model.ts";
+import * as commandsModule from "../lib/usePaneCommands.ts";
+import * as usageModule from "../lib/usage.ts";
+import * as voiceModule from "./VoiceInput.tsx";
+import * as facesModule from "../lib/fontFaces.ts";
+import { composerDrafts } from "../lib/composerDraft.ts";
+import { paneLifetimes } from "../lib/paneLifetime.ts";
+import type { SlashCommand } from "../../../../packages/protocol/protocol.ts";
+
+// the parts drawn around the box: the menus, the note and its actions, quick replies, the suggestion chip, the status row
+const pane = "parts-pane", draftKey = `ovis:composer-draft:${pane}`;
+const saved = new Map<string, PropertyDescriptor | undefined>();
+const COMMANDS: SlashCommand[] = [
+  { name: "new", description: "Start over. Then more.", source: "builtin" },
+  { name: "hello", description: "a project command", source: "project" },
+  { name: "mine", description: "a user command", source: "user" },
+  { name: "tidy", description: "a skill of yours", source: "skill", origin: "user" },
+  { name: "lint", description: "a plugin's skill", source: "skill", origin: "plugin" },
+  { name: "docs", description: "an at skill", source: "skill", trigger: "@" },
+];
+let page: Page;
+let settings: Settings;
+
+beforeEach(() => {
+  page = openPage("https://ovis.test/");
+  const values: Record<string, unknown> = {
+    ResizeObserver: page.window.ResizeObserver,
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+  };
+  for (const [key, value] of Object.entries(values)) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  }
+  const data = new Map<string, string>();
+  spyOn(paneLifetimes.paneStorage, "getItem").mockImplementation((key) => data.get(key) ?? null);
+  spyOn(paneLifetimes.paneStorage, "setItem").mockImplementation((key, value) => { data.set(key, value); });
+  spyOn(paneLifetimes.paneStorage, "removeItem").mockImplementation((key) => { data.delete(key); });
+  settings = { ...DEFAULT_SETTINGS, showUsage: false };
+  spyOn(settingsModule, "useSettings").mockImplementation(() => ({ settings, resolvedLanguage: "en" }) as ReturnType<typeof settingsModule.useSettings>);
+  spyOn(commandsModule, "usePaneCommands").mockReturnValue(COMMANDS);
+  spyOn(usageModule, "useUsage").mockReturnValue({ report: null } as ReturnType<typeof usageModule.useUsage>);
+  spyOn(facesModule, "useFacesArrived").mockReturnValue(0);
+  spyOn(voiceModule, "useDictation").mockReturnValue({ shown: false, voice: { state: "idle" }, forget() {} } as unknown as ReturnType<typeof voiceModule.useDictation>);
+  composerDrafts.set(draftKey, "", "replace");
+});
+
+afterEach(async () => {
+  await page.close();
+  composerDrafts.set(draftKey, "", "replace");
+  mock.restore();
+  for (const [key, descriptor] of saved) {
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else Reflect.deleteProperty(globalThis, key);
+  }
+  saved.clear();
+});
+
+const box = () => page.one<HTMLTextAreaElement>("textarea.composer-text");
+const all = (selector: string) => [...page.container.querySelectorAll<HTMLElement>(selector)];
+const texts = (selector: string) => all(selector).map((element) => element.textContent);
+async function key(name: string): Promise<void> {
+  await act(async () => {
+    const field = box();
+    const event = new page.window.KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true, keyCode: name === "Enter" ? 13 : 0 });
+    Reflect.apply(field.dispatchEvent, field, [event]);
+  });
+}
+async function click(element: HTMLElement): Promise<void> {
+  await act(async () => { element.click(); });
+}
+function props(overrides: Partial<ComposerProps> = {}): ComposerProps {
+  return { paneId: pane, agent: "claude", agentStatus: "idle", connected: true, autoFocus: false, onSend: () => true, onAbort() {}, onUploadImage: async () => "", ...overrides };
+}
+
+it("lists a bare slash's commands under their source's heading, in the groups' order, the first one chosen", async () => {
+  await page.render(<Composer {...props()} />);
+  await page.type(box(), "/");
+  expect(texts(".composer-menu .menu-heading")).toEqual(["Built in", "User", "Project", "Your skills", "Plugin skills"]);
+  expect(texts(".composer-menu .menu-item-main")).toEqual(["/new", "/mine", "/hello", "/tidy", "/lint"]);
+  // a grouped row says no source of its own; its description is cut to the first sentence
+  expect(texts(".composer-menu .menu-item-hint")[0]).toBe("Start over");
+  // a skill names its owner to assistive tech only, beside its icon
+  const skill = all(".composer-menu .menu-item")[3]!;
+  expect(skill.dataset.origin).toBe("user");
+  expect(skill.querySelector(".visually-hidden")?.textContent).toBe("Your skill");
+  expect(skill.querySelector("svg")).not.toBeNull();
+  expect(all('[role="option"]').map((row) => row.getAttribute("aria-selected"))).toEqual(["true", "false", "false", "false", "false"]);
+  expect(box().getAttribute("aria-expanded")).toBe("true");
+  expect(box().getAttribute("aria-activedescendant")).toBe(`composer-menu-${pane}-0`);
+  expect(page.container.querySelector(".composer-menu-list")?.getAttribute("aria-label")).toBe("Slash commands");
+});
+
+it("moves the choice with the arrow keys and inserts the chosen command", async () => {
+  await page.render(<Composer {...props()} />);
+  await page.type(box(), "/");
+  await key("ArrowDown");
+  await key("ArrowDown");
+  expect(box().getAttribute("aria-activedescendant")).toBe(`composer-menu-${pane}-2`);
+  expect(all('[role="option"]')[2]?.getAttribute("aria-selected")).toBe("true");
+  await key("ArrowUp");
+  await key("Enter");
+  expect(box().value).toBe("/mine ");
+  expect(all(".composer-menu")).toHaveLength(0);
+});
+
+it("names each row's source in a filtered list, and a click picks that row", async () => {
+  await page.render(<Composer {...props()} />);
+  await page.type(box(), "/hel");
+  expect(texts(".composer-menu .menu-heading")).toEqual([]);
+  expect(texts(".composer-menu .menu-item-hint")).toEqual(["Project · a project command"]);
+  await click(all(".composer-menu .menu-item")[0]!);
+  expect(box().value).toBe("/hello ");
+});
+
+it("closes the menu with its close button and with Escape, and says when no command matches", async () => {
+  await page.render(<Composer {...props()} />);
+  await page.type(box(), "/");
+  await click(page.one<HTMLButtonElement>(".composer-menu-close"));
+  expect(all(".composer-menu")).toHaveLength(0);
+  await page.type(box(), "/n");
+  expect(all(".composer-menu")).toHaveLength(1);
+  await key("Escape");
+  expect(all(".composer-menu")).toHaveLength(0);
+  await page.type(box(), "/zzz");
+  expect(texts(".composer-menu .menu-heading")).toEqual(["Slash commands"]);
+  expect(page.one(".composer-menu [role=\"status\"]").textContent).toBe("No command matches. Keep typing, or change the word.");
+});
+
+it("lists a pane's @ skills under Skills, typed with their @", async () => {
+  await page.render(<Composer {...props({ agent: "opencode" })} />);
+  await page.type(box(), "@");
+  expect(page.container.querySelector(".composer-menu-list")?.getAttribute("aria-label")).toBe("Skills and files");
+  expect(texts(".composer-menu .menu-heading")).toEqual(["Skills"]);
+  expect(texts(".composer-menu .menu-item-main")).toEqual(["@docs"]);
+  await key("Enter");
+  expect(box().value).toBe("@docs ");
+});
+
+it("offers Send it and Clear it and send for a draft the terminal holds, each sending as it says", async () => {
+  const sent: unknown[][] = [];
+  const held = { note: "Not sent: the terminal's box holds “draft”.", draft: "draft" };
+  await page.render(<Composer {...props({ onSend: (...args) => { sent.push(args); return sent.length === 1 ? held : true; } })} />);
+  await page.type(box(), "hello");
+  await key("Enter");
+  expect(page.one(".composer-note").getAttribute("role")).toBe("alert");
+  expect(page.one(".composer-note-text").textContent).toBe(held.note);
+  expect(texts(".composer-note-action")).toEqual(["Send it", "Clear it and send"]);
+  await click(all(".composer-note-action")[0]!);
+  expect(sent[1]).toEqual(["draft", "draft"]);
+  expect(all(".composer-note")).toHaveLength(0);
+  composerDrafts.set(draftKey, "", "replace");
+});
+
+it("sends over a draft the user asked to clear", async () => {
+  const sent: unknown[][] = [];
+  const held = { note: "Not sent: the terminal's box holds “draft”.", draft: "draft" };
+  await page.render(<Composer {...props({ onSend: (...args) => { sent.push(args); return sent.length === 1 ? held : true; } })} />);
+  await page.type(box(), "hello");
+  await key("Enter");
+  await click(all(".composer-note-action")[1]!);
+  expect(sent[1]).toEqual(["hello", "draft", false]);
+  expect(box().value).toBe("");
+});
+
+it("offers Send anyway for a box it could not tell empty", async () => {
+  const sent: unknown[][] = [];
+  const unsure = { note: "Not sent: the box may not be empty.", anyway: true as const };
+  await page.render(<Composer {...props({ onSend: (...args) => { sent.push(args); return sent.length === 1 ? unsure : true; } })} />);
+  await page.type(box(), "hello");
+  await key("Enter");
+  expect(texts(".composer-note-action")).toEqual(["Send anyway"]);
+  await click(page.one<HTMLButtonElement>(".composer-note-action"));
+  expect(sent[1]).toEqual(["hello", undefined, true]);
+});
+
+it("sends a quick reply as it reads, and fills the box from the suggestion chip", async () => {
+  settings = { ...settings, showQuickReplies: true, quickReplies: ["yes", " ", "no"], suggestionChip: true };
+  const sent: unknown[][] = [];
+  await page.render(<Composer {...props({ suggestion: "run the tests", onSend: (...args) => { sent.push(args); return true; } })} />);
+  expect(page.one(".composer-quick[role=\"group\"]").getAttribute("aria-label")).toBe("Quick replies");
+  expect(texts(".composer-quick[role=\"group\"] .composer-quick-reply")).toEqual(["yes", "no"]);
+  await click(all(".composer-quick[role=\"group\"] .composer-quick-reply")[1]!);
+  expect(sent).toEqual([["no"]]);
+  expect(page.one(".composer-suggestion").textContent).toBe("↹ run the tests");
+  await click(page.one<HTMLButtonElement>(".composer-suggestion"));
+  expect(box().value).toBe("run the tests");
+  expect(all(".composer-suggestion")).toHaveLength(0);
+});
+
+it("draws the status row: the offline sentence, plan mode, the tasks count, and Stop while a turn runs", async () => {
+  await page.render(<Composer {...props({ connected: false })} />);
+  const status = () => page.one(".composer-status");
+  expect(status().dataset.offline).toBe("");
+  expect(box().placeholder).toBe("Connecting…");
+  expect(all(".composer-status-hint")).toHaveLength(0);
+  await page.type(box(), "hi");
+  expect(page.one(".composer-status-hint").textContent).toBe("· Connecting…");
+  expect(status().dataset.hint).toBe("offline");
+  await page.type(box(), "");
+  await page.render(<Composer {...props({ agentStatus: "working", backgroundTasks: 2, metadata: { permission_mode: "plan" } as NonNullable<ComposerProps["metadata"]> })} />);
+  expect(status().dataset.offline).toBeUndefined();
+  expect(status().dataset.status).toBe("working");
+  expect(page.one(".composer-mode.is-text").textContent).toBe("·Plan mode");
+  expect(page.one(".composer-task-count").textContent).toBe("2 background tasks");
+  expect(page.one(".composer-pill").className).toBe("composer-pill is-bare");
+  expect(all(".composer-stop")).toHaveLength(1);
+  await page.type(box(), "more");
+  expect(all(".composer-stop")).toHaveLength(0);
+  expect(page.one<HTMLButtonElement>(".composer-send").disabled).toBe(false);
+});

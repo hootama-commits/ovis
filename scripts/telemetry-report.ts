@@ -1,17 +1,17 @@
 /**
- * The telemetry counts of telemetry/README.md ("Reading the counts") as one markdown report, plus
- * daily active installs per country for the last 28 days, and the last 7 finished days' button counts
+ * The telemetry counts (apps/telemetry/README.md, "Reading the counts", says how to run it) as one markdown report, plus
+ * daily active installs per country and per terminal runtime (herdr, herdr-core) for the last 28 days, and the last 7 finished days' button counts
  * (the counts table): for each counter and width, the share of installs that used it and the median
  * range of the middle install among those that did, never a mean, beside the share that were shown the control at all.
  *
  *   bun scripts/telemetry-report.ts --out <file.md> [--html <file.html>]
  *
- * Runs \`bunx wrangler d1 execute herdr-web-ui-telemetry --remote --json\` from telemetry/, so it
+ * Runs \`bunx wrangler d1 execute herdr-web-ui-telemetry --remote --json\` from apps/telemetry/, so it
  * needs \`bunx wrangler login\` once with the account that owns the database. It only reads.
  */
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { TELEMETRY_HARNESSES } from "../shared/telemetry.ts";
+import { TELEMETRY_HARNESSES } from "../packages/protocol/telemetry.ts";
 
 export const COUNTS_INSTALLS = "Installs that sent button counts, per width, the last 7 finished days";
 export const COUNTS_BUCKETS = "Button counts per width: installs that used each, and days per range, the last 7 finished days";
@@ -19,6 +19,8 @@ export const COUNTS_SHOWN = "Controls shown, per width: installs that saw each a
 export const SWITCHES_BY_AGENT = "Chat/terminal switches by kind of agent and width: installs running it that switched on its panes, the last 7 finished days";
 export const SWITCH_DAYS_BY_VERSION = "Install-days with a chat/terminal switch, per version, the last 7 finished days";
 export const COUNTER_SHARES = "Button counts per width: share of installs that used each (of: the installs it is a share of), and the middle install's day, each install counted by the lower middle of the days it used it";
+
+export const RUNTIME_SHARE = "Daily active installs per terminal runtime and each one's share of the day, the last 28 days (not told: a sender older than the runtime field)";
 
 export const COUNTS_PER_INSTALL = "Each install's ranges per counter and width (read for the middle install, never printed)";
 
@@ -33,6 +35,7 @@ export const QUERIES: ReadonlyArray<{ title: string; sql: string; hidden?: boole
   { title: "Prompt answers and pane alerts per day", sql: "SELECT day, COUNT(*) AS installs, SUM(json_extract(usage, '$.prompt_answers')) AS prompt_answers, SUM(json_extract(usage, '$.alerts_delivered')) AS alerts_delivered, SUM(json_extract(usage, '$.alerts_opened')) AS alerts_opened FROM active WHERE usage IS NOT NULL GROUP BY day ORDER BY day;" },
   { title: "Installs per country (last country seen)", sql: "SELECT country, COUNT(*) FROM (SELECT (SELECT country FROM events WHERE install_id = e.install_id AND country IS NOT NULL ORDER BY rowid DESC LIMIT 1) AS country FROM events e GROUP BY install_id) GROUP BY country ORDER BY 2 DESC;" },
   { title: "Daily active installs per country, the last 28 days", sql: "SELECT day, country, COUNT(*) FROM active WHERE day >= date('now', '-27 days') GROUP BY day, country ORDER BY day, country;" },
+  { title: RUNTIME_SHARE, sql: "SELECT day, COALESCE(runtime, 'not told') AS runtime, COUNT(*) AS installs, ROUND(100.0 * COUNT(*) / (SELECT COUNT(*) FROM active AS of_day WHERE of_day.day = active.day), 1) AS percent FROM active WHERE day >= date('now', '-27 days') GROUP BY day, COALESCE(runtime, 'not told') ORDER BY day, runtime;" },
   { title: COUNTS_INSTALLS, sql: "SELECT w.width, COUNT(DISTINCT c.install_id) AS installs FROM (SELECT 'narrow' AS width UNION ALL SELECT 'wide') AS w JOIN counts c ON (CASE w.width WHEN 'narrow' THEN c.narrow ELSE c.wide END) IS NOT NULL WHERE c.day >= date('now', '-7 days') AND c.day < date('now') GROUP BY w.width ORDER BY w.width;" },
   { title: COUNTS_BUCKETS, sql: "SELECT w.width, item.key AS counter, COUNT(DISTINCT c.install_id) AS installs, (SELECT COUNT(DISTINCT c2.install_id) FROM counts c2 WHERE c2.day >= date('now', '-7 days') AND c2.day < date('now') AND (CASE w.width WHEN 'narrow' THEN c2.narrow ELSE c2.wide END) IS NOT NULL) AS of, SUM(item.value = 1) AS days_1_2, SUM(item.value = 2) AS days_3_9, SUM(item.value = 3) AS days_10_29, SUM(item.value = 4) AS days_30_up FROM (SELECT 'narrow' AS width UNION ALL SELECT 'wide') AS w JOIN counts c ON (CASE w.width WHEN 'narrow' THEN c.narrow ELSE c.wide END) IS NOT NULL CROSS JOIN json_each(CASE w.width WHEN 'narrow' THEN c.narrow ELSE c.wide END, '$.counts') AS item WHERE c.day >= date('now', '-7 days') AND c.day < date('now') GROUP BY w.width, item.key ORDER BY w.width, installs DESC, item.key;" },
   { title: COUNTS_SHOWN, sql: "SELECT w.width, item.value AS control, COUNT(DISTINCT c.install_id) AS installs FROM (SELECT 'narrow' AS width UNION ALL SELECT 'wide') AS w JOIN counts c ON (CASE w.width WHEN 'narrow' THEN c.narrow ELSE c.wide END) IS NOT NULL CROSS JOIN json_each(CASE w.width WHEN 'narrow' THEN c.narrow ELSE c.wide END, '$.shown') AS item WHERE c.day >= date('now', '-7 days') AND c.day < date('now') GROUP BY w.width, item.value ORDER BY w.width, installs DESC, item.value;" },
@@ -87,7 +90,7 @@ export function table(rows: ReadonlyArray<Record<string, unknown>>): string {
 }
 
 async function d1(sql: string): Promise<Array<Record<string, unknown>> | null> {
-  const child = Bun.spawn(["bunx", "wrangler", "d1", "execute", "herdr-web-ui-telemetry", "--remote", "--json", "--command", sql], { cwd: join(import.meta.dir, "..", "telemetry"), stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  const child = Bun.spawn(["bunx", "wrangler", "d1", "execute", "herdr-web-ui-telemetry", "--remote", "--json", "--command", sql], { cwd: join(import.meta.dir, "../apps/telemetry"), stdout: "pipe", stderr: "pipe", stdin: "ignore" });
   const [out, , code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   if (code !== 0) return null;
   try {
@@ -118,7 +121,7 @@ if (import.meta.main) {
   for (const query of QUERIES) {
     const rows = await d1(atDay(query.sql, today));
     if (rows === null) {
-      console.error(`telemetry report: "${query.title}" failed: run bunx wrangler login first (in telemetry/), with the account that owns herdr-web-ui-telemetry`);
+      console.error(`telemetry report: "${query.title}" failed: run bunx wrangler login first (in apps/telemetry/), with the account that owns herdr-web-ui-telemetry`);
       process.exit(1);
     }
     results.push({ title: query.title, rows });
@@ -127,7 +130,7 @@ if (import.meta.main) {
   results.push({ title: COUNTER_SHARES, rows: counterShares(rowsOf(COUNTS_INSTALLS), rowsOf(COUNTS_BUCKETS), rowsOf(COUNTS_PER_INSTALL)) });
   const shown = results.filter(({ title }) => !QUERIES.find((query) => query.title === title)?.hidden);
   const heading = "Telemetry report";
-  const note = `Run at ${new Date().toISOString()}. Counts are a trend, not an audit (telemetry/README.md).`;
+  const note = `Run at ${new Date().toISOString()}. Counts are a trend, not an audit (apps/telemetry/README.md).`;
   writeFileSync(out, [`# ${heading}\n\n${note}`, ...shown.map(({ title, rows }) => `## ${title}\n\n${table(rows)}`)].join("\n\n") + "\n");
   if (page) writeFileSync(page, html(`${heading} · ${note}`, shown));
   console.log(`telemetry report: ${shown.length} tables written to ${out}${page ? ` and ${page}` : ""}`);

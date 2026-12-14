@@ -3,7 +3,7 @@ import type { Browser, Page, WebSocket } from "playwright-core";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { paneRead, paneSendKeys, paneSendText } from "../server/herdr/client.ts";
+import { paneRead, paneSendKeys, paneSendText } from "../apps/host/herdr/client.ts";
 
 /**
  * The returned wait settles once that frame has come (at once if it already has), or fails

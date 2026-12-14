@@ -1,0 +1,59 @@
+{
+  "extends": "../../tsconfig.json",
+  "references": [
+    {
+      "path": "../../packages/crypto/vendor/paseo-e2ee"
+    },
+    {
+      "path": "../../packages/hc/tsconfig.bun.json"
+    },
+    {
+      "path": "../../packages/ghostty-wasm/tsconfig.bun.json"
+    },
+    {
+      "path": "../../packages/protocol/tsconfig.bun.json"
+    },
+    {
+      "path": "../../tsconfig.server.json"
+    }
+  ],
+  "compilerOptions": {
+    "exactOptionalPropertyTypes": true,
+    "lib": [
+      "ES2022"
+    ],
+    "types": [
+      "bun"
+    ],
+    "composite": true,
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": "../..",
+    "outDir": "../../.tsbuild/tui",
+    "tsBuildInfoFile": "../../.tsbuild/tui.tsbuildinfo"
+  },
+  "include": [
+    "**/*.ts",
+    "../../packages/ghostty-wasm/engine.test.ts"
+  ],
+  "files": [
+    "../../package.json",
+    "../cli/plugin-port.ts",
+    "../cli/plugin-settings.ts",
+    "../cli/plugin-tui-waiter.ts",
+    "../cli/plugin-tui.ts",
+    "../web/src/lib/agentRoster.ts",
+    "../web/src/lib/sidebarOrder.ts",
+    "../web/src/lib/sidebarPins.ts",
+    "../web/src/lib/status.ts",
+    "../web/src/lib/tabOrder.ts",
+    "../web/src/lib/workspaceOrder.ts",
+    "../../scripts/install-gjc-integration.ts",
+    "../../scripts/libc.ts",
+    "../../scripts/ratchets/roots.json",
+    "../../scripts/server-artifact.ts",
+    "../../scripts/source-scan.ts",
+    "../../scripts/test-hc.ts"
+  ]
+}

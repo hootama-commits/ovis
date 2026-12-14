@@ -1,10 +1,15 @@
 {
-  "server/pending-input.ts#TurnGate": "7ab76ae20e515b8257da1cd9da97eeaa9b39dfa7d735dd6b9c7b0a269ac14e1d",
-  "server/codex-steering.ts#SEND_NOW": "0381fccb509e379c27c0c8466219460a85674e3ca0fbc12d68d611f4be94cd67",
-  "server/completion.ts#readSnapshot": "1a06d6f189de376b17fb2b52b1683c2898a4daac15966288152f4c8b5cf6e874",
-  "server/core/input.ts#serialize": "5a19063395476d450f7b0db6b26979c7bf50fa1be2a3b733d1f54dcf5d345504",
-  "server/core/pending.ts#gate-calls": "2bc3fa1ac78abd962a32b9a620e7a00507d45550bd2c34025021b8d903c48757",
-  "server/core/status.ts#gate-calls": "1cdacb5cd0ba49b94918e45d78d2af2238942baa48396aa86467a9be934e6ff7",
-  "server/core/server-core.ts#gate-calls": "94b72807137d4d360b2d8e9607dfb7145bd991bef9e0c404e47672e7f3263a18",
-  "server/collector.ts#gate-calls": "2319a70dc9a7a9b4246e8fb12ab7a5cf7dcada4914b32f1e6cb42ab4cb35859d"
+  "apps/host/panes/pending-input.ts#TurnGate": "e86d26f9c557f6f2413255d8fefcf6da4c302c75a52ccc09c31c04f3781fdef0",
+  "apps/host/agents/codex/codex-steering.ts#SEND_NOW": "0381fccb509e379c27c0c8466219460a85674e3ca0fbc12d68d611f4be94cd67",
+  "apps/host/panes/completion.ts#readSnapshot": "9efc671f578f6866350af8133d1c8e14776438e551c46d7352438381bb225617",
+  "apps/host/core/input.ts#serialize": "5a19063395476d450f7b0db6b26979c7bf50fa1be2a3b733d1f54dcf5d345504",
+  "apps/host/core/pending.ts#gate-calls": "97b9f34b56863f9cd713096136934e204492786c7f2252c41241ac548459810c",
+  "apps/host/core/pending-dispatch.ts#gate-calls": "09fb133241c2f9d514172161c9c584bcc43f51c9a247996e473c677a66182ad3",
+  "apps/host/core/pending-frames.ts#gate-calls": "3d265ffc7080ddba3cb8634f424915d5387b84c6c0d0e7f7b981c0fd7a9928e0",
+  "apps/host/core/status.ts#gate-calls": "1f9cd1d991ade19f256f7d9a08ceb520ae08cb4f4f452d5bf2a64a432a71ac7b",
+  "apps/host/core/status-collector.ts#gate-calls": "55da89641c7f997d445fadd4ea1f4be584b0f95fbb598e800ea4fd747e65c3c2",
+  "apps/host/core/server-core.ts#gate-calls": "9451f38c623106e2737cdd638eefce090dc7a1be152ffc5a546716f3eb9ef445",
+  "apps/host/core/session-manager.ts#gate-calls": "c9a1d30f9cc50d47eee97919d8344164c4b42a831202ad58836a325834dd57d9",
+  "apps/host/core/agent-controller.ts#gate-calls": "ee668d9e1563e207852d53c66de4abdf64839f251a0fa0bce17ee95a05f45e6a",
+  "apps/host/herdr-host/collector.ts#gate-calls": "2319a70dc9a7a9b4246e8fb12ab7a5cf7dcada4914b32f1e6cb42ab4cb35859d"
 }

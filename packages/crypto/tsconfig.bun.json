@@ -1,0 +1,33 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "exactOptionalPropertyTypes": true,
+    "lib": [
+      "ES2022"
+    ],
+    "types": [
+      "bun"
+    ],
+    "composite": true,
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": ".",
+    "outDir": "../../.tsbuild/crypto-bun",
+    "tsBuildInfoFile": "../../.tsbuild/crypto-bun.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "./vendor/paseo-e2ee"
+    }
+  ],
+  "include": [
+    "**/*.ts"
+  ],
+  "exclude": [
+    "**/*.test.ts",
+    "**/*test-helpers.ts",
+    "vendor/**",
+    "fixtures/**"
+  ]
+}

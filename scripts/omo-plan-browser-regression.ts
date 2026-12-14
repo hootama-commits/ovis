@@ -4,9 +4,9 @@ import { appendFileSync, mkdirSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Page } from "playwright-core";
-import { omoSessionFolder } from "../server/omo.ts";
-import { startShellAgent } from "../server/shell-agent.ts";
-import type { HerdrPane, PlanSummary, ServerMessage } from "../shared/protocol.ts";
+import { omoSessionFolder } from "../apps/host/agents/omo/omo.ts";
+import { startShellAgent } from "../apps/host/agents/shell-agents.ts";
+import type { HerdrPane, PlanSummary, ServerMessage } from "../packages/protocol/protocol.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 
 const quote = (word: string) => `'${word.replaceAll("'", "'\\''")}'`;
@@ -76,7 +76,7 @@ await withLiveBrowser({
   const launcher = join(root, "omo-fixture.mjs");
   writeFileSync(launcher, `import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { processStartedAt } from ${JSON.stringify(pathToFileURL(join(import.meta.dir, "../server/process-start.ts")).href)};
+import { processStartedAt } from ${JSON.stringify(pathToFileURL(join(import.meta.dir, "../apps/host/platform/process-start.ts")).href)};
 const dir = ${JSON.stringify(join(sessions, "session-holders", id))};
 mkdirSync(dir, { recursive: true });
 writeFileSync(join(dir, process.pid + ".json"), JSON.stringify({ pid: process.pid, processStartedAtMs: processStartedAt(process.pid), cwd: ${JSON.stringify(root)} }));

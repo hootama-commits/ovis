@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
- * Generate src/lib/caseFolding.generated.ts, Unicode's full case folding (CaseFolding.txt statuses C and
- * F) for a pinned Unicode version. src/lib/promptAnswer.ts folds option names with it for Unicode's
+ * Generate apps/web/src/lib/caseFolding.generated.ts, Unicode's full case folding (CaseFolding.txt statuses C and
+ * F) for a pinned Unicode version. apps/web/src/lib/promptAnswer.ts folds option names with it for Unicode's
  * compatibility caseless match (Unicode 3.13, D146), which `toUpperCase().toLowerCase()` does not equal.
  *
  *   bun run scripts/generate-case-folding.ts                   # download the pinned CaseFolding.txt, write the table
@@ -19,7 +19,7 @@ export const UNICODE_VERSION = "17.0.0";
 /** SHA-256 of the reviewed CaseFolding.txt of UNICODE_VERSION: a download or `--source` file with other bytes is refused (#2233) */
 const SOURCE_SHA256 = "ff8d8fefbf123574205085d6714c36149eb946d717a0c585c27f0f4ef58c4183";
 const SOURCE_URL = `https://www.unicode.org/Public/${UNICODE_VERSION}/ucd/CaseFolding.txt`;
-const OUTPUT = join(import.meta.dir, "..", "src", "lib", "caseFolding.generated.ts");
+const OUTPUT = join(import.meta.dir, "../apps/web/src/lib/caseFolding.generated.ts");
 
 /** The bytes of `name` as text, after checking they are the reviewed file's (`sha256`); throws on any other bytes, before reading them */
 export function pinnedText(bytes: Uint8Array, sha256: string, name: string): string {

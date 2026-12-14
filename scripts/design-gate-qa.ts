@@ -46,10 +46,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { chromium, type Browser, type Locator, type Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
-import { CHATS } from "../site/demo/fixtures.ts";
-import { KO } from "../src/lib/i18n.ko.ts";
-import type { ConversationTurn } from "../shared/protocol.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import { CHATS } from "../apps/web/site/demo/fixtures.ts";
+import { KO } from "../apps/web/src/lib/i18n.ko.ts";
+import type { ConversationTurn } from "../packages/protocol/protocol.ts";
 import { appFaces } from "./app-faces.ts";
 import { chromePath } from "./chrome-path.ts";
 import { moves, ringOwner, targetVerdict, walkFocus, type FocusStop, type Layout, type Rect, type RingRead } from "./design-gate-checks.ts";
@@ -336,7 +336,7 @@ const pcLoad = (on: boolean): Surface => ({
   },
 });
 
-const SETTINGS_PAGES = ["appearance", "chat", "terminal", "alerts", "shortcuts", "agents", "permissions", "models", "usage", "browser", "environments", "devices", "experimental", "about"] as const;
+const SETTINGS_PAGES = ["appearance", "chat", "terminal", "alerts", "shortcuts", "agents", "permissions", "models", "usage", "environments", "devices", "experimental", "about"] as const;
 
 const SURFACES: Surface[] = [
   {

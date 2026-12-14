@@ -1,0 +1,15 @@
+{
+  "name": "@ovis/account",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "The account service client: sign-in, the device's key store and the account's wire",
+  "purpose": "The account service client (sign-in, the device's key store, the account's wire), shared by the web client and the CLI.",
+  "dependencies": {
+    "@ovis/protocol": "workspace:*",
+    "@ovis/crypto": "workspace:*",
+    "@ovis/mux": "workspace:*",
+    "@noble/hashes": "2.4.0"
+  }
+}

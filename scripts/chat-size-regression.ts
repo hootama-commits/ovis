@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright-core";
-import type { Machine } from "../shared/machines.ts";
-import { PtySession } from "../server/pty/session.ts";
-import { herdrRpc, herdrSocketPath, type WorkspaceCreateResult, paneRead, paneSendKeys, paneSendText, tabCreate, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import type { Machine } from "../packages/protocol/machines.ts";
+import { PtySession } from "../apps/host/pty/session.ts";
+import { herdrRpc, herdrSocketPath, type WorkspaceCreateResult, paneRead, paneSendKeys, paneSendText, tabCreate, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { ensureEvidenceDir, saveEvidence, waitUntil, withBrowserPage } from "./browser-page.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 import { shownRow, shownRows } from "./shown-rows.ts";
@@ -145,10 +145,10 @@ async function openRecording(browser: Browser, contexts: BrowserContext[], origi
  * a shell: with chat as its lens for every pane it still opens the terminal there, and attaching in
  * the terminal lens fits the shared grid to that page, which is what these checks say does not happen.
  */
-async function agentListed(origin: string, paneId: string): Promise<void> {
+async function agentListed(origin: string, paneId: string, agent = "claude"): Promise<void> {
   await waitUntil(async () => {
     const roster = await (await fetch(`${origin}/api/machines`)).json() as { machines: Machine[] };
-    return roster.machines.some((machine) => machine.snapshot?.panes.some((pane) => pane.pane_id === paneId && pane.agent === "claude"));
+    return roster.machines.some((machine) => machine.snapshot?.panes.some((pane) => pane.pane_id === paneId && pane.agent === agent));
   }, `the roster never named the agent in ${paneId}`);
 }
 
@@ -480,7 +480,6 @@ export async function checkInactiveAttachLifecycle(browser: Browser, origin: str
       tabs.set(created.root_pane.pane_id, created.root_pane.tab_id);
       if (name === "held") heldTerminal = created.root_pane.terminal_id;
     }
-    const first = panes[0]!;
     const next = panes[1]!;
     const waitDetach = (page: Page, count = 1) => page.waitForFunction((n) =>
       (window as unknown as { frames_: Frame[] }).frames_.filter((f) => f.dir === "out" && f.type === "detach").length >= n,
@@ -511,15 +510,27 @@ export async function checkInactiveAttachLifecycle(browser: Browser, origin: str
         const reconnect = scenario.endsWith("reconnect");
         const legacy = scenario.startsWith("legacy-");
         const watchFirst = fresh && !legacy && scenario !== "mirrored-mount";
-        const firstTerminal = terminals.get(first)!;
+        const queuePane = queueScenario ? (await createPaneWorkspace(scenario, `ovis-test-${scenario}`)).root_pane : null;
+        const first = queuePane?.pane_id ?? panes[0]!;
+        const firstTerminal = queuePane?.terminal_id ?? terminals.get(first)!;
         if (watchFirst) {
           await paneSendText(first, "stty cols 140 rows 40");
           await paneSendKeys(first, ["Enter"]);
           assert.equal(await shellSize(first)(), "40 140");
         }
         if (queueScenario) {
-          await herdrRpc("pane.report_agent", { pane_id: first, source: "manual", agent: "claude", state: "working" });
-          await agentListed(origin, first);
+          const profile = join(root, scenario);
+          const pi = join(profile, "pi");
+          const session = join(profile, "sessions", "test.jsonl");
+          const fixture = join(import.meta.dir, "fixtures", "queue-pi.ts");
+          copyFileSync(process.execPath, pi);
+          await paneSendText(first, `PI_CODING_AGENT_DIR='${profile}' '${pi}' '${fixture}'\n`);
+          await waitUntil(() => existsSync(session), "the foreground Pi bridge did not start");
+          await agentListed(origin, first, "pi");
+          const report = { pane_id: first, source: "herdr:pi", agent: "pi", agent_session_path: session };
+          const seq = Date.now() * 1000;
+          await herdrRpc("pane.report_agent_session", { ...report, seq, session_start_source: "startup" });
+          await herdrRpc("pane.report_agent", { ...report, seq: seq + 1, state: "working" });
         }
         let releaseSubmit: (() => void) | undefined;
         let acceptedQueue = false;
@@ -609,7 +620,7 @@ export async function checkInactiveAttachLifecycle(browser: Browser, origin: str
                 frame.features = frame.features.filter((feature: string) => feature !== "watch");
                 raw = JSON.stringify(frame);
               }
-              if (frame.type === "submit-result") acceptedQueue = Boolean(frame.ok && frame.pending);
+              if (frame.type === "submit-result") acceptedQueue = frame.ok && frame.pending?.state === "queued";
               record(raw, "in");
               if (scenario === "mirrored-cache" && frame.type === "input-ready" && frame.pane_id === first) {
                 const geometry = JSON.stringify({ type: "pane-geometry", pane_id: first, cols: 80, rows: 24, fixed: true });
@@ -943,12 +954,11 @@ export async function checkInactiveAttachLifecycle(browser: Browser, origin: str
               assert.ok(releaseSubmit, "the explicit Send is waiting at the server boundary");
               releaseSubmit();
               await waitWire("in", "submit-result");
-              if (acceptedQueue) {
-                const queued = page.locator('.pending-message[data-state="queued"]');
-                await queued.waitFor();
-                await queued.getByRole("button", { name: "Discard", exact: true }).evaluate((button: HTMLElement) => button.click());
-                await waitWire("out", "pending-action");
-              }
+              assert.ok(acceptedQueue, "the server must queue the in-flight follow-up before detach");
+              const queued = page.locator('.pending-message[data-state="queued"]');
+              await queued.waitFor();
+              await queued.getByRole("button", { name: "Discard", exact: true }).evaluate((button: HTMLElement) => button.click());
+              await waitWire("out", "pending-action");
               await waitWire("out", "detach");
             }
           } else if (scenario === "background-cache") {
@@ -1080,6 +1090,7 @@ export async function checkInactiveAttachLifecycle(browser: Browser, origin: str
     }
     assert.deepEqual(failures, [], "inactive attach lifecycle scenarios");
     if (!process.env.CHAT_SIZE_CASE || process.env.CHAT_SIZE_CASE === "embedded") {
+      const first = panes[0]!;
       // Exercise the demo's embedded client without weakening the real app's anti-framing CSP.
       const wire: string[] = [];
       let attachedFrame: () => void = () => {};

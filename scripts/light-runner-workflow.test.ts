@@ -15,9 +15,12 @@ const ROUTED = "${{ fromJSON(needs.changes.outputs.linux) }}";
 const ROUTED_FAST = "${{ fromJSON(needs.changes.outputs.fast) }}";
 // Integration tests: the Linux jobs' runner, or CI_INTEGRATION_SELF_HOSTED_LABELS' while their queue is short (never a fork's)
 const ROUTED_INTEGRATION = "${{ fromJSON(needs.changes.outputs.integration) }}";
-// herdr-core live contract: CI_HC_LIVE_LABELS, else the route's hc (the VM runners or hosted), else GitHub-hosted; a fork
+// herdr-core live contract: CI_HC_LIVE_LABELS, else the route's hc (the fastest machines' labels, the VM runners or hosted), else GitHub-hosted; a fork
 // stays hosted before either is read
 const HC_LIVE = `\${{ ${FORK_GUARD} || fromJSON(vars.CI_HC_LIVE_LABELS || needs.changes.outputs.hc || '"ubuntu-24.04"') }}`;
+// Hook kill tests: a CI-only VM the route found free for it with CI_HOOK_VM_LABELS, else GitHub-hosted; a fork stays hosted
+// before the route's answer is read
+const HOOK = `\${{ ${FORK_GUARD} || fromJSON(needs.changes.outputs.hook || '"ubuntu-24.04"') }}`;
 // Native Windows install: winvm's runner or windows-latest; the route keeps forks on windows-latest (scripts/ci-runner-route.test.ts)
 const ROUTED_WINDOWS = "${{ fromJSON(needs.changes.outputs.windows) }}";
 // the Rust PTY host: the runners with the Rust toolchain, or hosted (forks always)
@@ -26,6 +29,8 @@ const ROUTED_RUST = "${{ fromJSON(needs.changes.outputs.rust) }}";
 const MAC_FORK_GUARD = "github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'macos-15'";
 const MAC = `\${{ ${MAC_FORK_GUARD} || fromJSON(github.workflow == 'CI' && vars.CI_MAC_LABELS || '"macos-15"') }}`;
 const MAC_PULL_REQUEST = "${{ fromJSON(matrix.os == 'macos-15' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_MAC_LABELS || toJSON(matrix.os)) }}";
+// remote-bundles.yml's bundle-linux: CI_LIGHT_LABELS for this repository's pull requests alone, else ubuntu-24.04
+const LINUX_PULL_REQUEST = "${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_LIGHT_LABELS || '\"ubuntu-24.04\"') }}";
 const HOSTED = /^(ubuntu|windows|macos)-[\w.-]+$/;
 const hostedOnly = (label: string, expression: string): string => `\${{ inputs.hosted_only && '${label}' || ${expression.slice("${{ ".length)}`;
 const HOSTED_ONLY_LIGHT = hostedOnly("ubuntu-24.04", LIGHT);
@@ -64,8 +69,10 @@ function forkSafe(job: Job & { strategy?: { matrix?: { include?: { os?: unknown 
   if (runsOn === ROUTED_FAST || runsOn === hostedOnly("ubuntu-24.04", ROUTED_FAST)) return "routed (fast)";
   if (runsOn === ROUTED_INTEGRATION || runsOn === hostedOnly("ubuntu-24.04", ROUTED_INTEGRATION)) return "routed (integration)";
   if (runsOn === HC_LIVE || runsOn === hostedOnly("ubuntu-24.04", HC_LIVE)) return "herdr-core live";
+  if (runsOn === HOOK || runsOn === hostedOnly("ubuntu-24.04", HOOK)) return "hook kill tests";
   if (runsOn === ROUTED_WINDOWS || runsOn === hostedOnly("windows-latest", ROUTED_WINDOWS)) return "routed (Windows)";
   if (runsOn === ROUTED_RUST || runsOn === hostedOnly("ubuntu-24.04", ROUTED_RUST)) return "routed (rust)";
+  if (runsOn === LINUX_PULL_REQUEST) return "light on this repository's pull requests";
   if (runsOn === "${{ matrix.os }}" || runsOn === MAC_PULL_REQUEST) {
     const include = job.strategy?.matrix?.include ?? [];
     const hosted = include.length > 0 && include.every((entry) => typeof entry.os === "string" && HOSTED.test(entry.os));
@@ -93,6 +100,16 @@ describe("self-hosted runners and fork pull requests", () => {
     for (const os of ["macos-15-intel", "ubuntu-24.04", "ubuntu-24.04-arm"]) expect(run(os, "pull_request", "ovis-sh/ovis")).toBe(os);
   });
 
+  test("the pull-request Linux form sends only a pull request from this repository to CI_LIGHT_LABELS", () => {
+    const light = '["self-hosted","ovis-vm"]';
+    const run = (event: string, head: string | null, vars: Record<string, string> = { CI_LIGHT_LABELS: light }) =>
+      evaluateValue(LINUX_PULL_REQUEST, { github: { event_name: event, repository: "ovis-sh/ovis", event: head === null ? {} : { pull_request: { head: { repo: { full_name: head } } } } }, vars } as Contexts);
+    expect(run("pull_request", "ovis-sh/ovis")).toEqual(["self-hosted", "ovis-vm"]);
+    expect(run("pull_request", "someone/fork")).toBe("ubuntu-24.04");
+    expect(run("pull_request", "ovis-sh/ovis", {})).toBe("ubuntu-24.04");
+    for (const event of ["push", "workflow_dispatch", "workflow_run", "pull_request_target", "merge_group"]) expect(run(event, null)).toBe("ubuntu-24.04");
+  });
+
   test("ci.yml's macOS session job keeps forks on macos-15 and stays there while CI_MAC_LABELS is unset", () => {
     const ci = workflows.find(({ name }) => name === "ci.yml")!.workflow;
     expect(ci.jobs["macos-session"]!["runs-on"]).toBe(hostedOnly("macos-15", MAC));
@@ -112,7 +129,7 @@ describe("self-hosted runners and fork pull requests", () => {
     expect(changes.steps?.find((step) => step.id === "route")?.env?.["INTEGRATION_LABELS"]).toBe("${{ vars.CI_INTEGRATION_SELF_HOSTED_LABELS }}");
     expect(changes.outputs?.windows).toBe("${{ steps.route.outputs.windows }}");
     expect(changes.steps?.find((step) => step.id === "route")?.env?.["WINVM_READY"]).toBe("${{ github.workflow == 'CI' && vars.CI_WINVM_READY || '' }}");
-    expect(changes.steps?.find((step) => step.id === "route")?.env?.["PR_DRAFT"]).toBe("${{ github.event.pull_request.draft }}");
+    expect(changes.steps?.find((step) => step.id === "route")?.env?.["QUEUE_WINVM"]).toBe("${{ github.workflow == 'CI' && vars.CI_QUEUE_WINVM || '' }}");
     expect(changes.outputs?.rust).toBe("${{ steps.route.outputs.rust }}");
     expect(changes.outputs?.hc).toBe("${{ steps.route.outputs.hc }}");
     expect(changes.steps?.find((step) => step.id === "route")?.env?.["VM_FIRST"]).toBe("${{ github.workflow == 'CI' && vars.CI_VM_FIRST || '' }}");
@@ -210,7 +227,7 @@ describe("ci.yml's hosted_only input", () => {
       expect(prefix, `${id}: runs-on starts with the hosted_only prefix`).not.toBeNull();
       const label = prefix![1]!;
       const before = `\${{ ${inner.slice(prefix![0].length)} }}`;
-      expect([LIGHT, MAC, ROUTED, ROUTED_FAST, ROUTED_INTEGRATION, ROUTED_RUST, ROUTED_WINDOWS, HC_LIVE], `${id}: behind the prefix, the expression it had`).toContain(before);
+      expect([LIGHT, MAC, ROUTED, ROUTED_FAST, ROUTED_INTEGRATION, ROUTED_RUST, ROUTED_WINDOWS, HC_LIVE, HOOK], `${id}: behind the prefix, the expression it had`).toContain(before);
       expect(GITHUB_HOSTED_LABELS).toContain(label);
       for (const context of ownRuns) expect([id, evaluateValue(runsOn, context)]).toEqual([id, evaluateValue(before, context)]);
       for (const context of ownRuns) expect([id, evaluateValue(runsOn, called(context))]).toEqual([id, label]);
@@ -223,7 +240,7 @@ describe("ci.yml's hosted_only input", () => {
         if (step.uses === "./.github/actions/setup-ci") {
           const mode = /^\$\{\{ inputs\.hosted_only && 'none' \|\| '(save|restore)' \}\}$/.exec(String(step.with?.cache));
           expect(mode, `${id}: setup-ci's cache`).not.toBeNull();
-          expect([id, mode![1]]).toEqual([id, id === "herdr-core-live" ? "restore" : setupCi.inputs.cache.default]);
+          expect([id, mode![1]]).toEqual([id, id === "herdr-core-live" || id === "hook-kill-tests" ? "restore" : setupCi.inputs.cache.default]);
           for (const context of ownRuns) expect(evaluateValue(step.with!.cache, context)).toBe(mode![1]!);
           for (const context of ownRuns) expect(evaluateValue(step.with!.cache, called(context))).toBe("none");
         }
@@ -276,6 +293,9 @@ describe("ci.yml's hosted_only input", () => {
       cache("browser-other", "save"),
       `jobs.browser-other.steps.${PLAYWRIGHT}`,
       runner("integration-browser", "ubuntu-24.04", LIGHT),
+      runner("hook-kill-tests", "ubuntu-24.04", HOOK),
+      cache("hook-kill-tests", "restore"),
+      runner("verdict", "ubuntu-24.04", LIGHT),
     ].sort());
   });
 

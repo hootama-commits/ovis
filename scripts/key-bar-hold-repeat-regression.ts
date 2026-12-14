@@ -2,15 +2,16 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { CDPSession, Locator, Page } from "playwright-core";
-import type { KeyBarItem } from "../src/lib/keyBar.ts";
-import { KEY_REPEAT_DELAY_MS, KEY_REPEAT_INTERVAL_MS } from "../src/lib/keyRepeat.ts";
-import panes from "../site/demo/fixtures/panes.json";
+import type { KeyBarItem } from "../apps/web/src/lib/keyBar.ts";
+import { KEY_REPEAT_DELAY_MS, KEY_REPEAT_INTERVAL_MS } from "../apps/web/src/lib/keyRepeat.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import { installClock } from "./app-context.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 
 // The disposable app only listens on loopback; no herdr session, user terminal or real input
 // transport is opened.
 const evidence = process.env.UI_EVIDENCE_DIR;
-const HOLD_MS = KEY_REPEAT_DELAY_MS + 10 * KEY_REPEAT_INTERVAL_MS;
+const REPEAT_COUNT = 5;
 const NO_SEND_WAIT_MS = 4 * KEY_REPEAT_INTERVAL_MS;
 const keyBarItems: KeyBarItem[] = [
   { type: "key", key: "Escape" },
@@ -45,17 +46,33 @@ async function centerOf(key: Locator): Promise<Point> {
   return { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
 }
 
-async function hold(page: Page, cdp: CDPSession, key: Locator, duration: number, during?: () => Promise<void>): Promise<number> {
+async function hold(page: Page, cdp: CDPSession, key: Locator, whilePressed: () => Promise<void>): Promise<number> {
   const point = await centerOf(key);
   await page.evaluate(() => { (window as unknown as Recorder).keyBarReleaseFrameCount = null; });
   await touch(cdp, "touchStart", point);
-  await Bun.sleep(duration);
-  await during?.();
+  await whilePressed();
   await touch(cdp, "touchEnd");
-  await settled(page);
   const boundary = await page.evaluate(() => (window as unknown as Recorder).keyBarReleaseFrameCount);
-  assert.notEqual(boundary, null, "a stationary held finger ends with pointerup");
-  return boundary!;
+  assert.ok(boundary !== null, "a stationary held finger ends with pointerup");
+  return boundary;
+}
+
+async function waitForRepeats(page: Page, { before, key }: { before: number; key: string }): Promise<void> {
+  await page.waitForFunction(({ before, key, pane, count }) =>
+    (window as unknown as Recorder).keyBarFrames.slice(before).filter((frame) =>
+      frame.pane_id === pane && (frame.type === "input" ? frame.text === key : frame.keys.length === 1 && frame.keys[0] === key),
+    ).length >= count, { before, key, pane: panes.api, count: REPEAT_COUNT }, { timeout: 5_000 }).catch(async (error: unknown) => {
+    const sent = (await framesSince(page, before)).length;
+    throw new Error(`a held ${JSON.stringify(key)} repeats before release (got ${sent} sends, want ${REPEAT_COUNT})`, { cause: error });
+  });
+}
+
+async function holdToRepeats(page: Page, cdp: CDPSession, key: Locator, expected: { before: number; key: string }): Promise<InputFrame[]> {
+  const boundary = await hold(page, cdp, key, () => waitForRepeats(page, expected));
+  // Run past any pending repeat ticks, without depending on how fast the runner delivers timers.
+  await page.clock.runFor(NO_SEND_WAIT_MS);
+  assert.equal((await framesOf(page)).length, boundary, `${expected.key} stops on release without an extra click`);
+  return framesSince(page, expected.before);
 }
 
 // The demo replaces WebSocket itself. Install this synchronous send recorder after the
@@ -88,6 +105,7 @@ await withDemoBrowser({ tempPrefix: "herdr-key-bar-hold-repeat-", afterTransport
       localStorage.setItem(`ovis:view:${pane}`, "terminal");
     }, { pane: panes.api, items: keyBarItems });
     const page = await context.newPage();
+    await installClock(page);
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.api)}`);
@@ -103,26 +121,30 @@ await withDemoBrowser({ tempPrefix: "herdr-key-bar-hold-repeat-", afterTransport
     // 1. Playwright's touch tap drives pointerdown, pointerup and the normal click path.
     let before = (await framesOf(page)).length;
     await left.tap();
-    await Bun.sleep(NO_SEND_WAIT_MS);
+    await page.clock.runFor(KEY_REPEAT_DELAY_MS + NO_SEND_WAIT_MS);
     assert.deepEqual(sentKeys(await framesSince(page, before)), ["left"], "a touch tap sends one Left, never two");
     console.log("PASS touch tap Left sends exactly one key");
 
     before = (await framesOf(page)).length;
-    const release = await hold(page, cdp, left, HOLD_MS);
-    const repeats = leftKeys(await framesSince(page, before));
-    assert.ok(repeats.length >= 5, `a held Left repeats before release (got ${repeats.length})`);
+    const repeats = sentKeys(await holdToRepeats(page, cdp, left, { before, key: "left" }));
     assert.ok(repeats.every((key) => key === "left"), "unmodified Left repeats stay unmodified");
-    assert.equal((await framesOf(page)).length, release, "the release click sends nothing after repeat starts");
-    await Bun.sleep(NO_SEND_WAIT_MS);
-    assert.equal(leftKeys(await framesSince(page, before)).length, repeats.length, "no repeat arrives after release");
-    assert.equal((await framesOf(page)).length, release, "release stops all input sends");
     console.log(`PASS holding Left repeats (${repeats.length} keys) and release sends no extra click or later key`);
 
     before = (await framesOf(page)).length;
-    await hold(page, cdp, left, Math.floor(KEY_REPEAT_DELAY_MS / 2), async () => {
+    // Keep the press short even if the test driver is descheduled between touch events.
+    const shortHold = await centerOf(left);
+    await page.evaluate(() => { (window as unknown as Recorder).keyBarReleaseFrameCount = null; });
+    await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1_000);
+    try {
+      await touch(cdp, "touchStart", shortHold);
+      await page.clock.runFor(KEY_REPEAT_DELAY_MS - 1);
       assert.deepEqual(await framesSince(page, before), [], "a short hold sends no key while the finger is down");
-    });
-    await Bun.sleep(NO_SEND_WAIT_MS);
+      await touch(cdp, "touchEnd");
+      assert.ok(await page.evaluate(() => (window as unknown as Recorder).keyBarReleaseFrameCount) !== null, "a short held finger ends with pointerup");
+      await page.clock.runFor(NO_SEND_WAIT_MS);
+    } finally {
+      await page.clock.resume();
+    }
     assert.deepEqual(sentKeys(await framesSince(page, before)), ["left"], "a short hold remains exactly one click");
     console.log("PASS a hold shorter than the repeat delay sends exactly one key on release");
 
@@ -139,11 +161,10 @@ await withDemoBrowser({ tempPrefix: "herdr-key-bar-hold-repeat-", afterTransport
     await touch(cdp, "touchStart", start);
     for (let step = 1; step <= 8; step += 1) {
       await touch(cdp, "touchMove", { x: Math.round(start.x - distance * step / 8), y: start.y });
-      await Bun.sleep(16);
     }
     await touch(cdp, "touchEnd");
     await page.waitForFunction((initial) => (document.querySelector(".key-bar-row")?.scrollLeft ?? initial) > initial, scroll.left, { timeout: 2_000 });
-    await Bun.sleep(KEY_REPEAT_DELAY_MS + NO_SEND_WAIT_MS);
+    await page.clock.runFor(KEY_REPEAT_DELAY_MS + NO_SEND_WAIT_MS);
     assert.equal(leftKeys(await framesSince(page, before)).length, 0, "a swipe sends no arrow");
     assert.deepEqual(await framesSince(page, before), [], "a swipe sends no other input either");
     assert.ok(await bar.evaluate((row) => row.scrollLeft) > scroll.left, "the native swipe scrolls the overflowing row");
@@ -151,10 +172,11 @@ await withDemoBrowser({ tempPrefix: "herdr-key-bar-hold-repeat-", afterTransport
 
     await bar.evaluate((row) => { row.scrollLeft = 0; });
     before = (await framesOf(page)).length;
-    await hold(page, cdp, escape, HOLD_MS, async () => {
+    await hold(page, cdp, escape, async () => {
+      await page.clock.runFor(KEY_REPEAT_DELAY_MS + 10 * KEY_REPEAT_INTERVAL_MS);
       assert.deepEqual(await framesSince(page, before), [], "Escape does not send or repeat while held");
     });
-    await Bun.sleep(NO_SEND_WAIT_MS);
+    await page.clock.runFor(NO_SEND_WAIT_MS);
     // Chrome's touch long-press can suppress the release click, so zero keys is also valid.
     const escapeKeys = sentKeys(await framesSince(page, before));
     assert.ok(escapeKeys.length <= 1 && escapeKeys.every((key) => key === "esc"), `held Escape does not repeat: ${JSON.stringify(escapeKeys)}`);
@@ -162,14 +184,9 @@ await withDemoBrowser({ tempPrefix: "herdr-key-bar-hold-repeat-", afterTransport
 
     const backspace = bar.locator('.key[data-key="Backspace"]');
     before = (await framesOf(page)).length;
-    const backspaceRelease = await hold(page, cdp, backspace, HOLD_MS);
-    const backspaceFrames = await framesSince(page, before);
+    const backspaceFrames = await holdToRepeats(page, cdp, backspace, { before, key: "\x7f" });
     const backspaceKeys = backspaceFrames.flatMap((frame) => frame.type === "input" ? [...frame.text] : frame.keys);
-    assert.ok(backspaceKeys.length >= 5, `a held Backspace repeats before release (got ${backspaceKeys.length})`);
     assert.ok(backspaceKeys.every((key) => key === "\x7f"), `Backspace repeats stay Backspace: ${JSON.stringify(backspaceKeys)}`);
-    // fixed wait: proves no repeat arrives after release
-    await Bun.sleep(NO_SEND_WAIT_MS);
-    assert.equal((await framesOf(page)).length, backspaceRelease, "Backspace stops after release with no extra click");
     console.log(`PASS holding Backspace repeats (${backspaceKeys.length} keys) and stops on release`);
     await bar.evaluate((row) => { row.scrollLeft = 0; });
 
@@ -177,15 +194,10 @@ await withDemoBrowser({ tempPrefix: "herdr-key-bar-hold-repeat-", afterTransport
     assert.equal(await ctrl.getAttribute("aria-pressed"), "true", "Ctrl is armed");
     assert.equal(await ctrl.getAttribute("data-latch"), "once", "one tap holds Ctrl for one key");
     before = (await framesOf(page)).length;
-    const modifiedRelease = await hold(page, cdp, left, HOLD_MS);
-    const modifiedFrames = await framesSince(page, before);
+    const modifiedFrames = await holdToRepeats(page, cdp, left, { before, key: "ctrl+left" });
     const modifiedKeys = sentKeys(modifiedFrames);
-    assert.ok(leftKeys(modifiedFrames).length >= 5, "Ctrl+Left repeats while held");
     assert.ok(modifiedFrames.every((frame) => frame.type === "keys"), "every repeat stays on the logical keys path");
     assert.ok(modifiedKeys.every((key) => key === "ctrl+left"), `every repeat carries Ctrl: ${JSON.stringify(modifiedKeys)}`);
-    assert.equal((await framesOf(page)).length, modifiedRelease, "Ctrl+Left has no extra release click");
-    await Bun.sleep(NO_SEND_WAIT_MS);
-    assert.equal((await framesOf(page)).length, modifiedRelease, "Ctrl+Left stops after release");
     assert.equal(await ctrl.getAttribute("aria-pressed"), "false", "lifting the finger lets go of Ctrl held for one key");
     console.log(`PASS sticky Ctrl applies to every held Left repeat (${modifiedKeys.length} Ctrl+Left keys), then lets go`);
 
@@ -219,9 +231,8 @@ await withDemoBrowser({ tempPrefix: "herdr-key-bar-hold-repeat-", afterTransport
     await ctrl.tap();
     const altRight = bar.getByRole("button", { name: "Press Alt+Right", exact: true });
     before = (await framesOf(page)).length;
-    await hold(page, cdp, altRight, HOLD_MS);
-    const comboKeys = sentKeys(await framesSince(page, before));
-    assert.ok(comboKeys.length >= 5 && comboKeys.every((key) => key === "alt+right"), `the saved Alt+Right repeats as itself: ${JSON.stringify(comboKeys)}`);
+    const comboKeys = sentKeys(await holdToRepeats(page, cdp, altRight, { before, key: "alt+right" }));
+    assert.ok(comboKeys.every((key) => key === "alt+right"), `the saved Alt+Right repeats as itself: ${JSON.stringify(comboKeys)}`);
     assert.equal(await ctrl.getAttribute("data-latch"), "once", "releasing a held saved combination leaves Ctrl held for one key");
     await ctrl.tap();
     await ctrl.tap();
@@ -229,7 +240,9 @@ await withDemoBrowser({ tempPrefix: "herdr-key-bar-hold-repeat-", afterTransport
     await bar.evaluate((row) => { row.scrollLeft = 0; });
     console.log(`PASS a held saved combination repeats its own chord (${comboKeys.length} keys) and leaves a once-held Ctrl alone`);
 
-    await hold(page, cdp, left, KEY_REPEAT_DELAY_MS + KEY_REPEAT_INTERVAL_MS, async () => {
+    before = (await framesOf(page)).length;
+    await hold(page, cdp, left, async () => {
+      await waitForRepeats(page, { before, key: "left" });
       const prevented = await left.evaluate((key) => {
         const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 });
         const allowed = key.dispatchEvent(event);
@@ -270,10 +283,8 @@ await withDemoBrowser({ tempPrefix: "herdr-key-bar-hold-repeat-", afterTransport
     assert.ok(Object.values(padBoxes).every((box) => box.left >= 0 && box.right <= 393), "the pad fits the screen");
     const padUp = pad.locator('.key[data-key="ArrowUp"]');
     before = (await framesOf(page)).length;
-    const padRelease = await hold(page, cdp, padUp, HOLD_MS);
-    const upKeys = sentKeys(await framesSince(page, before));
-    assert.ok(upKeys.length >= 5 && upKeys.every((key) => key === "up"), `the pad's Up repeats while held: ${JSON.stringify(upKeys)}`);
-    assert.equal((await framesOf(page)).length, padRelease, "the pad's Up stops on release with no extra click");
+    const upKeys = sentKeys(await holdToRepeats(page, cdp, padUp, { before, key: "up" }));
+    assert.ok(upKeys.every((key) => key === "up"), `the pad's Up repeats while held: ${JSON.stringify(upKeys)}`);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "the open pad adds no sideways page scroll");
     await page.locator(".pane-terminal").tap({ position: { x: 20, y: 20 } });
     await pad.waitFor({ state: "detached" });
@@ -309,6 +320,7 @@ await withDemoBrowser({ tempPrefix: "herdr-key-bar-hold-repeat-", afterTransport
       localStorage.setItem(`ovis:view:${pane}`, "terminal");
     }, { pane: panes.api });
     const page = await iphone.newPage();
+    await installClock(page);
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.api)}`);
@@ -326,8 +338,7 @@ await withDemoBrowser({ tempPrefix: "herdr-key-bar-hold-repeat-", afterTransport
     await page.keyboard.type("ab");
     await page.keyboard.press("Enter");
     assert.equal((await field()).value, " ", "Enter empties the field back to its one space");
-    // fixed wait: proves the space never follows the typed input out
-    await Bun.sleep(NO_SEND_WAIT_MS);
+    await page.clock.runFor(NO_SEND_WAIT_MS);
     const sent = (await framesSince(page, before)).flatMap((frame) => frame.type === "input" ? [...frame.text] : frame.keys);
     assert.deepEqual(sent, ["\x7f", "\x7f", "\x7f", "a", "b", "\r"], `only the typed keys reach the pane: ${JSON.stringify(sent)}`);
     assert.deepEqual(errors, [], "the iPhone demo has no page errors");

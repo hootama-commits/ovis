@@ -23,7 +23,7 @@ export async function checkMobileViewport(browser: Browser, origin: string, pane
       Object.defineProperty(media, "matches", { get: () => touch });
       const matchMedia = window.matchMedia.bind(window);
       window.matchMedia = (value) => value === query ? media as MediaQueryList : matchMedia(value);
-      (window as ViewportQA).viewportQA = {
+      (window as unknown as ViewportQA).viewportQA = {
         resize: (value) => { height = value; viewport.dispatchEvent(new Event("resize")); },
         pointer: (value) => { touch = value; media.dispatchEvent(new MediaQueryListEvent("change", { matches: value, media: query })); },
       };
@@ -48,7 +48,7 @@ export async function checkMobileViewport(browser: Browser, origin: string, pane
       document.addEventListener("focusout", () => window.setTimeout(resolve, 0), { once: true });
       active.blur();
     }));
-    const height = (value: number) => page.evaluate((value) => (window as ViewportQA).viewportQA.resize(value), value);
+    const height = (value: number) => page.evaluate((value) => (window as unknown as ViewportQA).viewportQA.resize(value), value);
     const shell = async (keyboard: boolean, appHeight: string, pixels: number) => {
       try {
         await page.waitForFunction(({ keyboard, appHeight, pixels }) => {
@@ -149,13 +149,13 @@ export async function checkMobileViewport(browser: Browser, origin: string, pane
     await composer.focus();
     await height(500);
     await shell(true, "500px", 500);
-    await page.evaluate(() => (window as ViewportQA).viewportQA.pointer(false));
+    await page.evaluate(() => (window as unknown as ViewportQA).viewportQA.pointer(false));
     await shell(true, "500px", 500);
     await height(795);
     await shell(false, "", 844);
     await height(500);
     await shell(false, "", 844);
-    await page.evaluate(() => (window as ViewportQA).viewportQA.pointer(true));
+    await page.evaluate(() => (window as unknown as ViewportQA).viewportQA.pointer(true));
     await shell(true, "500px", 500);
     await blur();
     await shell(true, "500px", 500);

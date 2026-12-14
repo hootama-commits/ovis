@@ -1,0 +1,106 @@
+{
+  "about": "Release gates that span pull requests: when a release holds the `when` half, it must hold every `requires` half too. scripts/release-guards.ts checks them for every release. A gate marked `pending` ({ issue, until }: the issue whose pull request lands the rest, and a date at most 30 days ahead) may have its `when` half on main before the rest until that date; a release still refuses it, and the pull request that lands the rest drops the mark. `applies` (relay, site, host, bridge, desktop, mobile) names the artifact kinds that carry the gate's halves: a workflow that publishes outside a release checks only the gates that apply to a kind it ships, and a gate without it applies to every kind.",
+  "gates": [
+    {
+      "id": "E-08",
+      "what": "The host-side close 4012 for a changed security offer ships only with the web half: the direct-once retry in use, the blocked screen drawn, and the downgrade notice mounted.",
+      "when": {
+        "path": "packages/mux/relay-channel.ts",
+        "contains": "OFFER_CHANGED_CLOSE"
+      },
+      "requires": [
+        {
+          "path": "apps/web/src/lib/relay/transport.ts",
+          "contains": "else directOnce(error);"
+        },
+        {
+          "path": "apps/web/src/components/RelayShellScreens.tsx",
+          "contains": "state.kind === \"offer-changed\""
+        },
+        {
+          "path": "apps/web/src/App.tsx",
+          "contains": "<SecurityNotice "
+        }
+      ]
+    },
+    {
+      "id": "SSH-1",
+      "what": "The SSH bridge channel ships only with its hardening: registrations live in ~/.ovis/bridges, the account's own (0700 and 0600; an owner-only DACL on Windows), read only when every folder up to the home folder is the account's own and writable by no one else, the opened file the one checked and read; the old folder only as the fallback for an unpinned PC; each pin file created exclusively and flushed with its folders; a partial frame held within the process budget; and a Windows check error refusing with the path.",
+      "applies": [
+        "host",
+        "bridge",
+        "desktop"
+      ],
+      "when": {
+        "path": "apps/host/services/machines/bridge-channel.ts",
+        "contains": "ovis-bridge-channel/1"
+      },
+      "requires": [
+        {
+          "path": "apps/host/services/machines/bridge.ts",
+          "contains": "\".ovis\", \"bridges\""
+        },
+        {
+          "path": "apps/host/services/machines/bridge.ts",
+          "contains": "writeLegacyRegistration("
+        },
+        {
+          "path": "apps/host/services/machines/bridge.ts",
+          "contains": "migrateLegacyRegistrations("
+        },
+        {
+          "path": "apps/host/services/machines/bridge.ts",
+          "contains": "SetAccessRuleProtection($true, $false)"
+        },
+        {
+          "path": "apps/host/services/machines/remote-host.ts",
+          "contains": "legacyRegistrations("
+        },
+        {
+          "path": "apps/host/services/machines/remote-host.ts",
+          "contains": "ovis_fdstat"
+        },
+        {
+          "path": "apps/host/services/machines/remote-host.ts",
+          "contains": "ovis_absent"
+        },
+        {
+          "path": "apps/host/services/machines/remote-host.ts",
+          "contains": "new HomeUnsafe("
+        },
+        {
+          "path": "apps/host/services/machines/remote-host.ts",
+          "contains": "RegistryUnsafe"
+        },
+        {
+          "path": "apps/host/services/machines/remote-host.ts",
+          "contains": "ls -led"
+        },
+        {
+          "path": "apps/host/services/machines/remote-host.ts",
+          "contains": "nfs4"
+        },
+        {
+          "path": "apps/host/services/machines/remote-host.ts",
+          "contains": "Test-OvisOwnerOnly"
+        },
+        {
+          "path": "apps/host/services/machines/remote-host.ts",
+          "contains": "ItemNotFoundException"
+        },
+        {
+          "path": "apps/host/services/machines/bridge-pins.ts",
+          "contains": "openSync(file, \"wx+\""
+        },
+        {
+          "path": "apps/host/services/machines/bridge-pins.ts",
+          "contains": "flushFolders("
+        },
+        {
+          "path": "apps/host/services/machines/bridge-channel.ts",
+          "contains": "private dropPartial()"
+        }
+      ]
+    }
+  ]
+}

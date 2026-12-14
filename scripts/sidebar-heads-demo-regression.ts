@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { chromium, type Page } from "playwright-core";
 import { appContext } from "./app-context.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
+import { drawsNoDroplet } from "./draws-no-droplet.ts";
 import { chromePath } from "./chrome-path.ts";
 import { openPcMenu as openMenu, pcHeaderOf, pcMenuItems } from "./pc-menu.ts";
 
@@ -154,9 +155,10 @@ await withDemoBrowser({ tempPrefix: "ovis-sidebar-heads-", prefix: "/", afterTra
       if (scene.hybrid) hybridBrowser ??= await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox", HYBRID] });
       const context = await appContext(scene.hybrid ? hybridBrowser! : browser, { viewport: { width: scene.width, height: scene.height ?? 844 }, colorScheme: scene.mode, hasTouch: phone && !scene.hybrid, isMobile: phone && !scene.hybrid, deviceScaleFactor: 1, forcedColors: scene.forcedColors ? "active" : "none" });
       try {
-        // the demo ends its opening turn 4.5 s in, and that turn's droplet drops over the open drawer's first PC:
-        // a press or a tap on that PC's header would land on the droplet instead
+        // the demo's opening turn stays at work, and no droplet is drawn: a droplet drops over the open drawer's first
+        // PC, where a press or a tap on that PC's header would land on it instead
         await context.addInitScript(() => Reflect.set(window, "__ovisDemoHoldTurn", true));
+        await drawsNoDroplet(context);
         await context.addInitScript((scene) => {
           if (localStorage.getItem("heads-fixture:ready") === "1") return;
           localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: scene.mode, palette: "codex", defaultView: "chat" }));

@@ -342,18 +342,34 @@ describe("the Rust PTY hosts in the signed manifest", () => {
 });
 
 describe("the git trees a checkout's release binary is tied to", () => {
-  it("are the folder's own server/ and shared/, also inside another repository with its own", () => {
+  it("bind both host workspaces, hc, the old entries and shared in this folder, even in a nested checkout", () => {
     const repo = mkdtempSync(join(tmpdir(), "ovis-source-trees-"));
     dirs.push(repo);
     const plugin = join(repo, "plugin");
-    for (const [dir, text] of [["server", "outer"], ["shared", "outer"], ["plugin/server", "inner"], ["plugin/shared", "inner shared"]] as const) {
+    const server = ["apps/cli", "packages/hc", "apps/host", "server"];
+    const packages = ["packages/protocol", "packages/crypto", "packages/mux", "packages/ghostty-wasm"];
+    for (const prefix of ["", "plugin/"]) for (const folder of [...server, ...packages]) {
+      const dir = prefix + folder, text = dir;
       mkdirSync(join(repo, dir), { recursive: true });
       writeFileSync(join(repo, dir, "index.ts"), `${text}\n`);
     }
     const git = (...args: string[]) => Bun.spawnSync(["git", "-C", repo, ...args], { stdout: "pipe", stderr: "pipe" });
     for (const args of [["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "x"]]) expect(git(...args).exitCode).toBe(0);
     const tree = (path: string) => git("rev-parse", `HEAD:${path}`).stdout.toString().trim();
-    expect(sourceTrees(plugin)).toEqual({ server: tree("plugin/server"), shared: tree("plugin/shared") });
-    expect(sourceTrees(repo)).toEqual({ server: tree("server"), shared: tree("shared") });
+    for (const [cwd, prefix] of [[plugin, "plugin/"], [repo, ""]] as const) {
+      const expected = (folders: string[]) => {
+        const entries = folders.map((name) => `040000 tree ${tree(prefix + name)}\t${name.split("/").at(-1)}\n`).join("");
+        const result = Bun.spawnSync(["git", "-C", repo, "mktree"], { stdin: Buffer.from(entries) });
+        expect(result.exitCode).toBe(0);
+        return result.stdout.toString().trim();
+      };
+      expect(sourceTrees(cwd)).toEqual({ server: expected(server), shared: expected(packages) });
+    }
+    for (const folder of [...server, ...packages]) {
+      const file = join(plugin, folder, "extra.ts");
+      writeFileSync(file, "export {};\n");
+      expect(sourceTrees(plugin)).toHaveProperty("error");
+      rmSync(file);
+    }
   });
 });

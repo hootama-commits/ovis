@@ -1,0 +1,9 @@
+{
+  "name": "@ovis/ghostty-wasm",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "The libghostty-vt WebAssembly terminal engine",
+  "purpose": "The terminal engine both the web client and the terminal screen run."
+}

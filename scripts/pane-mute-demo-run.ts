@@ -4,25 +4,25 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, devices, type Browser, type BrowserContext, type Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
-import type { Machine } from "../shared/machines.ts";
-import { paneStorageId } from "../shared/machines.ts";
-import { preferencesConflict, type SharedPreferences } from "../shared/preferences.ts";
-import type { ServerMessage } from "../shared/protocol.ts";
-import { handlePreferencesRequest, PreferenceStore } from "../server/preferences.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import type { Machine } from "../packages/protocol/machines.ts";
+import { paneStorageId } from "../packages/protocol/machines.ts";
+import { preferencesConflict, type SharedPreferences } from "../packages/protocol/preferences.ts";
+import type { ServerMessage } from "../packages/protocol/protocol.ts";
+import { handlePreferencesRequest, PreferenceStore } from "../apps/host/services/preferences.ts";
 import { appContext } from "./app-context.ts";
 import { buildDemoApp } from "./demo-build.ts";
 import { chromePath } from "./chrome-path.ts";
 import { contextMenuKey } from "./context-menu-key.ts";
 import { sheetRisen } from "./settings-page.ts";
-import { KO } from "../src/lib/i18n.ko.ts";
+import { KO } from "../apps/web/src/lib/i18n.ko.ts";
 
 interface RosterPatch { secondPc?: "connected" | "disconnected" | null; longLabel?: { paneId: string; label: string } | null; empty?: boolean; loading?: boolean }
 declare global {
   interface Window {
     muteFixture: {
       documents: SharedPreferences[];
-      spies: { notifications: { title: string; body?: string; tag?: string }[]; oscillators: number };
+      spies: { notifications: { title: string; body?: string | undefined; tag?: string | undefined }[]; oscillators: number };
       frame(machineId: string, message: ServerMessage): void;
       roster(patch: RosterPatch): Promise<void>;
       hide(hidden: boolean): void;
@@ -32,7 +32,7 @@ declare global {
 
 function installMuteFixture(): void {
   const watch = new URLSearchParams(location.search).get("mute-fixture") === "watch";
-  const spies = { notifications: [] as { title: string; body?: string; tag?: string }[], oscillators: 0 };
+  const spies = { notifications: [] as { title: string; body?: string | undefined; tag?: string | undefined }[], oscillators: 0 };
   const documents: SharedPreferences[] = [];
   const patch: RosterPatch = {};
   // the pane statuses this fixture told the page, kept in every roster it serves as a real server's roster keeps
@@ -102,7 +102,7 @@ function installMuteFixture(): void {
         set: (handler: (event: MessageEvent<string>) => void) => { handlers.set(this, handler); },
       });
     }
-    close(): void { handlers.delete(this); super.close(); }
+    override close(): void { handlers.delete(this); super.close(); }
   };
   const feed = new DemoSource("/fixture/preferences/events");
   feed.onmessage = (event: MessageEvent<string>) => {
@@ -222,7 +222,7 @@ async function openTab(context: BrowserContext, query = ""): Promise<Page> {
   await page.locator(".conn-live").waitFor({ state: "attached" });
   await row(page, "local", P).waitFor({ state: "attached" });
   await page.waitForFunction(() => window.muteFixture.documents.length > 0);
-  // the demo's own turn on the open pane ends 4.5 s after load (site/demo/transport.ts): every count and
+  // the demo's own turn on the open pane ends 4.5 s after load (apps/web/site/demo/transport.ts): every count and
   // every capture comes after it, so none races that finish
   await page.locator(`.pane-item:has(.pane-select[title^="${OPENED} —"]) [data-status="idle"]`).first().waitFor({ state: "attached", timeout: 10_000 });
   return page;
@@ -590,7 +590,7 @@ export async function runPaneMute(): Promise<void> { try {
       }
       for (const check of checks) console.log(`PASS ${check}`);
     } finally { await browser.close(); }
-  } finally { server.stop(true); }
+  } finally { await server.stop(true); }
 } finally {
   rmSync(app, { recursive: true, force: true });
   rmSync(stateRoot, { recursive: true, force: true });

@@ -6,9 +6,9 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "../server/index.ts";
-import type { Machine, SetupJob } from "../shared/machines.ts";
-import type { SessionSnapshot, WorkspaceCreated } from "../shared/protocol.ts";
+import { createServer } from "../apps/host/index.ts";
+import type { Machine, SetupJob } from "../packages/protocol/machines.ts";
+import type { SessionSnapshot, WorkspaceCreated } from "../packages/protocol/protocol.ts";
 
 const root = mkdtempSync(join(tmpdir(), "herdr-ssh-password-"));
 const name = `herdr-ssh-password-${process.pid}`;
@@ -99,7 +99,7 @@ try {
   await api(prefix + "/workspace/close", "POST", { workspace_id: created.workspace_id });
   console.log("PASS automatic local bundle discovery, real password auth, first install without build tools, bundled herdr, dedicated key and key-only reconnect");
 } finally {
-  server?.stop();
+  await server?.stop();
   await docker(["rm", "-f", name]).catch(() => {});
   if (oldSocket === undefined) delete process.env["HERDR_SOCKET"]; else process.env["HERDR_SOCKET"] = oldSocket;
   if (oldManifest === undefined) delete process.env["OVIS_BUNDLE_MANIFEST"]; else process.env["OVIS_BUNDLE_MANIFEST"] = oldManifest;

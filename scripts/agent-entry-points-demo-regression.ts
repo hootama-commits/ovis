@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { withDemoBrowser } from "./demo-browser.ts";
 
 const evidence = process.env["UI_EVIDENCE_DIR"] ? join(process.env["UI_EVIDENCE_DIR"], "agent-entry-points") : null;
@@ -117,7 +117,7 @@ await withDemoBrowser({ tempPrefix: "ovis-agent-entry-" }, async ({ newContext, 
         }
 
         // a device that turns into a watching one (its pairing changed) loses what was already open:
-        // the next health answer says role "watch" (site/demo/transport.ts demoSecurity)
+        // the next health answer says role "watch" (apps/web/site/demo/state.ts demoSecurity)
         const becomeWatching = () => page.evaluate(() => { sessionStorage.setItem("ovis:demo-security", "watch"); document.dispatchEvent(new Event("visibilitychange")); });
         const driveAgain = () => page.evaluate(() => sessionStorage.removeItem("ovis:demo-security"));
         await page.goto(`${base}&settings=agents`);

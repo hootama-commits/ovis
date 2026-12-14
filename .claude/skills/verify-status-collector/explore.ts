@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { startStatusCollector } from "../../../server/collector.ts";
+import { dirname, join, resolve } from "node:path";
+import { startStatusCollector } from "../../../apps/host/herdr-host/collector.ts";
 import { FakeHerdr, type Bounds } from "./herdr.ts";
 import type { Rule } from "./observations.ts";
 
@@ -15,17 +15,17 @@ const edits = {
 
 export async function withCollector<T>(variant: Rule | undefined, run: (start: typeof startStatusCollector) => Promise<T>) {
   if (!variant) return run(startStatusCollector);
-  const server = resolve(import.meta.dir, "../../../server");
-  const source = readFileSync(join(server, "collector.ts"), "utf8");
+  const original = resolve(import.meta.dir, "../../../apps/host/herdr-host/collector.ts");
+  const source = readFileSync(original, "utf8");
   const [from, to] = edits[variant];
-  if (source.split(from).length !== 2) throw new Error(`${variant}: expected one mutation site in server/collector.ts; review the guard`);
+  if (source.split(from).length !== 2) throw new Error(`${variant}: expected one mutation site in apps/host/herdr-host/collector.ts; review the guard`);
   mkdirSync(tmpdir(), { recursive: true });
   const dir = mkdtempSync(join(tmpdir(), "verify-status-collector-"));
   try {
     const file = join(dir, "collector.ts");
     writeFileSync(file, source.replace(from, to).replace(/from "(\.\.?\/[^"]+)"/g,
-      (_, path: string) => `from ${JSON.stringify(resolve(server, path))}`));
-    const copy: typeof import("../../../server/collector.ts") = await import(file);
+      (_, path: string) => `from ${JSON.stringify(resolve(dirname(original), path))}`));
+    const copy: typeof import("../../../apps/host/herdr-host/collector.ts") = await import(file);
     return await run(copy.startStatusCollector);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }

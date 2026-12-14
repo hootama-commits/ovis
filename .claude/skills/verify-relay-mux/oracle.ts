@@ -1,8 +1,8 @@
-import type { MuxEngine } from "../../../shared/relay-mux-engine.ts";
-import { FrameType, type MuxFrame } from "../../../shared/relay-mux.ts";
+import type { MuxEngine } from "../../../packages/mux/relay-mux-engine.ts";
+import { FrameType, type MuxFrame } from "../../../packages/mux/relay-mux.ts";
 import type { Stream } from "./application.ts";
 
-export type Rule = "CreditRespected" | "FlightCaps" | "ReceiptSymmetry" | "Progress" | "ReservationBalance";
+export type Rule = "CreditRespected" | "FlightCaps" | "ReceiptSymmetry" | "Progress" | "ReservationBalance" | "ExactlyOnce";
 export class Violation extends Error {
   constructor(readonly rule: Rule, why: string) { super(why); }
 }
@@ -15,6 +15,36 @@ function traffic(frame: MuxFrame) {
     case FrameType.WS_OPEN: case FrameType.WS_ACCEPT: case FrameType.WS_DATA: return "interactive";
     case FrameType.CREDIT: case FrameType.WS_CLOSE: case FrameType.RESET: case FrameType.HTTP_STOP_REQUEST: return "control";
     default: throw new Error(`unexpected workload frame ${frame.type}`);
+  }
+}
+
+/** The frames a resume must carry: every type but RECEIVED (SESSION_ERROR already fails the run). */
+const counted = (bytes: Uint8Array): boolean => bytes[1] !== FrameType.RECEIVED && bytes[1] !== FrameType.SESSION_ERROR;
+const same = (a: Uint8Array | undefined, b: Uint8Array): boolean => a !== undefined && a.length === b.length && a.every((byte, i) => byte === b[i]);
+
+// One direction, from what the engine submitted to what the peer's engine is handed: kept outside any adapter, so a
+// resume that sends a frame again or loses one shows up here whatever the adapter believes it sent.
+export class Delivery {
+  private readonly sent: Uint8Array[] = [];
+  private dispatched = 0;
+  submitted(bytes: Uint8Array): void {
+    if (counted(bytes)) this.sent.push(bytes.slice());
+  }
+  /** Before the peer's engine sees `bytes`: the next submitted frame, byte for byte, or the run is broken. */
+  arriving(bytes: Uint8Array): void {
+    if (!counted(bytes)) return;
+    const n = this.dispatched;
+    if (same(this.sent[n], bytes)) { this.dispatched++; return; }
+    const back = this.sent.slice(0, n).reverse().findIndex(frame => same(frame, bytes));
+    const earlier = back < 0 ? -1 : n - 1 - back;
+    const later = this.sent.slice(n + 1).findIndex(frame => same(frame, bytes));
+    throw new Violation("ExactlyOnce", earlier >= 0 ? `frame #${earlier + 1} dispatched again as #${n + 1}`
+      : later >= 0 ? `frame #${n + 1} lost: #${n + 2 + later} arrived in its place` : `frame #${n + 1} is no submitted frame`);
+  }
+  finish(): void {
+    if (this.dispatched !== this.sent.length) {
+      throw new Violation("ExactlyOnce", `${this.sent.length - this.dispatched} of ${this.sent.length} submitted frames never dispatched`);
+    }
   }
 }
 

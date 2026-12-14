@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { updateStateDir } from "../server/update-state.ts";
+import { updateStateDir } from "../apps/host/platform/update-state.ts";
 
 const ROOT = join(import.meta.dir, "..");
 let scratch: string;
@@ -29,9 +29,9 @@ beforeEach(() => {
   mkdirSync(join(scratch, "config"));
   writeFileSync(join(scratch, "config", ".env"), `PORT=${server.port}\nOVIS_TOKEN=test-token\n`);
 });
-afterEach(() => { server.stop(true); rmSync(scratch, { recursive: true, force: true }); });
+afterEach(async () => { await server.stop(true); rmSync(scratch, { recursive: true, force: true }); });
 async function run() {
-  const child = Bun.spawn([process.execPath, "scripts/plugin.ts", "phone-setup"], { cwd: ROOT, windowsHide: true, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: {
+  const child = Bun.spawn([process.execPath, "apps/cli/plugin.ts", "phone-setup"], { cwd: ROOT, windowsHide: true, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: {
     ...process.env, HOST: "127.0.0.1", HERDR_PLUGIN_ROOT: ROOT,
     HERDR_PLUGIN_CONFIG_DIR: join(scratch, "config"), HERDR_PLUGIN_STATE_DIR: join(scratch, "plugin-state"), OVIS_STATE_DIR: join(scratch, "app-state"),
   } });

@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
-import { tabCreate, tabRename, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import { tabCreate, tabRename, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { withBrowserPage } from "./browser-page.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 
@@ -197,7 +197,7 @@ export async function checkTabOverflow(browser: Browser, origin: string): Promis
         }, [mode, delta] as const);
         assert.ok(moved.moved >= Math.min(least, moved.room - 1), `a wheel in ${mode === 1 ? "lines" : "pages"} scrolls the strip (${moved.moved}px of ${moved.room})`);
       }
-      const leftAlone = (init: WheelEventInit): Promise<boolean> => strip.evaluate((node, wheel) =>
+      const leftAlone = (init: { deltaX?: number; deltaY?: number; ctrlKey?: boolean }): Promise<boolean> => strip.evaluate((node, wheel) =>
         node.dispatchEvent(new WheelEvent("wheel", { ...wheel, bubbles: true, cancelable: true })), init);
       assert.equal(await leftAlone({ deltaX: 120, deltaY: 10 }), true, "a sideways wheel or trackpad swipe is the browser's");
       // mostly down, a little sideways either way: turned into sideways scroll from deltaY alone, the

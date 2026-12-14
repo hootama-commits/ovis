@@ -3,15 +3,16 @@ import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
-import { useTestHerdr } from "./test-herdr.ts";
-import { createServer } from "../server/index.ts";
-import { workspaceCreate, workspaceClose } from "../server/herdr/client.ts";
-import type { SetupRequest } from "../shared/machines.ts";
-import type { HerdrMachineProfile } from "../server/herdr-profiles.ts";
+import { createServer } from "../apps/host/index.ts";
+import { workspaceCreate, workspaceClose } from "../apps/host/herdr/client.ts";
+import type { SetupRequest } from "../packages/protocol/machines.ts";
+import type { HerdrMachineProfile } from "../apps/host/services/machines/herdr-profiles.ts";
 import { checkChromeTmpdir } from "./chrome-path.ts";
 import { openPcMenu } from "./pc-menu.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
-await useTestHerdr();
+await ensureBuiltClient("herdr-profiles-browser-qa");
+await import("./test-herdr.ts");
 const stateDir = mkdtempSync(join(tmpdir(), "herdr-profile-browser-"));
 const evidence = process.env.EVIDENCE_DIR;
 if (evidence) mkdirSync(evidence, { recursive: true });
@@ -19,7 +20,7 @@ const workspace = await workspaceCreate({ label: "ovis-test-profile-inheritance"
 // Discovery must not connect. Explicit setup uses a closed loopback port, never a user’s machine.
 const profile: HerdrMachineProfile = { id: "browser-fixture", label: "Build machine", enabled: true, target: { destination: "127.0.0.1", port: 1, session: "project-agents" } };
 let profiles = [profile];
-const server = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, herdrProfiles: async () => profiles });
+const server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, herdrProfiles: async () => profiles });
 checkChromeTmpdir();
 const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH ?? chromium.executablePath(), headless: true, args: ["--no-sandbox"] });
 try {
@@ -99,5 +100,5 @@ try {
     } finally { await context.close(); }
   }
 } finally {
-  await browser.close(); server.stop(); await workspaceClose(workspace.workspace.workspace_id); rmSync(stateDir, { recursive: true, force: true });
+  await browser.close(); await server.stop(); await workspaceClose(workspace.workspace.workspace_id); rmSync(stateDir, { recursive: true, force: true });
 }

@@ -1,0 +1,41 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "verbatimModuleSyntax": true,
+    "exactOptionalPropertyTypes": true,
+    "lib": [
+      "ES2022",
+      "ES2024.Promise",
+      "ESNext.Disposable",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [],
+    "composite": true,
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": ".",
+    "outDir": "../../.tsbuild/sdk-web",
+    "tsBuildInfoFile": "../../.tsbuild/sdk-web.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "../fap-link/tsconfig.web.json"
+    },
+    {
+      "path": "../protocol/tsconfig.web.json"
+    }
+  ],
+  "include": [
+    "**/*.ts"
+  ],
+  "exclude": [
+    "local.ts",
+    "**/*.test.ts",
+    "**/*test-helpers.ts",
+    "**/*.fixture.ts"
+  ]
+}

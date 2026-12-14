@@ -1,10 +1,11 @@
-export const registryFile = "server/core/terminals.ts";
-export const processFile = "server/core/terminal-process.ts";
+export const registryFile = "apps/host/core/terminals.ts";
+export const processFile = "apps/host/core/terminal-process.ts";
 
 export const mutations = {
   "broken-late-flush": [registryFile, "attachment.clients.add(client);", "attachment.clients.add(client); attachment.history?.flush();"],
   "broken-no-recovering": [registryFile, "if (!alreadyAttached && attachment.recovering)", "if (false && attachment.recovering)"],
   "broken-no-repaint": [registryFile, "requestRepaint(message.pane_id);", "void 0;"],
+  "broken-hc-tail": [registryFile, "(attachment.replay.truncated || attachment.resizes || changesGrid)", "false"],
   "broken-two-spawns": [registryFile, "if (pending) return pending;", ""],
   "broken-placeholder": [processFile, "attachments.delete(paneId);", ""],
   "broken-observer-grid": [processFile, "const spawnCols = forObserver || mirrored", "const spawnCols = mirrored"],

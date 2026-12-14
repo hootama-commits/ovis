@@ -1,5 +1,5 @@
 name: Desktop rollout
-# A release reaches installed desktop apps in stages (app/electron/scripts/feed.ts): desktop.yml
+# A release reaches installed desktop apps in stages (apps/desktop/scripts/feed.ts): desktop.yml
 # publishes its update feeds offered to a share of installs, and this offers them to every install
 # a day later. Run it by hand with a percent to set a release's share now (the latest release, or
 # the tag named): 0 pauses a bad release (installs that took it wait for the next one), 100 ends the
@@ -65,7 +65,7 @@ jobs:
           mkdir "$dir"
           gh release download "$tag" --pattern 'latest*.yml' --dir "$dir"
           # latest.yml first: the upload compares its share before with the release's at that moment
-          answer=$(bun app/electron/scripts/build.ts stage-feed "${PERCENT:-due}" "$dir/latest.yml" "$dir"/latest-*.yml 2> "$RUNNER_TEMP/shares.txt")
+          answer=$(bun apps/desktop/scripts/build.ts stage-feed "${PERCENT:-due}" "$dir/latest.yml" "$dir"/latest-*.yml 2> "$RUNNER_TEMP/shares.txt")
           { echo "### $tag"; echo; sed 's/^/- /' "$RUNNER_TEMP/shares.txt"; } >> "$GITHUB_STEP_SUMMARY"
           cat "$RUNNER_TEMP/shares.txt"
           printf 'tag=%s\n%s\n' "$tag" "$answer" >> "$GITHUB_OUTPUT"

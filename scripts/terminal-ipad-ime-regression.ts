@@ -32,7 +32,8 @@ export async function checkIpadIme(browser: Browser, origin: string, pane: strin
   for (const platform of ["MacIntel", "iPad", "iPhone", "iPhone app"]) {
     await withBrowserPage(browser, {
       viewport: { width: 1100, height: 700 },
-      contextOptions: { userAgent: USER_AGENTS[platform] },
+      // Playwright reads an undefined userAgent as its default; BrowserContextOptions does not say so under exactOptionalPropertyTypes
+      contextOptions: { userAgent: USER_AGENTS[platform] as string },
       settings: { language: "en", terminalInputMode: "direct" },
       storage: { [`ovis:view:${pane}`]: "terminal" },
       beforeGoto: async (page) => {

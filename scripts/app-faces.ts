@@ -1,7 +1,7 @@
 import type { Page } from "playwright-core";
 
 /**
- * Resolves once the page draws the app's own faces (src/fonts/fonts.css) and has laid itself out
+ * Resolves once the page draws the app's own faces (apps/web/src/fonts/fonts.css) and has laid itself out
  * with them. A browser check measures widths, and both faces are `font-display: swap`: before they
  * arrive the page is drawn in whatever this machine falls back to, which CI's Chrome and a
  * developer's desktop do not share. The Pretendard chunk is fetched only once text needs it

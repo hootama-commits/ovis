@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { platform, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { activePluginScript } from "./plugin-runtime.ts";
+import { activePluginScript } from "../apps/cli/plugin-runtime.ts";
 /**
  * install.sh's `ovis` command and its `--add` step. The launcher's functions are cut out of install.sh
  * itself and run under /bin/sh with a HOME of their own; the whole script is run as `curl … | sh` runs
@@ -20,7 +20,7 @@ const WAITS_LINE = "the app is not running yet, so this PC was not added to your
 const OLD_READER_LINE = "this Ovis release would take a line typed ahead as its answer about the device that adds this PC, so the installer does not start that step for it. Update Ovis in Settings → Updates, then run in a terminal on this PC: ";
 const UPDATE_LINE = "this Ovis is from before it could add a PC to an account from its terminal: update it in Settings → Updates, then run this installer again";
 const TOKEN_LINE = "on a PC other people log in to, set OVIS_TOKEN first: without it any local user counts as this PC";
-const USAGE = "usage: curl -fsSL https://ovis.sh/install.sh | sh -s -- [--add | --join-file <path>] [--account <id>] [--no-service] [--help]";
+const USAGE = "usage: curl -fsSL https://ovis.sh/install.sh | sh -s -- [--add] [--account <id>] [--no-service] [--help]";
 const ACCOUNT = "acct_1a2b3c4d5e6f";
 const NOT_ADDED_LINE = "this PC was not added to your Ovis account; what the add said is above. To try again: ";
 const NO_ACCOUNT_CHECK_LINE = "this Ovis release does not check the account --account names, so the installer does not add this PC with it. Update Ovis in Settings → Updates, then run on this PC: ";
@@ -36,12 +36,12 @@ function fn(name: string): string {
   if (!match) throw new Error(`install.sh defines no ${name}()`);
   return match[0];
 }
-const CONSTANTS = ["REPO", "BIN_DIR", "LAUNCHER_MARK", "OVIS_HOME", "HERDR_SERVICE", "HERDR_AGENT_LABEL", "ACCOUNT_SINCE", "JOIN_SINCE", "JOIN_PREFIX", "JOIN_MAX"].map((name) => {
+const CONSTANTS = ["REPO", "BIN_DIR", "LAUNCHER_MARK", "OVIS_HOME", "HERDR_SERVICE", "HERDR_AGENT_LABEL", "ACCOUNT_SINCE"].map((name) => {
   const line = new RegExp(`^${name}=.*$`, "m").exec(INSTALLER)?.[0];
   if (!line) throw new Error(`install.sh sets no ${name}`);
   return line;
 }).join("\n");
-const FUNCTIONS = ["say", "link", "launcher_text", "find_other_ovis", "write_launcher", "ovis_command", "find_add_name", "add_reads_answers", "add_command", "in_foreground", "discard_typed", "add_pc", "token_line", "closing_lines", "release_js", "running_code", "quoted", "add_takes_account", "running_lines", "unit_gone_line", "mac_agent_line", "herdr_command", "ovis_cli", "at_least", "join_takes", "join_answerable", "join_command", "join_pc", "join_lines"].map(fn).join("\n");
+const FUNCTIONS = ["say", "link", "launcher_text", "find_other_ovis", "write_launcher", "ovis_command", "find_add_name", "add_reads_answers", "add_command", "in_foreground", "discard_typed", "add_pc", "token_line", "closing_lines", "release_js", "running_code", "quoted", "add_takes_account", "running_lines", "unit_gone_line", "mac_agent_line", "herdr_command", "ovis_cli", "at_least"].map(fn).join("\n");
 
 const dir = mkdtempSync(join(tmpdir(), "ovis-install-command-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -54,31 +54,29 @@ function pluginScript(knows: "add" | "link" | "neither" = "add", tui = false): s
   // what is already typed at its terminal when it starts: the line a question it asks later would take for its answer
   const typed = existsSync(process.env.SCRATCH + "/add-reads") ? { typed: await Promise.race([new Promise((resolve) => process.stdin.once("data", (line) => resolve(String(line)))), Bun.sleep(1500).then(() => null)]) } : {};
   appendFileSync(process.env.SCRATCH + "/add.calls", JSON.stringify({ command, rest, terminal: process.stdin.isTTY === true, ...typed, ...(process.env.RELEASE ? { release: process.env.RELEASE } : {}) }) + "\\n");
-  if (existsSync(process.env.SCRATCH + "/add-waits")) { console.log("waiting for an approval"); await Bun.sleep(60_000); }
+  if (existsSync(process.env.SCRATCH + "/add-waits")) {
+    await new Promise((resolve) => {
+      process.once("SIGINT", resolve);
+      // an open stdin keeps this process alive until the signal: a pending promise alone would let it exit
+      process.stdin.resume();
+      console.log("waiting for an approval");
+    });
+    console.log("approval interrupted");
+    process.exit(130);
+  }
   process.exit(existsSync(process.env.SCRATCH + "/add-fails") ? 1 : 0);
 }`;
   return `${tui ? '// "tui": this release knows ovis tui\n' : ""}${knows === "add" ? "// COMMAND_ALIASES: this release knows add and login\n" : ""}const [command = "status", ...rest] = process.argv.slice(2);
-// an invite's line reaches ovis join alone, in its environment: any other run that is given it says so
-if (process.env.OVIS_JOIN || (command !== "join" && process.env.OVIS_INVITE)) (await import("node:fs")).appendFileSync(process.env.SCRATCH + "/leaked", command + "\\n");
 if (command === "phone") console.log("the phone step");
 else if (command === "status" && (await import("node:fs")).existsSync(process.env.SCRATCH + "/running")) console.log("running http://127.0.0.1:7317 (pid 1234)");
-else if (['add', 'login', 'link'].includes(command) && ${knows === "neither" ? "true" : knows === "link" ? `command !== "link"` : "false"}) { console.error("usage: bun scripts/plugin.ts <start|stop|status|pair|phone|phone-setup>"); process.exit(2); }
+else if (['add', 'login', 'link'].includes(command) && ${knows === "neither" ? "true" : knows === "link" ? `command !== "link"` : "false"}) { console.error("usage: bun apps/cli/plugin.ts <start|stop|status|pair|phone|phone-setup>"); process.exit(2); }
 else if (${knows === "neither" ? "false" : knows === "add" ? `["add", "login", "link"].includes(command)` : `command === "link"`}) ${record}
-else if (command === "join") {
-  const { appendFileSync, existsSync, readFileSync } = await import("node:fs");
-  if (!existsSync(process.env.SCRATCH + "/running")) { console.error("Ovis is not running on this PC."); process.exit(13); }
-  console.log("the join step");
-  // what is already typed at its terminal when it starts: the line its question (type yes) would take for an answer
-  const typed = existsSync(process.env.SCRATCH + "/add-reads") ? { typed: await Promise.race([new Promise((resolve) => process.stdin.once("data", (line) => resolve(String(line)))), Bun.sleep(1500).then(() => null)]) } : {};
-  appendFileSync(process.env.SCRATCH + "/join.calls", JSON.stringify({ rest, terminal: process.stdin.isTTY === true, invite: process.env.OVIS_INVITE ?? null, ...typed, ...(process.env.RELEASE ? { release: process.env.RELEASE } : {}) }) + "\\n");
-  process.exit(existsSync(process.env.SCRATCH + "/join-exit") ? Number(readFileSync(process.env.SCRATCH + "/join-exit", "utf8")) : 0);
-}
 else console.log(JSON.stringify({ root: import.meta.dir, command, rest, config: process.env.HERDR_PLUGIN_CONFIG_DIR ?? null, state: process.env.HERDR_PLUGIN_STATE_DIR ?? null }));
 `;
 }
 
 /**
- * scripts/plugin-link.ts, as a stand-in: the code that asks about the device that adds the PC. `new` tells a line
+ * apps/cli/plugin-link-answers.ts, as a stand-in: the code that asks about the device that adds the PC. `new` tells a line
  * typed ahead from an answer, by the function install.sh knows such a release by; `old` is v0.5.2's, which asks
  * [y/N] and takes the next line the terminal hands it (the words are its own).
  */
@@ -100,7 +98,7 @@ const STAND_INS: Record<string, string> = {
   "status server --json") if [ -e "$SCRATCH/running" ]; then echo '{"running":true}'; else echo '{"running":false}'; fi ;;
   "plugin action invoke "*) ;;
   # a headless server that comes up only on a PC whose herdr can start, and starts the app with it (its startup hook)
-  server) [ -e "$SCRATCH/herdr-starts" ] || { echo "herdr: cannot start here" >&2; exit 1; }; [ -z "\${OVIS_JOIN:-}\${OVIS_INVITE:-}" ] || : >"$SCRATCH/herdr-has-invite"; : >"$SCRATCH/running" ;;
+  server) [ -e "$SCRATCH/herdr-starts" ] || { echo "herdr: cannot start here" >&2; exit 1; }; : >"$SCRATCH/running" ;;
   *) echo "unexpected herdr $*" >&2; exit 1 ;;
 esac`,
   node: `case "$1" in -p) case "$(uname -m)" in aarch64 | arm64) echo "22 arm64" ;; *) echo "22 x64" ;; esac ;; *) echo v22.0.0 ;; esac`,
@@ -130,14 +128,11 @@ class Pc {
     this.plugin("plugin");
   }
 
-  /** `joins`: the release has `ovis join` (scripts/plugin-join.ts, the file install.sh knows it by) */
-  plugin(name: string, knows: "add" | "link" | "neither" = "add", id = "devswha.ovis", reader: "new" | "old" | "before-account" = "new", joins = knows !== "neither"): string {
+  plugin(name: string, knows: "add" | "link" | "neither" = "add", id = "devswha.ovis", reader: "new" | "old" | "before-account" = "new"): string {
     const root = join(this.scratch, name);
     mkdirSync(join(root, "scripts"), { recursive: true });
     writeFileSync(join(root, "scripts", "plugin.ts"), pluginScript(knows));
     if (knows !== "neither") writeFileSync(join(root, "scripts", "plugin-link.ts"), readerScript(reader));
-    rmSync(join(root, "scripts", "plugin-join.ts"), { force: true });
-    if (joins) writeFileSync(join(root, "scripts", "plugin-join.ts"), "export async function join() {}\n");
     writeFileSync(join(this.scratch, "plugin-id"), id);
     writeFileSync(join(this.scratch, "plugin-root"), root);
     return root;
@@ -161,14 +156,13 @@ class Pc {
     if (run.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr.toString()}`);
     return run.stdout.toString().trim();
   }
-  release(root: string, knows: "add" | "link" | "neither", options: { port?: number | string; state?: string; label?: string; checkout?: string; reader?: "new" | "old" | "before-account"; tui?: boolean; joins?: boolean } = {}): string {
+  release(root: string, knows: "add" | "link" | "neither", options: { port?: number | string; state?: string; label?: string; checkout?: string; reader?: "new" | "old" | "before-account"; tui?: boolean } = {}): string {
     const state = options.state ?? join(this.scratch, ".config", "ovis");
     const updates = join(state, "updates", createHash("sha256").update(`${options.checkout ?? root}:${options.port ?? 7317}`).digest("hex").slice(0, 16));
     const release = join(updates, "release-1");
     mkdirSync(join(release, "scripts"), { recursive: true });
     writeFileSync(join(release, "scripts", "plugin.ts"), `process.env.RELEASE = ${JSON.stringify(options.label ?? "updated")};\n${pluginScript(knows, options.tui)}`);
     if (knows !== "neither") writeFileSync(join(release, "scripts", "plugin-link.ts"), readerScript(options.reader ?? "new"));
-    if (options.joins ?? knows !== "neither") writeFileSync(join(release, "scripts", "plugin-join.ts"), "export async function join() {}\n");
     writeFileSync(join(updates, "current.json"), JSON.stringify({ source_revision: this.git(root, "rev-parse", "HEAD"), directory: release }));
     return release;
   }
@@ -181,17 +175,6 @@ class Pc {
     return this;
   }
   flag(name: "add-fails" | "add-waits" | "add-reads" | "running" | "herdr-starts"): this { writeFileSync(join(this.scratch, name), ""); return this; }
-  /** what `ovis join` exits with (scripts/plugin-join.ts, JOIN_EXIT) */
-  joinExits(code: number): this { writeFileSync(join(this.scratch, "join-exit"), String(code)); return this; }
-  joinCalls(): { rest: string[]; terminal: boolean; invite: string | null; typed?: string | null; release?: string }[] {
-    const log = join(this.scratch, "join.calls");
-    return existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
-  }
-  /** the runs of Ovis's command line, and herdr's server, that were given an invite's line they must not have */
-  leaked(): string[] {
-    const log = join(this.scratch, "leaked");
-    return [...existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [], ...existsSync(join(this.scratch, "herdr-has-invite")) ? ["herdr server"] : []];
-  }
   addCalls(): { command: string; rest: string[]; terminal: boolean; typed?: string | null; release?: string }[] {
     const log = join(this.scratch, "add.calls");
     return existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
@@ -224,38 +207,33 @@ class Pc {
 
   /**
    * The whole installer at a terminal (script(1) gives one), the script on stdin as under `curl … | sh`.
-   * `typed` goes to the terminal once `after` is on it, again and again until the run ends, or `once`.
+   * `typed` goes to the terminal once, when `after` is on it.
    * The wrapping shell survives Ctrl-C as the user's own shell does, and reports the installer's exit code.
    */
-  async atTerminal(args: string, extra?: Record<string, string>, typed?: { after: string; text: string; once?: boolean }, background = false): Promise<{ out: string; exitCode: number }> {
+  async atTerminal(args: string, extra?: Record<string, string>, typed?: { after: string; text: string }, background = false): Promise<{ out: string; exitCode: number }> {
     const install = `cat "${join(ROOT, "install.sh")}" | sh -s -- ${args}`;
     // in the background as an interactive shell runs `… &`: with job control, so in a process group that is not the terminal's
     const command = background ? `"${Bun.which("bash")}" -c 'set -m; ${install} & wait $!; echo "exit=$?"'` : `trap : INT; ${install}; echo "exit=$?"`;
     const child = Bun.spawn([Bun.which("script")!, "-qec", command, "/dev/null"], { cwd: this.scratch, env: this.environment(extra), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     const timer = setTimeout(() => child.kill("SIGKILL"), RUN_ENDS_WITHIN_MS);
     let out = "";
-    let again: ReturnType<typeof setInterval> | undefined;
-    // as script(1) exits, a write to its pipe throws EPIPE: nobody is left to read the keys
-    const type = (text: string) => {
-      try { child.stdin.write(text); child.stdin.flush(); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EPIPE") throw error;
-      }
-    };
+    let sent = false;
     const decoder = new TextDecoder();
     try {
       for await (const chunk of child.stdout) {
         out += decoder.decode(chunk, { stream: true });
-        if (again !== undefined || typed === undefined || !out.includes(typed.after)) continue;
-        // Ctrl-C is a signal, and the add step's own handlers come a moment after its first words: pressed until it lands
-        type(typed.text);
-        again = setInterval(() => { if (!typed.once) type(typed.text); }, 100);
+        if (sent || typed === undefined || !out.includes(typed.after)) continue;
+        sent = true;
+        // As script(1) exits, a write to its pipe throws EPIPE: nobody is left to read the keys.
+        try { await Promise.all([child.stdin.write(typed.text), child.stdin.flush()]); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EPIPE") throw error;
+        }
       }
       await child.exited;
     } finally {
-      clearInterval(again);
       clearTimeout(timer);
     }
-    child.stdin.end();
+    await child.stdin.end();
     return { out, exitCode: Number(/exit=(\d+)/.exec(out)?.[1] ?? -1) };
   }
 }
@@ -319,7 +297,7 @@ describe.skipIf(platform() === "win32")("the ovis launcher install.sh writes", (
     expect(JSON.parse(pc.ovis(["pair"]).out)).toMatchObject({ root: join(pc.app, "scripts") });
   });
 
-  it("tells a release by words the real scripts/plugin.ts has", () => {
+  it("tells a release by words the real apps/cli/plugin.ts has", () => {
     // install.sh and the launcher grep the installed script for these: a refactor that drops them would
     // make --add print its hint, and the launcher say link, with every stand-in here still passing
     const real = readFileSync(join(ROOT, "scripts", "plugin.ts"), "utf8");
@@ -626,7 +604,7 @@ describe.skipIf(platform() === "win32")("the ovis launcher install.sh writes", (
     expect(ran()).toBe("running");
   });
 
-  it("reads the plugin's settings files as scripts/plugin.ts does: the state dir, its old name, PORT and XDG_CONFIG_HOME", () => {
+  it("reads the plugin's settings files as apps/cli/plugin.ts does: the state dir, its old name, PORT and XDG_CONFIG_HOME", () => {
     const pc = () => {
       const made = new Pc().written().flag("running");
       return { pc: made, root: made.checkout("first-install") };
@@ -648,7 +626,9 @@ describe.skipIf(platform() === "win32")("the ovis launcher install.sh writes", (
     legacy.pc.release(legacy.root, "add", { state: join(legacy.pc.scratch, "old-name"), label: "in HERDR_WEB_STATE_DIR" });
     legacy.pc.release(legacy.root, "add", { state: join(legacy.pc.scratch, "shell"), label: "in the shell's" });
     legacy.pc.settings("env", `HERDR_WEB_STATE_DIR='${join(legacy.pc.scratch, "old-name")}'\n`);
-    expect(ran(legacy.pc, legacy.root, { OVIS_STATE_DIR: join(legacy.pc.scratch, "shell") })).toBe("in HERDR_WEB_STATE_DIR");
+    // until the plugin's first start renames it, as apps/cli/plugin.ts reads it: the old name where the new one is set nowhere
+    expect(ran(legacy.pc, legacy.root)).toBe("in HERDR_WEB_STATE_DIR");
+    expect(ran(legacy.pc, legacy.root, { OVIS_STATE_DIR: join(legacy.pc.scratch, "shell") })).toBe("in the shell's");
 
     const port = pc();
     port.pc.release(port.root, "add", { label: "port 7317" });
@@ -726,7 +706,7 @@ describe.skipIf(platform() === "win32")("the ovis launcher install.sh writes", (
     expect(stale.addCalls()).toEqual([]);
     // the word in a comment is not the function
     expect(readerScript("old")).toContain("answerOf");
-    expect(readFileSync(join(ROOT, "scripts", "plugin-link.ts"), "utf8")).toContain("\nexport function answerOf(");
+    expect(readFileSync(join(ROOT, "apps", "cli", "plugin-link-answers.ts"), "utf8")).toContain("\nexport function answerOf(");
   });
 
   // the checkout's script hands the add on to the release that runs, which Settings → Updates may have moved either way
@@ -932,7 +912,7 @@ describe.skipIf(platform() === "win32")("install.sh --add", () => {
       it.concurrent(`discards what was typed before the add step starts (${how})`, async () => {
         const pc = new Pc().flag("running").flag("add-reads");
         if (how === "perl") { symlinkSync(Bun.which("perl")!, join(pc.bin, "perl")); rmSync(join(pc.bin, "stty")); }
-        const { out, exitCode } = await pc.atTerminal("--add", {}, { after: "Ovis", text: "y\n", once: true });
+        const { out, exitCode } = await pc.atTerminal("--add", {}, { after: "Ovis", text: "y\n" });
         expect(exitCode, out).toBe(0);
         expect(out.indexOf("y\r\n")).toBeLessThan(out.indexOf(TOKEN_LINE));
         expect(pc.addCalls()).toEqual([{ command: "add", rest: [], terminal: true, typed: null }]);
@@ -950,7 +930,7 @@ describe.skipIf(platform() === "win32")("install.sh --add", () => {
       // neither perl nor stty: nothing here can empty the terminal, so nothing typed before is taken for an answer
       const pc = new Pc().flag("running").flag("add-reads");
       rmSync(join(pc.bin, "stty"));
-      const { out, exitCode } = await pc.atTerminal("--add", {}, { after: "Ovis", text: "y\n", once: true });
+      const { out, exitCode } = await pc.atTerminal("--add", {}, { after: "Ovis", text: "y\n" });
       expect(exitCode, out).toBe(0);
       expect(pc.addCalls()).toEqual([]);
       expect(out).toContain(`Ovis: ${HINT_LINE}${pc.launcher} add`);
@@ -1067,263 +1047,21 @@ describe.skipIf(platform() === "win32")("install.sh --add", () => {
       const pc = new Pc().flag("running").flag("add-waits");
       const { out, exitCode } = await pc.atTerminal("--add", {}, { after: "waiting for an approval", text: CTRL_C });
       expect(exitCode, out).toBe(0);
+      expect(out).toContain("approval interrupted");
+      expect(out.match(/\^C/g)).toHaveLength(1);
       expect(pc.addCalls()).toHaveLength(1);
       expect(out).toContain(ADD_LINE);
       expect(out).toContain(TOKEN_LINE);
     });
   });
-});
 
-// An invite a device of the account made (shared/pc-invite.ts): the stand-in never reads past its shape
-const JOIN_PAYLOAD = Buffer.from(JSON.stringify({ v: 1, service: "https://accounts.ovis.test", account: "TEST-ONLY-account", list: "", secret: "TEST-ONLY-secret" })).toString("base64url");
-const JOIN_LINE = `ovis-join:1:${JOIN_PAYLOAD}`;
-const JOINED_LINE = "this PC is in the Ovis account the invite is for. Check: ";
-const NOT_AN_INVITE = "Ovis: that is not an Ovis invite: an invite is one line that starts with ovis-join:1:. Nothing was installed. ";
-const UNCONFIRMED_LINE = "nobody here can confirm the account the invite is for, so this PC did not join it, and the invite was not used. Name that account: run this again with --account <id> (Settings → Manage account in Ovis shows it, or ovis status --json on a PC already in it), or run in a terminal on this PC: ";
-const JOIN_WAITS_LINE = "the app is not running, so this PC did not join your Ovis account. Once it runs, run on this PC: ";
-const NOBODY_TO_ANSWER = "Ovis: a join where nobody can answer needs the account the invite is for: add --account <id> (Settings → Manage account in Ovis shows it, or ovis status --json on a PC already in it; OVIS_ADD_ACCOUNT=<id> where arguments cannot be given). Nothing was installed. ";
-const NO_JOIN_LINE = "this Ovis release has no ovis join (it came in 0.5.10), so this PC did not join your Ovis account. Update Ovis in Settings → Updates, then run on this PC: ";
-/** the closing line for each way `ovis join` ends (scripts/plugin-join.ts, JOIN_EXIT): the ones a person meets most, word for word */
-const JOIN_FAILED: Record<number, string> = {
-  3: "the invite did not work: it is mistyped, used or expired (an invite works once, for 15 minutes), or for another account service. Add this PC with --add --account <id> instead (the Ovis apps no longer make invites)",
-  5: "the invite is for another Ovis account than --account names, so this PC did not join it, and the invite was not used",
-  10: "the account service did not answer, so this PC did not join your Ovis account. Try again in a moment (the invite works for 15 minutes): ",
-  14: "nobody pressed Add for this PC while its card showed, so it did not join your Ovis account. Add this PC with --add --account <id> instead (the Ovis apps no longer make invites)",
-};
-
-describe.skipIf(platform() === "win32")("install.sh --join", () => {
-  const inviteFile = (pc: Pc, text = `${JOIN_LINE}\n`, name = "ovis-invite.txt"): string => {
-    const path = join(pc.scratch, name);
-    writeFileSync(path, text, { mode: 0o600 });
-    return path;
-  };
-
-  it.concurrent("refuses a line of another shape, a missing or second way to give it, and a join with --add, before it installs anything, never repeating it", async () => {
-    const cases: { args: (pc: Pc) => string[]; extra?: Record<string, string>; said: string }[] = [
-      ...["not-an-invite", "ovis-join:1:", `ovis-join:1:${JOIN_PAYLOAD}==`, `ovis-join:2:${JOIN_PAYLOAD}`, `ovis-join:1:${"a".repeat(1100)}`, `ovis-join:1:${JOIN_PAYLOAD} ${JOIN_PAYLOAD}`].map((line) => ({ args: () => ["--join", line], said: `${NOT_AN_INVITE}${USAGE}` })),
-      { args: () => [], extra: { OVIS_JOIN: `x${JOIN_LINE}` }, said: `${NOT_AN_INVITE}${USAGE}` },
-      { args: (pc) => ["--join-file", inviteFile(pc, `${JOIN_LINE}\n${JOIN_LINE}\n`)], said: `${NOT_AN_INVITE}${USAGE}` },
-      ...[["--join"], ["--join="], ["--join", "--add"]].map((args) => ({ args: () => args, said: `Ovis: --join takes the invite's line, which starts with ovis-join:1:. ${USAGE}` })),
-      ...[["--join-file"], ["--join-file", "--account"]].map((args) => ({ args: () => args, said: `Ovis: --join-file takes the path of a file holding the invite's line. ${USAGE}` })),
-      ...[(pc: Pc) => join(pc.scratch, "no-such-file"), (pc: Pc) => pc.scratch].map((path) => ({ args: (pc: Pc) => ["--join-file", path(pc)], said: `Ovis: --join-file names no file you can read (a file holding the invite's line). Nothing was installed. ${USAGE}` })),
-      { args: (pc) => ["--join", JOIN_LINE, "--join-file", inviteFile(pc)], said: `Ovis: give the invite one way only: --join-file <path>, OVIS_JOIN, or --join <line>. ${USAGE}` },
-      { args: () => ["--add", "--join", JOIN_LINE], said: `Ovis: a join adds this PC with an invite, and --add (OVIS_ADD=1) with a sign-in: give one of them. ${USAGE}` },
-      { args: () => ["--join", JOIN_LINE, "--add"], said: `Ovis: a join adds this PC with an invite, and --add (OVIS_ADD=1) with a sign-in: give one of them. ${USAGE}` },
-      { args: () => [], extra: { OVIS_ADD: "1", OVIS_JOIN: JOIN_LINE }, said: `Ovis: a join adds this PC with an invite, and --add (OVIS_ADD=1) with a sign-in: give one of them. ${USAGE}` },
-    ];
-    for (const { args, extra, said } of cases) {
-      const pc = new Pc().flag("running");
-      const { out, exitCode } = await pc.unattended(args(pc), extra);
-      expect(exitCode, out).toBe(1);
-      expect(out.trim()).toBe(said);
-      expect(out).not.toContain(JOIN_PAYLOAD.slice(0, 24));
-      expect(existsSync(pc.launcher)).toBe(false);
-      expect(pc.joinCalls()).toEqual([]);
-    }
-  });
-
-  // a script's or a coding agent's join: the account is named, so nothing is asked and nothing is read
-  it.concurrent("with --account, joins with no terminal, the line in ovis join's environment alone; the exit status says whether the PC joined", async () => {
-    const forms: { args: (pc: Pc) => string[]; extra?: Record<string, string> }[] = [
-      { args: (pc) => ["--join-file", inviteFile(pc), "--account", ACCOUNT] },
-      // relative to where the installer runs, with the line as a file a phone's copy or an editor leaves it
-      { args: (pc) => { inviteFile(pc, `\r\n  ${JOIN_LINE}\r\n\r\n`, "pasted.txt"); return [`--join-file=pasted.txt`, `--account=${ACCOUNT}`]; } },
-      { args: () => ["--join", JOIN_LINE, "--account", ACCOUNT] },
-      { args: () => [`--join=${JOIN_LINE}`], extra: { OVIS_ADD_ACCOUNT: ACCOUNT } },
-      { args: () => [], extra: { OVIS_JOIN: ` ${JOIN_LINE}\n`, OVIS_ADD_ACCOUNT: ACCOUNT } },
-    ];
-    for (const { args, extra } of forms) {
-      const pc = new Pc().flag("running");
-      const { out, exitCode } = await pc.unattended(args(pc), extra);
-      expect(exitCode, out).toBe(0);
-      expect(pc.joinCalls()).toEqual([{ rest: ["--account", ACCOUNT], terminal: false, invite: JOIN_LINE }]);
-      expect(pc.addCalls()).toEqual([]);
-      expect(pc.leaked()).toEqual([]);
-      expect(out).toContain(`Ovis: ${JOINED_LINE}${pc.launcher} status --json\n`);
-      expect(out).not.toContain(JOIN_PAYLOAD.slice(0, 24));
-      expect(out).not.toContain(ADD_LINE);
-      expect(out.split(TOKEN_LINE)).toHaveLength(2);
-      expect(out.indexOf(TOKEN_LINE)).toBeLessThan(out.indexOf("the join step"));
-    }
-  });
-
-  it.concurrent("where herdr was not running, starts herdr, which is given no invite, and joins in the same run", async () => {
-    const pc = new Pc().flag("herdr-starts");
-    const { out, exitCode } = await pc.unattended([], { OVIS_JOIN: JOIN_LINE, OVIS_ADD_ACCOUNT: ACCOUNT });
-    expect(exitCode, out).toBe(0);
-    expect(out).toContain(STARTED_LINE);
-    expect(pc.joinCalls()).toEqual([{ rest: ["--account", ACCOUNT], terminal: false, invite: JOIN_LINE }]);
-    expect(pc.leaked()).toEqual([]);
-  });
-
-  it.concurrent("says in one line what each way ovis join fails means, and exits non-zero", async () => {
-    const said = new Map<number, string>();
-    for (let code = 1; code <= 15; code++) {
-      const pc = new Pc().flag("running").joinExits(code);
-      const file = inviteFile(pc);
-      const { out, exitCode } = await pc.unattended(["--join-file", file, "--account", ACCOUNT]);
-      expect(exitCode, out).toBe(1);
-      expect(pc.joinCalls()).toHaveLength(1);
-      expect(out).not.toContain(JOINED_LINE);
-      const last = out.trim().split("\n").filter((line) => line.startsWith("Ovis: ") && !line.includes(TOKEN_LINE)).at(-1) ?? "";
-      expect(last, out).toMatch(/did not join|did not work/);
-      said.set(code, last);
-      if (code in JOIN_FAILED) expect(out).toContain(`Ovis: ${JOIN_FAILED[code]}`);
-      if (code === 10) expect(out).toContain(`${JOIN_FAILED[10]}${pc.launcher} join --invite-file ${file} --account ${ACCOUNT}\n`);
-    }
-    // the one PC that is in another account already: named, with the way out of it
-    expect(said.get(6)).toContain("this PC is in another Ovis account, so it did not join the invite's, and the invite was not used. To move it: ");
-    expect(said.get(6)).toContain(" logout, then run on this PC: ");
-    // what a person can do about it differs between these, and so do the lines
-    expect(new Set([3, 4, 5, 6, 8, 9, 10, 12, 13, 14].map((code) => said.get(code))).size).toBe(10);
-  });
-
-  // nobody would be there to answer whether the invite's account is theirs: refused at once, not after the install
-  it.concurrent("without --account where nobody can answer, refuses before it installs anything, naming the flag to add", async () => {
-    const cases: { args: (pc: Pc) => string[]; extra?: Record<string, string> }[] = [
-      { args: () => [], extra: { OVIS_JOIN: JOIN_LINE } },
-      { args: () => [], extra: { OVIS_JOIN: JOIN_LINE, OVIS_NO_OPEN: "1" } },
-      { args: (pc) => ["--join-file", inviteFile(pc)] },
-      { args: () => ["--join", JOIN_LINE, "--no-service"] },
-    ];
-    for (const { args, extra } of cases) {
-      const pc = new Pc().flag("running").flag("herdr-starts");
-      const { out, exitCode } = await pc.unattended(args(pc), extra);
-      expect(exitCode, out).toBe(1);
-      expect(out.trim()).toBe(`${NOBODY_TO_ANSWER}${USAGE}`);
-      expect(existsSync(pc.launcher)).toBe(false);
-      expect(pc.joinCalls()).toEqual([]);
-    }
-  });
-
-  it.concurrent("does not start ovis join on a release without it, nor where the app did not come up, and exits non-zero", async () => {
-    const old = new Pc().flag("running");
-    old.plugin("plugin", "add", "devswha.ovis", "new", false);
-    const file = inviteFile(old);
-    const before = await old.unattended(["--join-file", file, "--account", ACCOUNT]);
-    expect(before.exitCode, before.out).toBe(1);
-    expect(old.joinCalls()).toEqual([]);
-    expect(before.out).toContain(`Ovis: ${NO_JOIN_LINE}${old.launcher} join --invite-file ${file} --account ${ACCOUNT}\n`);
-    const down = new Pc();
-    const { out, exitCode } = await down.unattended(["--join", JOIN_LINE, "--account", ACCOUNT]);
-    expect(exitCode, out).toBe(1);
-    expect(down.joinCalls()).toEqual([]);
-    expect(out).toContain(`Ovis: ${JOIN_WAITS_LINE}${down.launcher} join --invite-file <a file holding the invite> --account ${ACCOUNT}\n`);
-  });
-
-  // the checkout's script hands a command on to the release that runs, which Settings → Updates may have moved on
-  it("gates the join on the release that runs, through the checkout's script where that has it", () => {
-    const takes = (pc: Pc, root: string, code: string, binary = "binary=0") => pc.sh(`${binary}; root='${root}'; code='${code}'; if join_takes; then echo "takes \${join_code:-}"; else echo not; fi`).out.trim();
-    const updated = new Pc();
-    const first = updated.checkout("plugin", "link");
-    rmSync(join(first, "scripts", "plugin-join.ts"));
-    const release = updated.release(first, "add");
-    expect(takes(updated, first, release)).toBe(`takes ${release}`);
-    expect(takes(updated, release, release)).toBe(`takes ${release}`);
-    const current = new Pc();
-    const root = current.checkout("plugin", "add");
-    expect(takes(current, root, current.release(root, "add"))).toBe(`takes ${root}`);
-    const stale = new Pc();
-    const checkout = stale.checkout("plugin", "add");
-    expect(takes(stale, checkout, stale.release(checkout, "add", { joins: false }))).toBe("not");
-    expect(takes(stale, "/nowhere", "/nowhere", "binary=1; version=0.5.9")).toBe("not");
-    expect(takes(stale, "/nowhere", "/nowhere", "binary=1; version=0.5.10")).toMatch(/^takes/);
-    // the file install.sh knows a release with ovis join by
-    expect(fn("join_takes")).toContain("/scripts/plugin-join.ts");
-  });
-
-  it("on the release's binary, runs its ovis join with the line in its environment, and only from 0.5.10", () => {
-    const pc = new Pc();
-    const bin = join(pc.scratch, ".local", "share", "ovis", "bin");
-    mkdirSync(bin, { recursive: true });
-    writeFileSync(join(bin, "ovis-server"), `#!/bin/sh
-case "$1 $2" in
-  "plugin status") echo "running http://127.0.0.1:7317 (pid 1234)" ;;
-  "plugin join") shift; printf '%s\\n' "args=$*" "invite=\${OVIS_INVITE:-}" >>"$SCRATCH/binary-join"; exit 10 ;;
-  *) echo "unexpected ovis-server $*" >&2; exit 2 ;;
-esac
-`, { mode: 0o755 });
-    const ran = (version: string) => pc.sh(`binary=1; version=${version}; root=/nowhere; terminal=0; launcher_ours=1; original_path=$PATH; account=${ACCOUNT}; join_given=env; join_line='${JOIN_LINE}'; join_pc; echo "result=$join_result"; join_lines`).out;
-    const said = ran("0.5.10");
-    expect(said).toContain("result=10");
-    expect(said).toContain(`Ovis: ${JOIN_FAILED[10]}${pc.launcher} join --invite-file <a file holding the invite> --account ${ACCOUNT}\n`);
-    expect(said).not.toContain(JOIN_PAYLOAD.slice(0, 24));
-    expect(readFileSync(join(pc.scratch, "binary-join"), "utf8")).toBe(`args=join --account ${ACCOUNT}\ninvite=${JOIN_LINE}\n`);
-    rmSync(join(pc.scratch, "binary-join"));
-    expect(ran("0.5.9")).toContain(`result=old\nOvis: ${NO_JOIN_LINE}`);
-    expect(existsSync(join(pc.scratch, "binary-join"))).toBe(false);
-  });
-
-  it("the launcher hands join on from a checkout from before it to the release that has it, and says to update where none does", () => {
-    const pc = new Pc().written().flag("running");
-    const first = pc.checkout("first-install");
-    pc.release(first, "add");
-    const ran = pc.ovis(["join", "--invite-file", "x", "--account", ACCOUNT]);
-    expect(ran.code, ran.out).toBe(0);
-    expect(pc.joinCalls()).toEqual([{ rest: ["--invite-file", "x", "--account", ACCOUNT], terminal: false, invite: null, release: "updated" }]);
-    const stale = new Pc().written().flag("running");
-    stale.updated("first-install", "neither");
-    const refused = stale.ovis(["join", "-"]);
-    expect(refused.code).toBe(1);
-    expect(refused.out.trim().split("\n")).toEqual(["ovis: this Ovis is from before ovis join. Update it in Settings → Updates, then run this again"]);
-    expect(stale.joinCalls()).toEqual([]);
-  });
-
-  // ovis join and its line as main has them: this branch started before them, and CI runs it merged with main
-  it.skipIf(!existsSync(join(ROOT, "scripts", "plugin-join.ts")))("reads ovis join's exit codes, its line and its variable as scripts/plugin-join.ts and shared/pc-invite.ts have them", () => {
-    const exits = readFileSync(join(ROOT, "scripts", "plugin-join.ts"), "utf8");
-    for (const [name, code] of [["ok", 0], ["invite_invalid", 3], ["not_confirmed", 4], ["account_mismatch", 5], ["other_account", 6], ["rate_limited", 7], ["pc_add_cap", 8], ["directory_full", 9], ["service_unreachable", 10], ["relay_unavailable", 12], ["not_running", 13], ["no_add", 14]] as const) {
-      expect(exits).toMatch(new RegExp(`\\n  ${name}: ${code},\\n`));
-    }
-    const line = readFileSync(join(ROOT, "shared", "pc-invite.ts"), "utf8");
-    expect(line).toContain('export const JOIN_LINE_PREFIX = "ovis-join:1:";');
-    expect(line).toContain("export const JOIN_LINE_MAX_CHARS = 1024;");
-    expect(INSTALLER).toContain('JOIN_PREFIX="ovis-join:1:"');
-    expect(INSTALLER).toContain("JOIN_MAX=1024");
-    expect(readFileSync(join(ROOT, "scripts", "plugin.ts"), "utf8")).toContain('process.env["OVIS_INVITE"]');
-  });
-
-  it.concurrent("--help says what each option does and which ways keep the line out of the process list, and installs nothing", async () => {
+  it.concurrent("--help says what each option does and installs nothing", async () => {
     const pc = new Pc();
     const { out, exitCode } = await pc.unattended(["--help"]);
     expect(exitCode, out).toBe(0);
     expect(out.split("\n")[0]).toBe(USAGE);
-    for (const option of ["--add", "--account <id>", "--join-file <path>", "--join <line>", "--no-service", "OVIS_JOIN=<line>"]) expect(out).toContain(option);
-    expect(out.replace(/\s+/g, " ")).toContain("shows in the process list to every user of this PC: use --join-file or OVIS_JOIN instead");
+    for (const option of ["--add", "--account <id>", "--no-service"]) expect(out).toContain(option);
     expect(existsSync(pc.launcher)).toBe(false);
     expect(out).not.toContain("the phone step");
-  });
-
-  // script(1) as util-linux has it
-  describe.skipIf(platform() !== "linux" || Bun.which("script") === null)("at a terminal", () => {
-    it.concurrent("without --account, runs ovis join on the terminal, where it asks whether the account is yours, once what was typed before is gone", async () => {
-      const pc = new Pc().flag("running").flag("add-reads");
-      const file = inviteFile(pc);
-      const { out, exitCode } = await pc.atTerminal(`--join-file '${file}'`, {}, { after: "Ovis", text: "yes\n", once: true });
-      expect(exitCode, out).toBe(0);
-      // a "yes" typed while the installer worked answers nothing: the question takes only what is typed under it
-      expect(pc.joinCalls()).toEqual([{ rest: [], terminal: true, invite: JOIN_LINE, typed: null }]);
-      expect(out).toContain(`Ovis: ${JOINED_LINE}`);
-      expect(out).not.toContain(JOIN_PAYLOAD.slice(0, 24));
-      expect(pc.leaked()).toEqual([]);
-    });
-
-    it.skipIf(Bun.which("bash") === null).concurrent("without --account in the terminal's background, where a read would stop the install, refuses before it installs anything", async () => {
-      const pc = new Pc().flag("running");
-      const { out, exitCode } = await pc.atTerminal("", { OVIS_JOIN: JOIN_LINE }, undefined, true);
-      expect(exitCode, out).toBe(1);
-      expect(out).toContain(NOBODY_TO_ANSWER);
-      expect(existsSync(pc.launcher)).toBe(false);
-      expect(pc.joinCalls()).toEqual([]);
-    });
-
-    it.concurrent("where what was typed cannot be discarded, does not run it, and says how", async () => {
-      const pc = new Pc().flag("running");
-      rmSync(join(pc.bin, "stty"));
-      const { out, exitCode } = await pc.atTerminal("", { OVIS_JOIN: JOIN_LINE });
-      expect(exitCode, out).toBe(1);
-      expect(pc.joinCalls()).toEqual([]);
-      expect(out).toContain(`Ovis: ${UNCONFIRMED_LINE}`);
-    });
   });
 });

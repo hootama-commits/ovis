@@ -1,5 +1,5 @@
 /**
- * The card of a PC a sign-in code listed in the account and no one added (src/components/UnconfirmedPcNotices.tsx), on
+ * The card of a PC a sign-in code listed in the account and no one added (apps/web/src/components/UnconfirmedPcNotices.tsx), on
  * the PC's own window in a real browser at a phone's width (390, touch) and a PC's (1280):
  *
  * - a listing from another day says its date beside the time;
@@ -7,7 +7,7 @@
  * - Manage account's PCs lists that PC as not added, and removes its listing after one confirm;
  * - another PC listed by a sign-in code is told of in a card of its own.
  *
- * The PC is a real one (createServer); the account service is the in-memory fake (shared/account-service-fake.ts), a
+ * The PC is a real one (createServer); the account service is the in-memory fake (packages/mux/account-service-fake.ts), a
  * route of the browser context. Nothing leaves this machine.
  *
  *   bun run check run --build -- bun scripts/unconfirmed-pc-notice-regression.ts
@@ -18,13 +18,13 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { Page } from "playwright-core";
-import { FakeAccountService } from "../shared/account-service-fake.ts";
-import { deriveServerId } from "../shared/relay-server-proof.ts";
-import { loadLanguage, translate, type Language } from "../src/lib/i18n.ts";
+import { FakeAccountService } from "../packages/mux/account-service-fake.ts";
+import { deriveServerId } from "../packages/crypto/relay-server-proof.ts";
+import { loadLanguage, translate, type Language } from "../apps/web/src/lib/i18n.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 import { openSettingsPage, pressInSettings, sheetRisen } from "./settings-page.ts";
 
-// the page shows Korean in some runs: its dictionary loads on demand (src/lib/i18n.ts)
+// the page shows Korean in some runs: its dictionary loads on demand (apps/web/src/lib/i18n.ts)
 await loadLanguage("ko");
 
 const ACCOUNT = "acct_unconfirmed_card";

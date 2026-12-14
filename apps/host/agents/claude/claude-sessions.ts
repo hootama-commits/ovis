@@ -1,0 +1,662 @@
+/**
+ * The session a pane's one Claude process runs (claudeForegroundSession): the store its environment or its
+ * PID record names (processClaudeConfigDir), that record's session (claudeProcessSession), and for a
+ * `claude attach` client the session of the job it opened (claudeAttachSession).
+ */
+
+import { constants, type Dirent, lstatSync } from "node:fs";
+import { lstat, open, readFile, readdir, readlink, realpath, stat } from "node:fs/promises";
+import nodePath, { basename, dirname, isAbsolute, join, normalize, type PlatformPath } from "node:path";
+import { directoryKey, withoutVerbatimPrefix } from "../../platform/directory-key.ts";
+import { darwinProcess } from "../../platform/darwin-process.ts";
+import { recentProcessTable } from "../common/agent-processes.ts";
+import { processAlive, processStartUpperBoundAsync } from "../../platform/process-start.ts";
+import { psEnvironmentLine } from "../../platform/process-env.ts";
+import type { ProcessRow } from "../../platform/windows-processes.ts";
+import { userHome } from "../../../../packages/protocol/user-home.ts";
+import { claudeAttachArgs, isClaudeCliScript, isNodeExecutable, JOB_ID, type ClaudeAttach } from "./claude-argv.ts";
+
+export const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Claude's executable; a Windows one (backslashes or `.exe`) is matched without case, as Windows names files. */
+export function isClaudeExecutable(text = ""): boolean {
+  return /(?:^|[\\/])claude(?:\.exe)?$/.test(/\\|\.exe$/i.test(text) ? text.toLowerCase() : text);
+}
+
+export function isClaudeProcess(entry: { name?: string | undefined; argv0?: string | undefined; argv?: readonly string[] | undefined }): boolean {
+  // macOS keeps the executable name "node" for npm installs; the process title is argv0.
+  if (isClaudeExecutable(entry.name) || isClaudeExecutable(entry.argv0) || isClaudeExecutable(entry.argv?.[0])) return true;
+  if (isNodeExecutable(entry.argv?.[0]) && isClaudeCliScript(entry.argv?.[1])) return true;
+  // the native build runs under its version as the name and titles itself "Claude": both its
+  // argv0 and its argv[0] say so, which one field alone does not prove
+  return /^\d+\.\d+\.\d+$/.test(entry.name ?? "") && entry.argv0 === "Claude" && entry.argv?.[0] === "Claude";
+}
+
+const PROJECT_DIR_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
+
+/**
+ * The project folder a Claude process's environment (its `NAME=value` entries) names in place of its
+ * cwd's: CLAUDE_CODE_PROJECT_DIR_NAME, taken as written, only beside a CLAUDE_CONFIG_DIR of the
+ * process's own and only when Claude Code 2.1.336 would take it (1 to 64 of A-Z, a-z, 0-9, `_`
+ * and `-`, no Windows device name). Null otherwise, or when the variable is set twice.
+ */
+export function claudeProjectDirName(entries: readonly string[]): string | null {
+  const value = (name: string) => entries.filter((entry) => entry.startsWith(`${name}=`)).map((entry) => entry.slice(name.length + 1));
+  const configs = value("CLAUDE_CONFIG_DIR");
+  const names = value("CLAUDE_CODE_PROJECT_DIR_NAME");
+  if (configs.length !== 1 || configs[0] === "" || names.length !== 1) return null;
+  const name = names[0]!;
+  return PROJECT_DIR_NAME.test(name) && !WINDOWS_DEVICE.test(name) ? name : null;
+}
+
+export function defaultClaudeConfigDir(home: string): string {
+  return process.env["CLAUDE_CONFIG_DIR"] || join(home, ".claude");
+}
+
+/**
+ * What a Claude process says of the store it writes: an exported CLAUDE_CONFIG_DIR (`dir` "" when
+ * it was exported empty, which Claude reads as its default, told apart from none exported), none
+ * exported (only a complete read of its environment proves that), an environment that could not be
+ * read in full, or several Windows stores holding its PID record. An override's `project` is the
+ * folder under `projects/` its CLAUDE_CODE_PROJECT_DIR_NAME names (claudeProjectDirName). Windows lets no one read another
+ * process's environment: its PID record proves the store, not how it was chosen, so ~/.claude found
+ * that way is `store` (an override may or may not have named it), and another store is an override.
+ */
+export type ClaudeSource =
+  | { state: "override"; dir: string; project?: string }
+  | { state: "absent" }
+  | { state: "store"; dir: string }
+  | { state: "unreadable" }
+  | { state: "ambiguous" };
+
+/** What readClaudeSource found, by pid and argv, and when: a process's environment does not change. */
+export const processDirs = new Map<string, { read: SourceRead; at: number }>();
+const PROCESS_DIR_TTL_MS = 30_000;
+/** A read that told no store is kept only this long: a store folder made a moment later answers on the next try. */
+const PROCESS_MISS_TTL_MS = 2_000;
+const missed = (read: SourceRead) => read.source.state === "unreadable" || read.source.state === "ambiguous";
+
+/**
+ * The CLAUDE_CONFIG_DIR in one `ps -E -o command=` line: the last assignment, to the next `NAME=`.
+ * As with CODEX_HOME, ps cannot distinguish an argument or a value containing ` NAME=` from an
+ * assignment. A process that overwrites its argument/environment memory may expose no value.
+ */
+export function configDirInPsLine(text: string): string | null {
+  return [...text.matchAll(/(?:^|\s)CLAUDE_CONFIG_DIR=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|\s*$)/g)].at(-1)?.[1] || null;
+}
+
+/**
+ * What one store is known by, so that a directory reached two ways (another letter case, the
+ * `\\?\` prefix, a junction) is one store, not two that both claim the process (#586): its volume
+ * and file id where it has one, else its spelling without the prefix and with the drive letter in
+ * one case. Past the drive letter case is kept: a case-sensitive directory's `.claude-Work` is
+ * another store than `.claude-work`, and both go to the ambiguity check.
+ */
+export function claudeStoreKey(store: string, id: { dev: bigint; ino: bigint } | null, paths: PlatformPath = nodePath): string {
+  return id !== null && id.ino !== 0n ? `${id.dev}:${id.ino}` : directoryKey(paths.resolve(withoutVerbatimPrefix(store)));
+}
+
+export async function knownClaudeStores(home: string): Promise<string[]> {
+  let siblings: string[] = [];
+  try {
+    siblings = (await readdir(home, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory() && entry.name.toLowerCase().startsWith(".claude-"))
+      .map((entry) => join(home, entry.name))
+      .sort();
+  } catch {}
+  const stores = new Map<string, string>();
+  for (const store of [defaultClaudeConfigDir(home), join(home, ".claude"), ...siblings]) {
+    let id: { dev: bigint; ino: bigint } | null = null;
+    try { id = await stat(store, { bigint: true }); } catch {}
+    const key = claudeStoreKey(store, id);
+    if (!stores.has(key)) stores.set(key, store);
+  }
+  return [...stores.values()];
+}
+
+export class AmbiguousClaudeStore extends Error {
+  constructor(pid: number) {
+    super(`more than one Claude store holds process ${pid}`);
+    this.name = "AmbiguousClaudeStore";
+  }
+}
+
+/**
+ * Windows lets no other process read Claude's environment, so the store is the one holding the
+ * process's live PID record (claudeProcessSession checks its start); null when none does, and
+ * AmbiguousClaudeStore when several do (a store copied while Claude ran) or a record is there but
+ * cannot be read (it may be the live one), never the default store.
+ */
+async function windowsProcessStore(home: string, pid: number, table: () => Promise<ProcessRow[]>): Promise<string | null> {
+  const stores = await knownClaudeStores(home);
+  const states = await Promise.all(stores.map((store) => recordState(home, pid, store, "win32", table)));
+  const owners = stores.filter((_, index) => states[index] === "holds");
+  if (owners.length > 1 || states.includes("unknown")) throw new AmbiguousClaudeStore(pid);
+  return owners[0] ?? null;
+}
+
+/**
+ * What one store says of a live PID record of `pid`: it holds it, it holds none (no file, or one a
+ * finished process left), or unknown: a record file is there but cannot be read, which may be the
+ * live one, so it is never taken for none.
+ */
+export async function recordState(home: string, pid: number, store: string, platform: string, table: () => Promise<ProcessRow[]>): Promise<"holds" | "absent" | "unknown"> {
+  try {
+    return await claudeProcessSession(home, pid, store, platform, table, "throw") === null ? "absent" : "holds";
+  } catch { return "unknown"; }
+}
+
+class UnreadableClaudeRecord extends Error {
+  constructor(path: string, options: { cause: unknown }) {
+    super(`cannot read Claude's PID record ${path}`, options);
+    this.name = "UnreadableClaudeRecord";
+  }
+}
+
+async function namedDirectory(dir: string | null): Promise<string | null> {
+  if (dir === null || !isAbsolute(dir)) return null;
+  try { return (await stat(dir)).isDirectory() ? dir : null; } catch { return null; }
+}
+
+export interface SourceRead { source: ClaudeSource; legacy: string | null; home?: string | undefined }
+
+export async function overrideSource(value: string): Promise<ClaudeSource> {
+  if (value === "") return { state: "override", dir: "" };
+  const dir = await namedDirectory(value);
+  return dir === null ? { state: "unreadable" } : { state: "override", dir };
+}
+
+/**
+ * A Linux process's environment as /proc/<pid>/environ holds it, read in full, as a source. A relative CLAUDE_CONFIG_DIR
+ * is the folder Claude reaches from its working folder (`cwd`, Claude's own): without one it names no store.
+ */
+export async function environSource(environ: string, cwd: string | null = null): Promise<SourceRead> {
+  const entries = environ.split("\0").filter((entry) => entry !== "");
+  // an environment read empty is a process gone or not ours to read, not one without the variable
+  if (entries.length === 0) return { source: { state: "unreadable" }, legacy: null };
+  const named = entries.filter((entry) => entry.startsWith("CLAUDE_CONFIG_DIR=")).map((entry) => entry.slice(18))
+    .map((dir) => dir === "" || isAbsolute(dir) || cwd === null ? dir : join(cwd, dir));
+  const legacy = await namedDirectory(named[0] || null);
+  if (named.length > 1) return { source: { state: "unreadable" }, legacy };
+  const override = named[0];
+  if (override !== undefined && override !== "") {
+    const source = await overrideSource(override);
+    const project = claudeProjectDirName(entries);
+    return { source: source.state === "override" && project !== null ? { ...source, project } : source, legacy };
+  }
+  const homes = entries.flatMap((entry) => entry.startsWith("HOME=") ? [entry.slice(5)] : []);
+  const home = homes.length === 1 && isAbsolute(homes[0]!) ? homes[0] : undefined;
+  return { source: override === "" ? { state: "override", dir: "" } : { state: "absent" }, legacy, home };
+}
+
+async function readClaudeSource(pid: number, home: string, platform: string, table: () => Promise<ProcessRow[]>): Promise<SourceRead> {
+  const unreadable: SourceRead = { source: { state: "unreadable" }, legacy: null };
+  try {
+    if (platform === "win32") {
+      const owner = await windowsProcessStore(home, pid, table);
+      if (owner === null) return unreadable;
+      const implicit = claudeStoreKey(owner, null) === claudeStoreKey(join(home, ".claude"), null);
+      return { source: implicit ? { state: "store", dir: owner } : { state: "override", dir: owner }, legacy: await namedDirectory(owner) };
+    }
+    if (platform === "linux") return await environSource(await readFile(`/proc/${pid}/environ`, "utf8"), await readlink(`/proc/${pid}/cwd`).catch(() => null));
+    if (platform === "darwin") {
+      const environ = darwinProcess.environment(pid);
+      const read = environ === null ? unreadable : await environSource(environ);
+      const text = (await psEnvironmentLine(pid)) ?? "";
+      return { ...read, legacy: await namedDirectory(configDirInPsLine(text)) };
+    }
+    return unreadable;
+  } catch (error) {
+    if (error instanceof AmbiguousClaudeStore) return { source: { state: "ambiguous" }, legacy: null };
+    return unreadable;
+  }
+}
+
+/**
+ * The source of a Claude process's store (ClaudeSource), kept for PROCESS_DIR_TTL_MS under the
+ * process's pid and argv: /proc on Linux, sysctl KERN_PROCARGS2 (same user only) on macOS, the
+ * store holding its PID record on Windows, where a process with no record yet is asked again on the
+ * next read.
+ */
+export async function processRead(pid: number, argv: readonly string[], home: string, platform: string, table: () => Promise<ProcessRow[]>): Promise<SourceRead> {
+  const key = `${pid}\0${argv.join("\0")}`;
+  const known = processDirs.get(key);
+  if (known && Date.now() - known.at < (missed(known.read) ? PROCESS_MISS_TTL_MS : PROCESS_DIR_TTL_MS)) return known.read;
+  const read = await readClaudeSource(pid, home, platform, table);
+  processDirs.delete(key);
+  // Claude writes its PID record as it starts: on Windows a miss is asked again on the next read,
+  // and two stores holding it are remembered no more than a miss
+  if (platform === "win32" && missed(read)) return read;
+  processDirs.set(key, { read, at: Date.now() });
+  if (processDirs.size > 256) processDirs.delete(processDirs.keys().next().value!);
+  return read;
+}
+
+export async function processClaudeConfigDir(
+  pid: number,
+  argv: readonly string[] = [],
+  home = userHome(),
+  platform: string = process.platform,
+  table: () => Promise<ProcessRow[]> = recentProcessTable,
+): Promise<string | null> {
+  const read = await processRead(pid, argv, home, platform, table);
+  if (read.source.state === "ambiguous") throw new AmbiguousClaudeStore(pid);
+  // A complete read without an override is proof of Claude's own default, not the server's.
+  if (read.source.state === "absent") {
+    const paneHome = normalize(read.home ?? home);
+    const store = join(paneHome, ".claude");
+    try {
+      if (await trustedClaudeHomeAncestors(paneHome) && await ownedClaudeDirectory(paneHome) && await ownedClaudeStore(store)) return store;
+    } catch { /* an unverified pane store falls back to the server's configured store */ }
+    return defaultClaudeConfigDir(home);
+  }
+  return read.legacy;
+}
+
+/** Only an absent path is a miss: an unreadable store is an error to report, not an empty one. */
+export function absent(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+export const ownUid = (uid: number | bigint): boolean => {
+  const own = process.getuid?.();
+  return own === undefined || (typeof uid === "bigint" ? BigInt(own) === uid : own === uid);
+};
+
+async function ownedClaudeDirectory(path: string): Promise<boolean> {
+  const info = await lstat(path);
+  return info.isDirectory() && ownUid(info.uid);
+}
+
+/** The store root may be the user's own link to their own directory, kept in dotfiles (#4866). */
+async function ownedClaudeStore(path: string): Promise<boolean> {
+  const info = await lstat(path);
+  if (!info.isSymbolicLink()) return info.isDirectory() && ownUid(info.uid);
+  return ownUid(info.uid) && await ownedClaudeDirectory(await realpath(path));
+}
+
+async function trustedClaudeHomeAncestors(home: string): Promise<boolean> {
+  const ancestors: string[] = [];
+  for (let dir = dirname(home); ; dir = dirname(dir)) {
+    ancestors.push(dir);
+    if (dir === dirname(dir)) break;
+  }
+  for (const dir of ancestors.reverse()) {
+    const info = await lstat(dir);
+    if (info.isSymbolicLink() && info.uid !== 0 && !ownUid(info.uid)) return false;
+  }
+  return true;
+}
+
+export async function ownedClaudeFile(path: string): Promise<boolean> {
+  // Inspect the implicit store and each directory beneath it without following links below the root.
+  const parents: string[] = [];
+  for (let parent = dirname(path); dirname(parent) !== parent; parent = dirname(parent)) {
+    parents.push(parent);
+    if (basename(parent) !== ".claude") continue;
+    for (const dir of parents.reverse()) if (!await (dir === parent ? ownedClaudeStore : ownedClaudeDirectory)(dir)) return false;
+    break;
+  }
+  const info = await lstat(path);
+  return info.isFile() && ownUid(info.uid);
+}
+
+/**
+ * macOS has no /proc: Claude records the process's start as `ps -o lstart` text in UTC, which a reused PID cannot repeat.
+ * It records the C locale's order ("Fri Oct  9"); an en_GB server's ps would print "Fri  9 Oct" and match no record.
+ */
+async function darwinProcessStart(pid: number): Promise<string | null> {
+  const child = Bun.spawn(["/bin/ps", "-o", "lstart=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore", env: { ...process.env, LC_ALL: "C", TZ: "UTC" } });
+  const timer = setTimeout(() => child.kill(), 3000);
+  try {
+    const text = (await new Response(child.stdout).text()).replace(/\s+/g, " ").trim();
+    await child.exited;
+    return text || null;
+  } finally { clearTimeout(timer); }
+}
+
+/** Windows: Claude records the start as FILETIME (100 ns since 1601), the process table in ms since 1970. */
+function fileTimeMs(text: string): number | null {
+  return /^\d+$/.test(text) ? Number(BigInt(text) / 10_000n - 11_644_473_600_000n) : null;
+}
+
+/**
+ * Claude's native PID record names the current session even without Herdr's hook.
+ * The process's exact start (ticks on Linux, `ps` lstart text on macOS, the process table's
+ * start to the millisecond on Windows) rejects leftovers after a PID is reused. Read again on
+ * every request: /clear and resume can change sessions in the same process. Other platforms and
+ * older records without procStart keep the hook-only path.
+ */
+export async function claudeProcessSession(
+  home: string,
+  pid: number,
+  configDir = join(home, ".claude"),
+  platform: string = process.platform,
+  table: () => Promise<ProcessRow[]> = recentProcessTable,
+  unreadable: "none" | "throw" = "none",
+): Promise<string | null> {
+  return (await claudeProcessRecord(home, pid, configDir, platform, table, unreadable))?.sessionId ?? null;
+}
+
+/**
+ * What a Claude process's PID record says of it (claudeProcessSession): its session, and what it waits on, where it
+ * says so. Claude Code 2.1.330 writes `status` (idle, busy or waiting) and, while waiting, `waitingFor`: `permission
+ * prompt` for an approval, `input needed` for a question, `dialog open` for any other dialog (its rewind list, `/model`,
+ * `/add-dir`'s confirmation), the same as `claude agents --json` reads from it (measured in an isolated config).
+ */
+export async function claudeProcessRecord(
+  home: string,
+  pid: number,
+  configDir = join(home, ".claude"),
+  platform: string = process.platform,
+  table: () => Promise<ProcessRow[]> = recentProcessTable,
+  unreadable: "none" | "throw" = "none",
+  kind: "interactive" | "bg" = "interactive",
+  capture?: RecordGuard,
+): Promise<{ sessionId: string; waitingFor: string | null; jobId: string | null } | null> {
+  if ((platform !== "linux" && platform !== "darwin" && platform !== "win32") || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  try {
+    const path = join(configDir, "sessions", `${pid}.json`);
+    let text: string | null;
+    try {
+      text = await readSmallFile(path, 16 * 1024, capture);
+    } catch (error) {
+      if (unreadable === "throw" && !absent(error)) throw new UnreadableClaudeRecord(path, { cause: error });
+      throw error;
+    }
+    if (text === null) return null;
+    const record: unknown = JSON.parse(text);
+    if (record === null || typeof record !== "object" ||
+      !("pid" in record) || record.pid !== pid ||
+      !("kind" in record) || record.kind !== kind ||
+      !("sessionId" in record) || typeof record.sessionId !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(record.sessionId) ||
+      !("procStart" in record) || typeof record.procStart !== "string") return null;
+    if (platform === "linux") {
+      if (!/^\d+$/.test(record.procStart)) return null;
+      const processStat = await readFile(`/proc/${pid}/stat`, "utf8");
+      const fields = processStat.slice(processStat.lastIndexOf(") ") + 2).split(" ");
+      if (fields[19] !== record.procStart) return null;
+    } else if (platform === "win32") {
+      const started = fileTimeMs(record.procStart);
+      if (started === null || (await table()).find((row) => row.pid === pid)?.started !== started) return null;
+    } else if (await darwinProcessStart(pid) !== record.procStart.replace(/\s+/g, " ").trim()) return null;
+    const waiting = "status" in record && record.status === "waiting" && "waitingFor" in record && typeof record.waitingFor === "string" ? record.waitingFor : null;
+    return { sessionId: record.sessionId, waitingFor: waiting, jobId: "jobId" in record && typeof record.jobId === "string" ? record.jobId : null };
+  } catch (error) {
+    if (error instanceof UnreadableClaudeRecord) throw error;
+    // A closed process, absent/older native store or a torn write gives no identity.
+    if (error instanceof SyntaxError || absent(error) ||
+      (error !== null && typeof error === "object" && "code" in error && ["EACCES", "EPERM", "ESRCH", "ELOOP", "ENXIO"].includes(String(error.code)))) return null;
+    throw error;
+  }
+}
+
+type RecordGuard = (unchanged: () => boolean) => void;
+
+/**
+ * A small file Claude Code keeps (a PID record, a job's state), or null when it is no regular file or
+ * holds more than `max` bytes. Non-blocking and no symlinks: a FIFO or a link in its place must not
+ * hang the read. The cap holds on the read itself, which a file growing after its stat cannot pass.
+ */
+export async function readSmallFile(path: string, max: number, capture?: RecordGuard): Promise<string | null> {
+  const unsafe = () => Object.assign(new Error("Unverified Claude record"), { code: "EACCES" });
+  if (!await ownedClaudeFile(path)) throw unsafe();
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const info = await file.stat({ bigint: true });
+    if (!info.isFile() || !ownUid(info.uid)) throw unsafe();
+    if (capture) capture(() => {
+      try {
+        const now = lstatSync(path, { bigint: true });
+        return now.dev === info.dev && now.ino === info.ino && now.size === info.size
+          && now.ctimeNs === info.ctimeNs && now.mtimeNs === info.mtimeNs;
+      } catch { return false; }
+    });
+    const bytes = Buffer.alloc(max + 1);
+    let length = 0;
+    // One read may return less than the file holds; only a read of nothing is its end.
+    for (;;) {
+      const { bytesRead } = await file.read(bytes, length, bytes.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+      if (length === bytes.length) return null;
+    }
+    return bytes.subarray(0, length).toString("utf8");
+  } finally { await file.close(); }
+}
+
+/** Text Claude takes for the start of an id, never for part of a name. */
+const JOB_ID_START = /^[a-f0-9]{1,8}$/;
+
+export const MAX_JOB_STATE_BYTES = 256 * 1024;
+
+function unreadableJobState(error: unknown): boolean {
+  return error instanceof SyntaxError || absent(error) ||
+    (error !== null && typeof error === "object" && "code" in error && ["EACCES", "EIO", "EPERM", "ELOOP", "ENXIO", "EISDIR", "EMFILE", "ENFILE"].includes(String(error.code)));
+}
+
+function nameRank(state: Record<string, unknown>, text: string): number {
+  const name = typeof state["name"] === "string" ? state["name"].toLowerCase() : "";
+  if (name === text) return 3;
+  if (name.includes(text)) return 2;
+  return [state["displayIntent"], state["intent"]].some((task) => typeof task === "string" && task.toLowerCase().includes(text)) ? 1 : 0;
+}
+
+/** A job over for good: done, failed or stopped and not active, unless it is done but wakes again (a routine, a self-wake, a cron, a /loop). */
+function jobOver(state: Record<string, unknown>): boolean {
+  const end = state["state"];
+  if ((end !== "done" && end !== "failed" && end !== "stopped") || state["tempo"] === "active") return false;
+  if (end !== "done") return true;
+  const inFlight = state["inFlight"];
+  const kinds = inFlight !== null && typeof inFlight === "object" ? (inFlight as { kinds?: unknown }).kinds : undefined;
+  const loop = (text: unknown) => typeof text === "string" && text.trim().toLowerCase().startsWith("/loop");
+  return !(state["routine"] !== undefined || state["selfWake"] === true || (Array.isArray(kinds) && kinds.includes("session_cron")) ||
+    loop(state["intent"]) || loop(state["initialPrompt"]));
+}
+
+type JobState = Record<string, unknown> | "invalid" | "unreadable" | "absent";
+
+async function readJobState(jobs: string, id: string): Promise<JobState> {
+  try {
+    const raw = await readSmallFile(join(jobs, id, "state.json"), MAX_JOB_STATE_BYTES);
+    if (raw === null) return "unreadable";
+    const state: unknown = JSON.parse(raw);
+    return state !== null && typeof state === "object" && !Array.isArray(state) ? state as Record<string, unknown> : "invalid";
+  } catch (error) {
+    if (absent(error)) return "absent";
+    if (unreadableJobState(error)) return "unreadable";
+    throw error;
+  }
+}
+
+const JOB_STATE_READS = 8;
+
+async function readJobStates(jobs: string, ids: readonly string[]): Promise<{ id: string; state: JobState }[]> {
+  const states: { id: string; state: JobState }[] = [];
+  for (let at = 0; at < ids.length; at += JOB_STATE_READS) {
+    states.push(...await Promise.all(ids.slice(at, at + JOB_STATE_READS).map(async (id) => ({ id, state: await readJobState(jobs, id) }))));
+  }
+  return states;
+}
+
+/**
+ * Whether Claude loads this state as a job, by its schema: the fields it requires are strings, and those
+ * this lookup reads have the types it requires when there. Claude rejects a state for other fields too:
+ * such a job, matching while the one a client opened matches too, keeps the pane on its terminal, and is
+ * taken only once that job is renamed away and the lookup runs afresh (#1876).
+ */
+function loadsAsJob(state: Record<string, unknown>): boolean {
+  const optional = (value: unknown, type: string) => value === undefined || typeof value === type;
+  const inFlight = state["inFlight"];
+  if (inFlight !== undefined) {
+    if (inFlight === null || typeof inFlight !== "object") return false;
+    const { tasks, queued, kinds } = inFlight as { tasks?: unknown; queued?: unknown; kinds?: unknown };
+    if (typeof tasks !== "number" || typeof queued !== "number" || !Array.isArray(kinds) || !kinds.every((kind) => typeof kind === "string")) return false;
+  }
+  return ["state", "detail", "template", "intent", "sessionId", "cwd", "createdAt", "updatedAt"].every((field) => typeof state[field] === "string") &&
+    ["name", "displayIntent", "initialPrompt", "routine"].every((field) => optional(state[field], "string"));
+}
+
+function madeAfter(state: JobState, started: number): boolean {
+  return typeof state === "object" && typeof state["createdAt"] === "string" && Date.parse(state["createdAt"]) > started;
+}
+
+/**
+ * The job a `claude attach` argument opens, found as Claude finds it: the one job whose id starts with
+ * it; else, when it may be a name and is not the start of an id, the one job whose name holds it, any
+ * other job whose task text holds it counting against that unless that job is over. Claude found it as
+ * the client started, at `started` or before: a job made since is left out. Null where Claude would
+ * find none or several, and when a job's state cannot be read to tell. Found after the client started
+ * (the server came later), it may still be wrong once the job the client opened was renamed away while
+ * an older one matches: renamed to match, or one Claude does not load (loadsAsJob, #1876).
+ */
+async function findAttachedJob(configDir: string, { ref, byName }: ClaudeAttach, started: number): Promise<string | null> {
+  const jobs = join(configDir, "jobs");
+  let entries: Dirent[];
+  try { entries = await readdir(jobs, { withFileTypes: true }); } catch (error) { if (unreadableJobState(error)) return null; throw error; }
+  const prefixed = entries.filter((entry) => JOB_ID.test(entry.name) && entry.name.startsWith(ref)).map((entry) => entry.name);
+  if (prefixed.length > 0) {
+    const older = (await readJobStates(jobs, prefixed)).filter((job) => !madeAfter(job.state, started));
+    return older.length === 1 ? older[0]!.id : null;
+  }
+  const text = ref.trim().toLowerCase();
+  if (!byName || text === "" || JOB_ID_START.test(text)) return null;
+  const states = await readJobStates(jobs, entries.filter((entry) => entry.isDirectory() && JOB_ID.test(entry.name)).map((entry) => entry.name));
+  if (states.some((job) => job.state === "unreadable")) return null;
+  const matches = states.flatMap(({ id, state }) => typeof state === "object" && loadsAsJob(state) && !madeAfter(state, started)
+    ? [{ id, rank: nameRank(state, text), over: jobOver(state) }] : []).filter((job) => job.rank > 0);
+  const open = matches.filter((job) => job.rank !== 1 || !job.over);
+  return open.length === 1 && open[0]!.rank >= 2 ? open[0]!.id : null;
+}
+
+/**
+ * The job each attach client found, by store, pid and argument, and when that process started. Claude
+ * finds it once, as the client starts, so a job renamed or made later never moves the pane to another,
+ * and another process given the same pid finds its own. A client is forgotten only once it is gone, and
+ * one this cannot remember keeps its terminal. A miss is looked up again after a while.
+ */
+export const attachedJobs = new Map<string, { pid: number; started: number; job: string | null; at: number }>();
+const MAX_ATTACHED_JOBS = 256;
+/** Two reads of one process's start: Linux's differ by a tick or two; macOS's are the kernel's own, kept to the margin they had when `ps` counted whole seconds. */
+const SAME_START_MS = 2000;
+const ATTACH_MISS_MS = 10_000;
+
+export async function claudeAttachedJob(
+  configDir: string,
+  pid: number,
+  attach: ClaudeAttach,
+  startedBefore: (pid: number) => Promise<number | null> = processStartUpperBoundAsync,
+  alive: (pid: number) => boolean = processAlive,
+): Promise<string | null> {
+  if (JOB_ID.test(attach.ref)) return attach.ref;
+  const started = await startedBefore(pid);
+  if (started === null) return null;
+  const key = `${configDir}\0${pid}\0${attach.byName}\0${attach.ref}`;
+  const known = attachedJobs.get(key);
+  if (known !== undefined && Math.abs(known.started - started) <= SAME_START_MS &&
+    (known.job !== null || Date.now() - known.at < ATTACH_MISS_MS)) return known.job;
+  if (known === undefined && attachedJobs.size >= MAX_ATTACHED_JOBS) {
+    // a client is gone once no signal reaches its pid, or its pid starts another process (a signal
+    // cannot tell a reused pid); a start that cannot be read now tells neither, and keeps it
+    for (const [other, entry] of [...attachedJobs]) {
+      let gone = !alive(entry.pid);
+      if (!gone) {
+        const now = await startedBefore(entry.pid);
+        gone = now !== null && Math.abs(now - entry.started) > SAME_START_MS;
+      }
+      if (gone && attachedJobs.get(other) === entry) attachedJobs.delete(other);
+    }
+    if (attachedJobs.size >= MAX_ATTACHED_JOBS) return null;
+  }
+  const job = await findAttachedJob(configDir, attach, started);
+  attachedJobs.set(key, { pid, started, job, at: Date.now() });
+  return job;
+}
+
+/**
+ * Claude Code keeps a job's state in `<config dir>/jobs/<job>/state.json`: `resumeSessionId`, which
+ * /clear and a respawn move on, else the `sessionId` it started with.
+ */
+export async function claudeJobSession(configDir: string, job: string, capture?: RecordGuard): Promise<string | null> {
+  try {
+    const text = await readSmallFile(join(configDir, "jobs", job, "state.json"), MAX_JOB_STATE_BYTES, capture);
+    if (text === null) return null;
+    const state: unknown = JSON.parse(text);
+    if (state === null || typeof state !== "object") return null;
+    const { resumeSessionId, sessionId } = state as { resumeSessionId?: unknown; sessionId?: unknown };
+    const session = resumeSessionId ?? sessionId;
+    return typeof session === "string" && SESSION_ID.test(session) ? session : null;
+  } catch (error) {
+    if (unreadableJobState(error)) return null;
+    throw error;
+  }
+}
+
+/**
+ * Whether a process runs in a background session's environment (CLAUDE_CODE_SESSION_KIND=bg), where
+ * Claude reads no subcommand behind root options and runs an interactive Claude; null when its
+ * environment cannot be read (Windows, a process gone or not ours) or names the kind twice.
+ */
+async function inBackgroundSession(pid: number, platform: string): Promise<boolean | null> {
+  let environ: string | null = null;
+  try {
+    if (platform === "linux") environ = await readFile(`/proc/${pid}/environ`, "utf8");
+    else if (platform === "darwin") environ = darwinProcess.environment(pid);
+  } catch { /* gone, or not ours to read */ }
+  const entries = environ?.split("\0").filter((entry) => entry !== "") ?? [];
+  // an environment read empty is a process gone or not ours to read, not one without the variable
+  if (entries.length === 0) return null;
+  const kinds = entries.filter((entry) => entry.startsWith("CLAUDE_CODE_SESSION_KIND="));
+  return kinds.length > 1 ? null : kinds[0] === "CLAUDE_CODE_SESSION_KIND=bg";
+}
+
+export async function claudeAttachSession(
+  configDir: string, pid: number, argv: readonly string[] | null | undefined, platform: string = process.platform,
+): Promise<{ session: string | null } | null> {
+  const attach = await attachClientJob(configDir, pid, argv, platform);
+  return attach === null ? null : { session: attach.job === null ? null : await claudeJobSession(configDir, attach.job) };
+}
+
+/** The job a `claude attach` client opened (claudeAttachedJob), null when none can be told; null for any other Claude. */
+export async function attachClientJob(
+  configDir: string, pid: number, argv: readonly string[] | null | undefined, platform: string = process.platform,
+): Promise<{ job: string | null } | null> {
+  const attach = claudeAttachArgs(argv);
+  if (attach === null) return null;
+  if (attach.behindOptions) {
+    const background = await inBackgroundSession(pid, platform);
+    if (background === true) return null;
+    // maybe an attach client: neither its job nor a session an earlier Claude in the pane reported
+    if (background === null) return { job: null };
+  }
+  return { job: await claudeAttachedJob(configDir, pid, attach) };
+}
+
+/**
+ * The session a pane's one Claude process names in its own PID record, which Claude rewrites when
+ * /clear or /resume switches it to another session in the same process, or, for a `claude attach`
+ * client, the session of the job it opened (claudeAttachSession); null when the pane has no single
+ * Claude process or neither can be trusted (claudeProcessSession).
+ */
+export async function claudeForegroundSession(
+  processes: readonly { pid: number; name?: string | null; argv0?: string | null; argv?: readonly string[] | null }[],
+  home = userHome(),
+  capture?: RecordGuard,
+): Promise<string | null> {
+  const claude = processes.filter((entry) => isClaudeProcess({ name: entry.name ?? undefined, argv0: entry.argv0 ?? undefined, argv: entry.argv ?? undefined }));
+  if (claude.length !== 1) return null;
+  const only = claude[0]!;
+  try {
+    const dir = await processClaudeConfigDir(only.pid, only.argv ?? [only.argv0 ?? only.name ?? ""], home) || defaultClaudeConfigDir(home);
+    // a `claude attach` client keeps no PID record: its job's state names the session it shows (#1876)
+    const attach = await attachClientJob(dir, only.pid, only.argv);
+    if (attach !== null) return attach.job === null ? null : await claudeJobSession(dir, attach.job, capture);
+    return (await claudeProcessRecord(home, only.pid, dir, process.platform, recentProcessTable, "none", "interactive", capture))?.sessionId ?? null;
+  } catch {
+    // two stores claim the process, or one cannot be read: no session to pin
+    return null;
+  }
+}

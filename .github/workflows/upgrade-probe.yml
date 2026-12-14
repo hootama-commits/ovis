@@ -1,0 +1,41 @@
+name: Upgrade probe
+# Installs the oldest release whose compiled server updates itself and lets its own updater and launcher switch it to
+# the server built from this commit (scripts/upgrade-probe.ts), for a pull request that changes the updater, the
+# installer it calls or the release files they check. Release validation runs the same probe (release-validate.yml).
+# Not a required check.
+on:
+  pull_request:
+    paths:
+      - 'apps/host/services/updates/**'
+      - 'apps/host/launch-plan.ts'
+      - 'apps/host/platform/launcher-channel.ts'
+      - 'crates/ovis-launcher/**'
+      - 'scripts/build-server.ts'
+      - 'scripts/release-assets.ts'
+      - 'scripts/server-artifact.ts'
+      - 'scripts/server-install.ts'
+      - 'scripts/server-manifest.ts'
+      - 'scripts/server-release-files.ts'
+      - 'scripts/upgrade-probe.ts'
+      - '.github/workflows/upgrade-probe.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: upgrade-probe-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  probe:
+    name: Upgrade from the oldest supported release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-ci
+        with:
+          cache: none
+      - run: bun install --frozen-lockfile
+      - name: Upgrade the oldest supported release to this commit
+        run: bun scripts/upgrade-probe.ts

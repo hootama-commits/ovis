@@ -1,5 +1,7 @@
 node_modules/
 dist/
+# what `bun run typecheck` builds and remembers (scripts/typecheck.ts)
+.tsbuild/
 # the hosted shell, `bun run build:shell` (scripts/shell-build.ts)
 dist-shell/
 *.log
@@ -25,21 +27,18 @@ docs/screenshots/*.mp4
 # the website, assembled by scripts/build-site.ts
 _site/
 
-# film footage and renders, made by scripts/film/
-_film/
-
 # one-off screenshot and probe scripts kept inside the repo so imports resolve
 scripts/*.tmp.ts
 
-# the iOS app's bundled pages and demo, assembled by app/scripts/build-web.ts
-app/www/
-# the hosted origin it hands the native builds (app/scripts/hosted-origin.ts)
-app/android/app/hosted-origin.properties
-app/ios/hosted-origin.generated.xcconfig
-# the hosted shell the phone apps carry (app/scripts/bundled-shell.ts)
-app/bundled-shell/
+# the iOS app's bundled pages and demo, assembled by apps/mobile/scripts/build-web.ts
+apps/mobile/www/
+# the hosted origin it hands the native builds (apps/mobile/scripts/hosted-origin.ts)
+apps/mobile/android/app/hosted-origin.properties
+apps/mobile/ios/hosted-origin.generated.xcconfig
+# the hosted shell the phone apps carry (apps/mobile/scripts/bundled-shell.ts)
+apps/mobile/bundled-shell/
 
-# Play upload keys and their passwords (app/store/android.md), wherever they are put: never committed
+# Play upload keys and their passwords (apps/mobile/store/android.md), wherever they are put: never committed
 *.jks
 *.keystore
 upload.properties

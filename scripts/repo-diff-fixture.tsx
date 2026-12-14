@@ -1,15 +1,16 @@
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
-import "../src/fonts/fonts.css";
-import "../src/styles.css";
-import { FilesDialog } from "../src/components/FilesDialog.tsx";
-import { FileViewer } from "../src/components/FileViewer.tsx";
-import { RepoDiffViewer } from "../src/components/RepoDiffViewer.tsx";
-import { MachineContext } from "../src/lib/machineContext.tsx";
-import { SettingsProvider, useSettings, type Settings } from "../src/lib/settings.ts";
-import { useFileViewer } from "../src/lib/useFileViewer.ts";
-import { useRepoDiffViewer } from "../src/lib/useRepoDiffViewer.ts";
-import type { RepoDiffTarget } from "../src/lib/repoDiff.ts";
+import "../apps/web/src/fonts/fonts.css";
+import "../apps/web/src/styles.css";
+import { FilesDialog } from "../apps/web/src/components/FilesDialog.tsx";
+import { FileViewer } from "../apps/web/src/components/FileViewer.tsx";
+import { RepoDiffViewer } from "../apps/web/src/components/RepoDiffViewer.tsx";
+import { MachineContext } from "../apps/web/src/lib/machineContext.tsx";
+import { SettingsProvider, useSettings } from "../apps/web/src/lib/settings.ts";
+import type { Settings } from "../apps/web/src/lib/settings-model.ts";
+import { useFileViewer } from "../apps/web/src/lib/useFileViewer.ts";
+import { useRepoDiffViewer } from "../apps/web/src/lib/useRepoDiffViewer.ts";
+import type { RepoDiffTarget } from "../apps/web/src/lib/repoDiff.ts";
 
 interface Files { machine: string; paneId: string; directory: string }
 declare global { interface Window { repoDiffQA: { openFiles: (machine: string, paneId: string, directory: string) => void; closeFiles: () => void; settings: (patch: Partial<Settings>) => void; openDiff: (target: RepoDiffTarget) => void } } }

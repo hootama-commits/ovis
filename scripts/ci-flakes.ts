@@ -154,20 +154,38 @@ async function flaggedFlaky(repo: string, job: Job): Promise<boolean | "unread">
 interface Annotation { readonly title: string | null }
 const isFlakyWarning = (annotation: Annotation): boolean => annotation.title?.startsWith("Flaky browser script") === true;
 
-/** GraphQL's answer to SUITE_QUERY: one entry per check suite asked for, each check run (a job of any attempt) with its first annotations. */
-export interface SuiteAnswer {
-  readonly data: { readonly nodes: readonly ({ readonly checkRuns?: { readonly nodes: readonly { readonly databaseId: number; readonly annotations: { readonly totalCount: number; readonly nodes: readonly Annotation[] } }[] } } | null)[] };
+interface CheckRunAnswer { readonly databaseId: number; readonly annotations: { readonly totalCount: number; readonly nodes: readonly Annotation[] } }
+
+/** GraphQL's answer to suitePageQuery: by alias `s<i>`, one page of the i-th check suite's check runs (jobs of any attempt) with their first annotations. */
+interface SuitePagesAnswer {
+  readonly data: Readonly<Record<string, { readonly checkRuns?: { readonly pageInfo?: { readonly hasNextPage: boolean; readonly endCursor?: string | null } | null; readonly nodes: readonly CheckRunAnswer[] } } | null>>;
 }
-// checkType ALL: without it a suite lists only its latest attempt's check runs, and the scan reads every attempt
-const SUITE_QUERY = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on CheckSuite { checkRuns(first: 100, filterBy: {checkType: ALL}) { nodes { databaseId annotations(first: 15) { totalCount nodes { title } } } } } } }";
 
 /**
- * Whether each check run in the answer carries the flaky warning, by job id (a check run's id is its job's). A run with
- * more annotations than the answer holds, none of them the warning, is left out: its annotations are read through REST.
+ * GitHub refuses a query whose nested connections ask for too many nodes ("Resource limits for this query exceeded"):
+ * 20 suites x 100 check runs x 15 annotations did on run 48888165593. A query asks for at most SUITES_PER_QUERY x
+ * RUNS_PER_PAGE x (1 + ANNOTATIONS_PER_RUN) = 1,600 nodes however many runs and jobs a day has, and pages on by cursor.
  */
-export function flaggedJobs(answer: SuiteAnswer): Map<number, boolean> {
+const SUITES_PER_QUERY = 4;
+const RUNS_PER_PAGE = 25;
+const ANNOTATIONS_PER_RUN = 15;
+
+// checkType ALL: without it a suite lists only its latest attempt's check runs, and the scan reads every attempt
+const suitePageQuery = (suites: number): string => {
+  const indexes = Array.from({ length: suites }, (_, index) => index);
+  const variables = indexes.map((index) => `$id${index}: ID!, $after${index}: String`).join(", ");
+  const fields = indexes.map((index) =>
+    `s${index}: node(id: $id${index}) { ... on CheckSuite { checkRuns(first: ${RUNS_PER_PAGE}, after: $after${index}, filterBy: {checkType: ALL}) { pageInfo { hasNextPage endCursor } nodes { databaseId annotations(first: ${ANNOTATIONS_PER_RUN}) { totalCount nodes { title } } } } } }`);
+  return `query(${variables}) { ${fields.join(" ")} }`;
+};
+
+/**
+ * Whether each check run carries the flaky warning, by job id (a check run's id is its job's). A run with more
+ * annotations than the answer holds, none of them the warning, is left out: its annotations are read through REST.
+ */
+function flaggedJobs(runs: readonly CheckRunAnswer[]): Map<number, boolean> {
   const flagged = new Map<number, boolean>();
-  for (const run of answer.data.nodes.flatMap((suite) => suite?.checkRuns?.nodes ?? [])) {
+  for (const run of runs) {
     const flaky = run.annotations.nodes.some(isFlakyWarning);
     if (flaky || run.annotations.totalCount <= run.annotations.nodes.length) flagged.set(run.databaseId, flaky);
   }
@@ -175,22 +193,31 @@ export function flaggedJobs(answer: SuiteAnswer): Map<number, boolean> {
 }
 
 /**
- * The flaky warnings of these runs' jobs, 20 check suites a GraphQL query: one REST request per passed job would spend
- * most of the Actions token's 1,000 REST requests an hour on a day's scan. A job missing from the map (a suite past 100
- * check runs, or a query a server error or GraphQL's rate limit kept from us) has its annotations read through REST as
- * before.
+ * The flaky warnings of the jobs of these check suites, read a page of several suites at a time through GraphQL: one
+ * REST request per passed job would spend most of the Actions token's 1,000 REST requests an hour on a day's scan. A
+ * job missing from the map (one whose page a server error or GraphQL's rate limit kept from us, or past a page that
+ * gave no new cursor to go on from) has its annotations read through REST as before.
  */
-async function flaggedBySuite(runs: readonly Run[]): Promise<Map<number, boolean>> {
+export async function flaggedBySuite(suites: readonly string[], api: typeof gh = gh): Promise<Map<number, boolean>> {
   const flagged = new Map<number, boolean>();
-  for (let start = 0; start < runs.length; start += 20) {
-    const ids = runs.slice(start, start + 20).flatMap((run) => ["-f", `ids[]=${run.check_suite_node_id}`]);
+  const pages: { readonly suite: string; readonly after: string | null; readonly seen: ReadonlySet<string> }[] = suites.map((suite) => ({ suite, after: null, seen: new Set() }));
+  while (pages.length > 0) {
+    const batch = pages.splice(0, SUITES_PER_QUERY);
+    const variables = batch.flatMap(({ suite, after }, index) => ["-f", `id${index}=${suite}`, ...(after === null ? [] : ["-f", `after${index}=${after}`])]);
     let text: string;
-    try { text = await gh(["api", "graphql", "-f", `query=${SUITE_QUERY}`, ...ids]); }
+    try { text = await api(["api", "graphql", "-f", `query=${suitePageQuery(batch.length)}`, ...variables]); }
     catch (error) {
       if (error instanceof GhError && /HTTP 5\d\d\b|rate limit/i.test(error.message)) continue;
       throw error;
     }
-    for (const [job, flaky] of flaggedJobs(JSON.parse(text))) flagged.set(job, flaky);
+    const answer: SuitePagesAnswer = JSON.parse(text);
+    batch.forEach(({ suite, seen }, index) => {
+      const runs = answer.data[`s${index}`]?.checkRuns;
+      if (runs === undefined) return;
+      for (const [job, flaky] of flaggedJobs(runs.nodes)) flagged.set(job, flaky);
+      const next = runs.pageInfo?.hasNextPage === true ? runs.pageInfo.endCursor : null;
+      if (typeof next === "string" && !seen.has(next)) pages.push({ suite, after: next, seen: new Set([...seen, next]) });
+    });
   }
   return flagged;
 }
@@ -256,7 +283,7 @@ export async function scan(hours: number, repoName?: string): Promise<Scan> {
     return jobs;
   });
   const passed = groups.flat().filter(({ job }) => job.conclusion === "success");
-  const suites = await flaggedBySuite([...new Set(passed.map(({ run }) => run))]);
+  const suites = await flaggedBySuite([...new Set(passed.map(({ run }) => run.check_suite_node_id))]);
   let allowEscapes = true;
   const overloaded: OverloadedJob[] = [];
   const observations = await pooled(groups.flat(), async ({ run, job }) => {

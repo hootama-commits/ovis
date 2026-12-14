@@ -18,7 +18,7 @@ ovis tui                    # the herdr-core session Ovis is set up for
 ovis tui --session work     # another herdr-core session
 ```
 
-In a checkout, run `bun scripts/plugin.ts tui`. `ovis tui --help` prints the usage and
+In a checkout, run `bun apps/cli/plugin.ts tui`. `ovis tui --help` prints the usage and
 `ovis tui -V` the version.
 
 Plain `ovis` opens the same screen (`ovis --session work` too) when you type it at a terminal on a
@@ -38,9 +38,6 @@ removed, or can't be entered), the workspace opens in herdr-core's own folder as
 naming the folder. Two screens that start together on an empty core open one between them: the
 other waits, and opens it itself within 15 seconds if the first one left or died before it was
 done.
-
-`OVIS_TUI_BIN`, which pointed at the separate program the first version needed, isn't used any
-more. `ovis tui` says so once when it finds it set.
 
 ### When herdr-core isn't running
 
@@ -71,26 +68,7 @@ arrows, page up and down) and `/` filters it by command or key. Above its sectio
 again.
 
 Outside the pane's own typing, a bar over the panes' last row shows the mode you're in (prefix,
-navigate, resize, copy) and a few of its keys; while you type into a pane there is no such bar. The
-defaults:
-
-| Keys | What they do |
-| --- | --- |
-| `prefix+?` | help |
-| `prefix+enter` | the menu (on a narrow window, the switcher) |
-| `prefix+q` | detach (leave the screen) |
-| `prefix+g` | Go to: every terminal under its workspace; `/` searches |
-| `prefix+o` | jump to the agent that needs you most |
-| `prefix+w`, `prefix+r`, `prefix+[` | navigate, resize and copy mode |
-| `prefix+c`, `prefix+n`, `prefix+p`, `prefix+1..9` | new tab, next and previous tab, tab 1 to 9 |
-| `prefix+v`, `prefix+minus` | split the pane (`\|` and `-`) |
-| `prefix+h`, `j`, `k`, `l` | focus the pane to the left, below, above, right |
-| `prefix+tab`, `prefix+shift+tab` | next and previous pane |
-| `prefix+z`, `prefix+x` | zoom the pane, close the pane |
-| `prefix+shift+n`, `prefix+shift+d` | new workspace, close workspace (it asks first) |
-| `prefix+shift+w`, `prefix+shift+t`, `prefix+shift+p` | rename the workspace, tab or pane |
-| `prefix+b` | hide or show the sidebar |
-| `ctrl+alt+g` | lock and unlock |
+navigate, resize, copy) and a few of its keys; while you type into a pane there is no such bar.
 
 Escape and `ctrl+[` after the prefix always cancel it. A binding of your config on them after the
 prefix is dropped, with a note in the help.
@@ -129,7 +107,7 @@ the mode bar.
 ### The menu
 
 `prefix+enter`, or a click or tap on **menu** at the foot of the sidebar's workspaces, opens herdr's
-small menu above it: **settings** (not built yet), **help**, **reload config** and **detach**. The
+small menu above it: **settings** (shows a `not_built` notice), **help**, **reload config** and **detach**. The
 arrows and Enter, or a click, choose; Escape closes it.
 
 ### Agents
@@ -217,7 +195,7 @@ opening, right after you switch to it, are refused with a notice rather than kep
 - Leaving the screen never ends a program. Closing a workspace asks first.
 - It starts no program of its own: no clipboard helper, no browser for links, no editor.
 - It never talks to the Ovis server, and gets none of the server's settings: every `OVIS_*` name
-  your shell exports (and `HERDR_WEB_*`, their old names) is left out of its environment, except
+  your shell exports is left out of its environment, except
   the ones the screen reads itself, such as `OVIS_TUI_STATE_DIR`.
 - It refuses to run inside one of its own panes, where it would draw itself into itself.
 - If it crashes it gives your terminal back first, then writes a record holding codes only, never
@@ -244,8 +222,7 @@ running in herdr-core. Run it again and it opens where you were.
 - Windows: `ovis tui` there prints one line and exits.
 - Question cards, the readable last turn, pins, automatic tab names and the BG state: those come
   from the Ovis server. Answer an agent's question in its pane, as in herdr.
-- Floating popups, a settings screen, edit scrollback and
-  clear pane.
+- Floating popups.
 - Terminals of other PCs: it shows this PC's herdr-core only.
 - Images: it doesn't draw Kitty graphics or sixel.
 - Translations: it's in English.
@@ -254,6 +231,3 @@ running in herdr-core. Run it again and it opens where you were.
 - A branch's ahead and behind counts in the sidebar: they need git itself, and the screen starts no
   program.
 - An import from herdr: use **Move everything to herdr-core** in the web UI.
-
-[docs/tui/parity.md](tui/parity.md) lists every difference from the browser and from herdr, with
-its reason and what was measured.

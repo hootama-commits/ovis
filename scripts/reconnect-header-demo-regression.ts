@@ -7,7 +7,7 @@ import { join } from "node:path";
 import type { Page } from "playwright-core";
 import { withDemoBrowser } from "./demo-browser.ts";
 import { appFaces } from "./app-faces.ts";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 
 type LineFacts = { header: number; text: string; whole: boolean; onRow: boolean; inHeader: boolean; inView: boolean; title: boolean; still: boolean };
 declare global { interface Window { herdrDemoLoseConnection(): void; herdrDemoRestoreConnection(): void; lineFacts(): LineFacts } }

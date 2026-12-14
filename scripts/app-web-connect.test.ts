@@ -3,8 +3,8 @@ import { existsSync } from "node:fs";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { chromePath } from "./chrome-path.ts";
 
-/** The phone app's own page (app/web), served as the app serves it. */
-const WEB = new URL("../app/web/", import.meta.url);
+/** The phone app's own page (apps/mobile/web), served as the app serves it. */
+const WEB = new URL("../apps/mobile/web/", import.meta.url);
 // skipped, not failed, on a machine with no browser to drive (the browser lane always has one)
 const noBrowser = !existsSync(chromePath());
 // a page's own waits are 5 s each, and a test may wait twice

@@ -1,4 +1,0 @@
-{
-  "sha256": "8c0c1cd73181f658e4861df74615f1657ee5a20530eadc9299acd0d058bc1bf5",
-  "about": "sha256 of telemetry/worker.ts + shared/telemetry.ts as last deployed; written by bun scripts/release-guards.ts --worker-deployed after bunx wrangler deploy"
-}

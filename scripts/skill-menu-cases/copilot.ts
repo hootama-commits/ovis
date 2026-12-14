@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { SlashCommand } from "../../shared/protocol.ts";
+import type { SlashCommand } from "../../packages/protocol/protocol.ts";
 import { agentBuiltins, type CaseRun } from "../skill-menu-case.ts";
 
 export const agent = "copilot";
@@ -21,18 +21,9 @@ export const expect = async ({ page, width, scheme, box, menu, scenario, clear, 
     const listed = commands.filter((row) => row.visibility !== "agent-hidden" && !row.chatPaletteHidden).map(({ name }) => name).sort();
     assert.deepEqual((await rowNames()).sort(), listed);
     assert.ok(!listed.includes("rewind"));
-    assert.deepEqual(await menu.locator(".menu-heading").allTextContents(), ["Built in", "Your skills", "Project skills", "Terminal commands"]);
+    assert.deepEqual(await menu.locator(".menu-heading").allTextContents(), ["Built in", "Your skills", "Project skills"]);
     await menuFits("copilot menu");
     await rowsBrief("copilot menu");
-    await capture();
-  });
-  await scenario(`copilot picker command is a terminal command (${tag})`, `terminal-${tag}.png`, async (capture) => {
-    await clear();
-    await box.fill("/mod");
-    const model = menu.locator(".menu-item").filter({ hasText: "/model" });
-    await model.waitFor();
-    assert.deepEqual(await model.locator(".composer-menu-badge").allTextContents(), ["Terminal"]);
-    assert.equal(await menu.locator(".menu-item").filter({ hasText: "/fleet" }).locator(".composer-menu-badge").count(), 0);
     await capture();
   });
   await scenario(`copilot filtering and insertion (${tag})`, `insert-${tag}.png`, async (capture) => {

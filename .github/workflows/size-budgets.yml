@@ -1,0 +1,43 @@
+name: Size budgets
+# A pull request that can change the web app's bundle builds apps/web and holds its initial module JS (the entry chunk
+# and every chunk it imports statically, from Vite's manifest; lazy chunks and the small classic theme boot script are
+# not counted) to scripts/size-budgets.json. Not a required check. app.asar's budget runs in desktop-check.yml, which
+# builds the desktop app. Every file the page's modules import must match a path below (scripts/size-budgets.test.ts).
+on:
+  pull_request:
+    paths:
+      - 'apps/web/**'
+      - 'packages/**'
+      # vite.config.ts builds with plugins from scripts/, and the check and its budgets live there
+      - 'scripts/**'
+      - 'package.json'
+      - 'bun.lock'
+      - 'bunfig.toml'
+      # patched dependencies the bundle carries
+      - 'patches/**'
+      - 'apps/mobile/patches/**'
+      - '.github/workflows/size-budgets.yml'
+permissions:
+  contents: read
+concurrency:
+  group: size-budgets-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  web:
+    name: Web initial JS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - name: Install the packages
+        run: bun install --frozen-lockfile
+      - name: Build the web app with its manifest
+        run: bun --bun vite build apps/web --manifest
+      - name: Hold the initial JS to its budget
+        run: bun scripts/size-budgets.ts web dist

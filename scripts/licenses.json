@@ -1,0 +1,38 @@
+{
+  "allow": ["MIT", "MIT-0", "ISC", "BSD-2-Clause", "BSD-3-Clause", "0BSD", "Apache-2.0", "CC0-1.0", "Unlicense", "Zlib", "BlueOak-1.0.0", "Python-2.0", "WTFPL"],
+  "declared": [
+    {
+      "name": "khroma",
+      "version": "2.1.0",
+      "license": "MIT",
+      "evidence": "its package.json names no licence; node_modules/khroma/license in the installed 2.1.0 package is the MIT text, Copyright (c) 2019-present Fabio Spampinato, Andrew Maney"
+    }
+  ],
+  "exceptions": [
+    {
+      "name": "elkjs",
+      "version": "0.12.2",
+      "license": "EPL-2.0 OR GPL-3.0-or-later",
+      "upstream": "https://github.com/kieler/elkjs",
+      "reason": "Mermaid's layout engine, shipped unmodified in dist/; offered as EPL-2.0 OR GPL-3.0-or-later; Ovis elects EPL-2.0 (lead decision 2026-12-11) and ships it unmodified (the LICENSE.md it ships is EPL-2.0); EPL-2.0 is file-level weak copyleft and its source is public on npm",
+      "recheck": "the new version's licence, that Ovis still ships it unmodified, and whether Mermaid's elk layout is used at all (W2: drop elkjs if not)"
+    },
+    {
+      "name": "web-push",
+      "version": "3.6.7",
+      "license": "MPL-2.0",
+      "upstream": "https://github.com/web-push-libs/web-push",
+      "reason": "sends Web Push from the server, shipped unmodified; MPL-2.0 is file-level weak copyleft and its source is public on npm",
+      "recheck": "the new version's licence and that Ovis still ships it unmodified"
+    },
+    {
+      "name": "lightningcss",
+      "platforms": "lightningcss-",
+      "version": "1.33.0",
+      "license": "MPL-2.0",
+      "upstream": "https://github.com/parcel-bundler/lightningcss",
+      "reason": "Vite's CSS tool at build time only, used unmodified; none of it ships; MPL-2.0 is file-level weak copyleft",
+      "recheck": "the new version's licence, that it is still build-time only and unmodified"
+    }
+  ]
+}

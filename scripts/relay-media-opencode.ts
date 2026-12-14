@@ -1,6 +1,6 @@
 import { chmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { paneSendText, sessionSnapshot, subscribeEvents } from "../server/herdr/client.ts";
+import { paneSendText, sessionSnapshot, subscribeEvents } from "../apps/host/herdr/client.ts";
 
 export async function startRelayMediaOpenCode(pane: string, dir: string): Promise<void> {
   const standIn = join(dir, "opencode");

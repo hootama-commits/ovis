@@ -1,0 +1,51 @@
+name: Image text
+# Reads the text in the images a pull request adds or changes (OCR with tesseract, scripts/image-text-scan.ts) and fails
+# on a home path, a tailnet host or a shell prompt's user@host. Advisory: no ruleset requires it. Only files in the
+# repository are read, never a picture attached to the pull request's text.
+# The paths spell each extension in any case, as the scanner reads it (scripts/image-text-scan.test.ts).
+# [Jj][Pp]*[Gg] takes jpg and jpeg in one entry: a .jpeg-only entry would match no tracked file
+# (scripts/workflow-test-paths.test.ts).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '**/*.[Pp][Nn][Gg]'
+      - '**/*.[Jj][Pp]*[Gg]'
+      - '**/*.[Ww][Ee][Bb][Pp]'
+      - '**/*.[Gg][Ii][Ff]'
+      - scripts/image-text-scan.ts
+      - scripts/image-text-scan.test.ts
+      - .github/workflows/image-text.yml
+permissions:
+  contents: read
+concurrency:
+  group: image-text-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  scan:
+    name: Image text
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # the whole history, for the merge base the scan diffs against
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-ci
+        with:
+          cache: restore
+      - name: Install tesseract
+        run: |
+          bash scripts/ci-drop-microsoft-apt.sh
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends tesseract-ocr tesseract-ocr-eng
+      - run: bun install --frozen-lockfile
+      # with OVIS_REQUIRE_OCR the OCR tests fail rather than skip when tesseract is missing
+      - name: Scan tests
+        env:
+          OVIS_REQUIRE_OCR: '1'
+        run: bun test ./scripts/image-text-scan.test.ts
+      - name: Read the images this pull request adds or changes
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: bun scripts/image-text-scan.ts --base "origin/$BASE_REF"

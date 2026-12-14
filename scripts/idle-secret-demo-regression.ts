@@ -7,7 +7,7 @@
  * demo's fixture transport: no herdr, no user state, loopback only.
  */
 import assert from "node:assert/strict";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { withDemoBrowser } from "./demo-browser.ts";
 import { shownRows } from "./shown-rows.ts";
 

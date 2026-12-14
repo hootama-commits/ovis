@@ -2,23 +2,29 @@
  *   bun scripts/release-guards.ts --base <sha>      CI (ci.yml, Fast checks): a remote-vN tag may still be unpublished
  *   bun scripts/release-guards.ts --release X.Y.Z   release.yml preflight: remote-vN must be published from this tree,
  *                                                   its manifest and archives downloadable, not only tagged
- *   bun scripts/release-guards.ts --worker-deployed after `wrangler deploy`: records the Worker in telemetry/deployed.json
+ *   bun scripts/release-guards.ts --worker-deployed after `wrangler deploy`: records the Worker in apps/telemetry/deployed.json
+ *   bun scripts/release-guards.ts --gates-at <sha> --artifact <kind>[,<kind>...]
+ *                                                   a workflow that publishes a commit the release check never saw (beta,
+ *                                                   the site, previews, remote bundles, the relay): every release gate that
+ *                                                   applies to a kind it ships, pending ones included, on that commit
  *
  * Reads tags, so a shallow checkout fetches them first (ci.yml does).
  */
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import ts from "typescript-api";
 import { releaseNotes } from "./release-notes.ts";
-import { SUMMARIES_FILE } from "../server/release-notes.ts";
-import { discard, readCappedJson, REMOTE_LIMITS, RemoteResponseInvalid, RemoteResponseTooLarge } from "../server/remote-json.ts";
+import { SUMMARIES_FILE } from "../apps/host/services/updates/release-notes.ts";
+import { discard, readCappedJson, REMOTE_LIMITS, RemoteResponseInvalid, RemoteResponseTooLarge } from "../apps/host/platform/remote-json.ts";
+import { type ArtifactKind, gateProblems, GATES_FILE, gatesFor, missingGates, readArtifactKinds, readGates } from "./release-gates.ts";
 
 const root = resolve(import.meta.dir, "..");
-const MACHINES = "shared/machines.ts";
+const MACHINES = "packages/protocol/machines.ts";
 
-export const BUNDLE_PATHSPECS = ["server", "shared", "integrations", "patches", "bun.lock", "scripts/build-remote-bundle.ts", "scripts/server-artifact.ts", "scripts/install-gjc-integration.ts", "scripts/install-pi-integration.ts", "scripts/pty-sidecar.ts", "crates/pty-sidecar"];
+export const BUNDLE_PATHSPECS = ["apps/host", "apps/cli", "server", "packages/hc", "packages/protocol", "packages/crypto", "packages/mux", "packages/ghostty-wasm", "patches", "bun.lock", "scripts/build-remote-bundle.ts", "scripts/server-artifact.ts", "scripts/install-gjc-integration.ts", "scripts/install-pi-integration.ts", "scripts/pty-sidecar.ts", "crates/pty-sidecar"];
 export const bundleInput = (path: string): boolean => BUNDLE_PATHSPECS.some((spec) => path === spec || path.startsWith(`${spec}/`))
-  && !path.endsWith(".test.ts") && !path.endsWith(".md") && !path.startsWith("server/fixtures/");
+  && !path.endsWith(".test.ts") && !path.endsWith(".md") && !path.startsWith("apps/host/fixtures/");
 export const BUNDLE_WORKFLOW = ".github/workflows/remote-bundles.yml";
 export const bunPins = (workflow: string): string => [...workflow.matchAll(/bun-version:\s*(\S+)/g)].map((match) => match[1]).join(" ");
 const DEPENDENCY_FIELDS = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "patchedDependencies", "overrides", "trustedDependencies"];
@@ -117,18 +123,39 @@ export async function publishedProblems(version: number, get: Get = fetch): Prom
   return unreachable.length > 0 ? [`remote-v${version} is not published: ${unreachable.join("; ")}. ${wait}`] : [];
 }
 
-export const WORKER_SOURCES = ["telemetry/worker.ts", "shared/telemetry.ts"];
-export const DEPLOYED_FILE = "telemetry/deployed.json";
+export const WORKER_SOURCES = ["apps/telemetry/worker.ts", "packages/protocol/telemetry.ts"];
+export const DEPLOYED_FILE = "apps/telemetry/deployed.json";
+/**
+ * A relative import's folders say where a file sits, not what the Worker runs, so it counts as `./<file name>`:
+ * moving the sources keeps the fingerprint, while any other edit, an import of a different file included, changes it.
+ * Only real module specifiers are read, from the syntax tree; import-looking text inside a string counts as written.
+ */
+function relativeImportsAsNames(source: string): string {
+  const file = ts.createSourceFile("source.ts", source, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+  const edits: { start: number; end: number; text: string }[] = [];
+  const visit = (node: ts.Node): void => {
+    let specifier: ts.Node | undefined;
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) specifier = node.moduleSpecifier;
+    else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) specifier = node.arguments[0];
+    else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) specifier = node.argument.literal;
+    if (specifier !== undefined && ts.isStringLiteralLike(specifier) && /^\.\.?\//.test(specifier.text)) {
+      edits.push({ start: specifier.getStart(file) + 1, end: specifier.getEnd() - 1, text: `./${specifier.text.slice(specifier.text.lastIndexOf("/") + 1)}` });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return edits.sort((a, b) => b.start - a.start).reduce((text, edit) => text.slice(0, edit.start) + edit.text + text.slice(edit.end), source);
+}
 export const workerFingerprint = (sources: string[]): string => {
   const hash = createHash("sha256");
-  for (const source of sources) hash.update(source.replace(/\r\n/g, "\n")).update("\0");
+  for (const source of sources) hash.update(relativeImportsAsNames(source.replace(/\r\n/g, "\n"))).update("\0");
   return hash.digest("hex");
 };
 
 /** The strict Worker refuses a settings snapshot whose keys or values it does not know, so an app that sends a newer one loses its events. */
 export function workerProblems(current: string, deployed: string | undefined): string[] {
   if (current === deployed) return [];
-  return [`${WORKER_SOURCES.join(" or ")} changed since the Worker was last deployed (${DEPLOYED_FILE}). The deployed Worker refuses a settings snapshot with a key or value it does not know, so this release's events would be lost. Any edit to those files counts, comments and client-only exports included; a redeploy that changes nothing is the expected cost. Deploy the Worker first (telemetry/README.md: database columns, then \`bunx wrangler deploy\` from telemetry/), then run \`bun scripts/release-guards.ts --worker-deployed\` and commit ${DEPLOYED_FILE} in the release PR (or a follow-up PR when it already merged).`];
+  return [`${WORKER_SOURCES.join(" or ")} changed since the Worker was last deployed (${DEPLOYED_FILE}). The deployed Worker refuses a settings snapshot with a key or value it does not know, so this release's events would be lost. Any edit to those files counts, comments and client-only exports included; a redeploy that changes nothing is the expected cost. Deploy the Worker first (apps/telemetry/README.md: database columns, then \`bunx wrangler deploy\` from apps/telemetry/), then run \`bun scripts/release-guards.ts --worker-deployed\` and commit ${DEPLOYED_FILE} in the release PR (or a follow-up PR when it already merged).`];
 }
 
 export function metadataProblems(read: (path: string) => string, version: string): string[] {
@@ -150,8 +177,44 @@ export interface Verdict {
   problems: string[];
 }
 
+/**
+ * gateProblems over every gate that applies to one of `kinds`, pending ones included, with each file read from commit
+ * `sha`: a release's check for a commit published outside a release.
+ */
+export function gatesAt(cwd: string, sha: string, kinds: readonly ArtifactKind[]): string[] {
+  if (!git(cwd, "rev-parse", "-q", "--verify", `${sha}^{commit}`).ok) throw new Error(`No commit ${sha} in this checkout: fetch it first.`);
+  // a tree entry's mode, or null when the commit's tree has no such path
+  const mode = (path: string): string | null => {
+    const listed = git(cwd, "ls-tree", sha, "--", path);
+    if (!listed.ok) throw new Error(`Cannot list ${path} at ${sha}: the gates cannot be checked.`);
+    if (listed.out === "") return null;
+    const found = /^(\d{6}) /.exec(listed.out)?.[1];
+    if (found === undefined) throw new Error(`Cannot read ${path}'s entry at ${sha}: the gates cannot be checked.`);
+    return found;
+  };
+  // absent only when the commit's tree has no such path. Each folder on the way must be a folder and the path a regular
+  // file: a symlink reads as its target's path here while a checkout follows it, and any other failed read blocks too.
+  const read = (path: string): string | null => {
+    const parts = path.split("/");
+    for (let depth = 1; depth <= parts.length; depth++) {
+      const at = parts.slice(0, depth).join("/");
+      const entry = mode(at);
+      if (entry === null) return null;
+      if (entry === "120000") throw new Error(`${at} at ${sha} is a symlink, which a checkout follows: the gates cannot be checked through it.`);
+      const expected = depth === parts.length ? ["100644", "100755"] : ["040000"];
+      if (!expected.includes(entry)) throw new Error(`${at} at ${sha} has mode ${entry}, not a ${depth === parts.length ? "regular file" : "folder"}: the gates cannot be checked.`);
+    }
+    const shown = git(cwd, "show", `${sha}:${path}`);
+    if (!shown.ok) throw new Error(`Cannot read ${path} at ${sha}: the gates cannot be checked.`);
+    return shown.out;
+  };
+  const gates = read(GATES_FILE);
+  return gateProblems(read, gatesFor(gates === null ? missingGates() : readGates(gates), kinds));
+}
+
 export function check(cwd: string, publishing: boolean, base?: string): Verdict {
   const read = (path: string) => readFileSync(join(cwd, path), "utf8");
+  const readOrNull = (path: string) => (existsSync(join(cwd, path)) ? read(path) : null);
   const version = (JSON.parse(read("package.json")) as { version: string }).version;
   const tags = git(cwd, "tag", "--list").out.split("\n").filter(Boolean);
   if (!tags.some((tag) => /^v\d/.test(tag))) throw new Error("No v* tags: fetch them first (git fetch --tags), or a release cannot be told apart from any other tree.");
@@ -183,6 +246,7 @@ export function check(cwd: string, publishing: boolean, base?: string): Verdict 
       ...metadataProblems(read, version),
       ...bundleProblems({ version: bundle, published, changed, publishing }),
       ...workerProblems(workerFingerprint(WORKER_SOURCES.map(read)), deployed),
+      ...gateProblems(readOrNull, existsSync(join(cwd, GATES_FILE)) ? readGates(read(GATES_FILE)) : publishing ? missingGates() : []),
     ],
   };
 }
@@ -203,6 +267,18 @@ if (import.meta.main) {
       about: `sha256 of ${WORKER_SOURCES.join(" + ")} as last deployed; written by bun scripts/release-guards.ts --worker-deployed after bunx wrangler deploy`,
     }, null, 2) + "\n");
     console.log(`${DEPLOYED_FILE}: ${sha256}`);
+  } else if (args[0] === "--gates-at") {
+    const [, sha, artifact, kinds, ...rest] = args;
+    let problems: string[];
+    try {
+      if (sha === undefined || sha.startsWith("--") || artifact !== "--artifact" || kinds === undefined || rest.length > 0) throw new Error("Usage: --gates-at <sha> --artifact <kind>[,<kind>...], nothing more.");
+      problems = gatesAt(root, sha, readArtifactKinds(kinds));
+    } catch (error) {
+      problems = [(error as Error).message];
+    }
+    for (const problem of problems) console.error(`::error::${problem}`);
+    if (problems.length > 0) process.exit(1);
+    console.log(`Release gates hold at ${sha}.`);
   } else {
     const publishing = args[0] === "--release";
     const base = args[0] === "--base" ? args[1] : undefined;
@@ -212,6 +288,6 @@ if (import.meta.main) {
     if (verdict.version === null) console.log("Not a release (package.json's version is tagged, or the base already has it): nothing to check.");
     for (const problem of verdict.problems) console.error(`::error::${problem}`);
     if (verdict.problems.length > 0) process.exit(1);
-    if (verdict.version !== null) console.log(`Release ${verdict.version}: remote bundle, telemetry Worker and release metadata are in order.`);
+    if (verdict.version !== null) console.log(`Release ${verdict.version}: remote bundle, telemetry Worker, release gates and release metadata are in order.`);
   }
 }

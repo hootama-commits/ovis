@@ -1,0 +1,39 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "exactOptionalPropertyTypes": true,
+    "lib": [
+      "ES2022"
+    ],
+    "types": [
+      "bun"
+    ],
+    "composite": true,
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": ".",
+    "outDir": "../../.tsbuild/mux-bun",
+    "tsBuildInfoFile": "../../.tsbuild/mux-bun.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "../crypto/vendor/paseo-e2ee"
+    },
+    {
+      "path": "../crypto/tsconfig.bun.json"
+    },
+    {
+      "path": "../protocol/tsconfig.bun.json"
+    }
+  ],
+  "include": [
+    "**/*.ts"
+  ],
+  "exclude": [
+    "**/*.test.ts",
+    "**/*test-helpers.ts",
+    "**/*.fixture.ts",
+    "account-service-fake.ts"
+  ]
+}

@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import type { Plugin } from "vite";
 
-import { PDFJS_WASM_DIR, PDFJS_WASM_FILES } from "../shared/pdfjs-assets.ts";
+import { PDFJS_WASM_DIR, PDFJS_WASM_FILES } from "../packages/protocol/pdfjs-assets.ts";
 
 const wasmDir = join(dirname(createRequire(import.meta.url).resolve("pdfjs-dist/package.json")), "wasm");
 

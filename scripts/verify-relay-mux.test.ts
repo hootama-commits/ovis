@@ -10,7 +10,11 @@ it("ignores comments and unrelated declarations, but pins each broken decision",
   const pins = (body: string) => computePins(path => path === enginePath ? body : read(path));
   const baseline = pins(source);
   expect(pins(source.replace("if (blocked)", "/* credit */ if (blocked)") + "\nconst unrelated = 1;")).toEqual(baseline);
-  for (const { mutation } of runs) if (mutation) expect(pins(mutate(source, mutation))).not.toEqual(baseline);
+  for (const { mutation } of runs) {
+    if (!mutation) continue;
+    const file = mutation.file ?? enginePath;
+    expect(computePins(path => path === file ? mutate(read(file), mutation) : read(path))).not.toEqual(baseline);
+  }
 });
 
 for (const run of runs) {

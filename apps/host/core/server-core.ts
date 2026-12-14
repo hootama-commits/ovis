@@ -1,0 +1,195 @@
+import type { WebSocketHandler } from "bun";
+import type { PaneContext, SessionSnapshot } from "../../../packages/protocol/protocol.ts";
+import type { DeviceStore } from "../services/access/devices.ts";
+import { ping, HerdrError } from "../herdr/client.ts";
+import { windowsControlBinary } from "../terminal/windows-control.ts";
+import { capabilities } from "../runtime/capabilities.ts";
+import { heldCoreEndpoint } from "../herdr-core/runtime.ts";
+import type { PreferenceStore } from "../services/preferences.ts";
+import { OpenCodePromptState } from "../agents/opencode/opencode-prompt.ts";
+import type { OmpLookups } from "../panes/prompt-askings.ts";
+import { shownPromptText } from "../panes/prompt-read.ts";
+import { sidecarAvailable } from "../herdr/terminal-select.ts";
+import type { UsageLoginService } from "../services/usage/usage-login.ts";
+import type { UsageService } from "../services/usage/usage.ts";
+import { claudeBoxReads, freeAgentInput, freeClaudeBox } from "./composer.ts";
+import { ovisWriter } from "../terminal/input-ledger.ts";
+import { claudeInputEmpty } from "../agents/claude/claude-input.ts";
+import { type Client, createConnections, type SocketData } from "./connections.ts";
+import { createInputLane } from "./input.ts";
+import { createLeaseFrames } from "./lease-frames.ts";
+import { typingLeases } from "../terminal/typing-lease.ts";
+import { createPromptWatch } from "./prompt-watch.ts";
+import { createSocket } from "./socket.ts";
+import { AgentController } from "./agent-controller.ts";
+import type { ShellAgentLocator } from "../agents/shell-agents.ts";
+import { SessionManager } from "./session-manager.ts";
+import { createStatusHub } from "./status.ts";
+import { ATTACH_HELD_RETRY_MS, ATTACH_HOLD_MS, ATTACH_RELOOKUP_FOR_MS, ATTACH_RETRY_FOR_MS } from "./terminal-process.ts";
+import { createTerminalRegistry } from "./terminals.ts";
+import { onConversationDelta } from "../agents/common/conversation-delta.ts";
+
+type CoreOptions = Parameters<typeof createTerminalRegistry>[0]["options"] & ConstructorParameters<typeof AgentController>[0] & Parameters<typeof createStatusHub>[0]["options"] & {
+    herdrIdentity?: () => string | null;
+    chatLeft?: () => void;
+    terminalAttach?: boolean | (() => Promise<boolean>);
+    sidecar?: boolean | (() => boolean);
+    attachRetryForMs?: number;
+    attachHeldRetryMs?: number;
+    attachRelookupForMs?: number;
+    attachHoldMs?: number | undefined;
+    accountOpensAll?: boolean;
+  };
+
+export function createCore({ options, shellAgents, devices, preferences, usage, usageLogin, browserSnapshot, TYPED_SETTLE_MS, KEY_SETTLE_MS, SUBMIT_DEADLINE_MS, SUBMIT_DELAY_MS, DRAFT_CLEAR_WAIT_MS, DRAFT_CLEAR_POLL_MS }: {
+  options: CoreOptions;
+  shellAgents: ShellAgentLocator;
+  devices: DeviceStore;
+  preferences: PreferenceStore;
+  usage: UsageService;
+  usageLogin: UsageLoginService;
+  /** a snapshot as a browser's /ws is told it (apps/host/herdr-host/herdr-sidebar.ts snapshotWithoutHiddenTokens); a bridge connection gets it whole */
+  browserSnapshot: (snapshot: SessionSnapshot) => SessionSnapshot;
+  TYPED_SETTLE_MS: number;
+  KEY_SETTLE_MS: number;
+  SUBMIT_DEADLINE_MS: number;
+  SUBMIT_DELAY_MS: number;
+  DRAFT_CLEAR_WAIT_MS: number;
+  DRAFT_CLEAR_POLL_MS: number;
+}) {
+  const sidecar = typeof options.sidecar === "function" ? options.sidecar() : options.sidecar ?? (options.terminalAttach === undefined ? sidecarAvailable() : options.terminalAttach !== false);
+  const sessions = new SessionManager(options.herdrIdentity);
+  const agents = new AgentController(options, sessions, shellAgents);
+  const { terminalAttach, terminalAttachKnown } = sessions.attachSupport(options.terminalAttach, sidecar);
+  const retryFor = options.attachRetryForMs ?? ATTACH_RETRY_FOR_MS;
+  const heldRetry = options.attachHeldRetryMs ?? ATTACH_HELD_RETRY_MS;
+  const relookupFor = options.attachRelookupForMs ?? ATTACH_RELOOKUP_FOR_MS;
+  const holdFor = options.attachHoldMs ?? ATTACH_HOLD_MS;
+  const clients = new Set<Client>();
+  const present = new Set<Client>();
+  let stopped = false;
+  const nativeControl = process.platform === "win32" && capabilities().attach === "pty-cli" && options.terminalAttach === undefined
+    ? (socket: string) => ping(socket).then(windowsControlBinary).catch(() => null) : undefined;
+  const { attachments, conversations, notifyConversation, notifyConversationDelta, reconcileOutput, closeAttachments, paneMoved, detachClaimed, dropClaims, releaseFit, sight, poke, drainOutput, terminalFrames } = createTerminalRegistry({ options, clients, stopped: () => stopped, terminalAttach, nativeControl, holdFor, heldRetry, retryFor, relookupFor, holdPending: (owner, paneId) => holdPending(owner, paneId), holdPendingPane: (paneId, fault) => holdPendingPane(paneId, fault), attached: (client, paneId) => attached(client, paneId), transcriptChanged: (paneId) => { void Promise.all([reconcilePiDeliveries(paneId), reconcileCodexDeliveries(paneId)]); }, inputReady: (paneId) => drainPending(paneId), end: (client, reason) => end(client, reason) });
+  const stopConversationDeltas = onConversationDelta(notifyConversationDelta);
+
+  const { serialize, settleAfterTyping, lastTyped, typedInto, personTyped, inputFrames } = createInputLane({ TYPED_SETTLE_MS, KEY_SETTLE_MS, clients, sight, poke, terminalAttach, terminalAttachKnown, captureLifetime: sessions.captureLifetime, mayType: (client) => mayType(client), authorizeSocket: (client) => authorizeSocket(client) });
+
+  const { pending, holdPending, holdPendingPane, movePendingPane, drainPending, pendingFrames, queueFirstMessage, askFirstMessage,
+    attached, closeConnection, reconcilePiDeliveries, reconcileCodexDeliveries } = agents.delivery({
+    clients, attachments, sight, serialize, lastTyped, typedInto, terminalAttach,
+    authorizeSocket: client => authorizeSocket(client),
+    deliverySnapshot: () => status.deliverySnapshot(),
+    omo: { sessionOf: paneId => status.omo.sessionOf(paneId) },
+    queueHeld: (paneId, fresh) => status.queueHeld(paneId, fresh),
+    cardWaiting: paneId => status.cards.waiting(paneId),
+    SUBMIT_DEADLINE_MS, SUBMIT_DELAY_MS, TYPED_SETTLE_MS, DRAFT_CLEAR_WAIT_MS, DRAFT_CLEAR_POLL_MS,
+  });
+
+  let watchedOpenCode = new OpenCodePromptState();
+  let watchedOmp: OmpLookups = new Map();
+  const promptWatch = createPromptWatch({ clients, capture: sessions.captureLifetime, read: async (pane, panes) =>
+    shownPromptText(pane, panes, { codexHome: options.codexHome, openCodeStateDir: options.openCodeStateDir, openCodeState: watchedOpenCode, ompLookups: watchedOmp, answers: options.openCodeState }),
+  });
+
+  const { mayType, chatConnected, authorizeSocket, admit, setRole, watchPane, unwatchPane, killWatches, end } = createConnections({ clients, present, pending: { close: closeConnection }, devices, detachClaimed,
+    dropClaims: (client) => { dropClaims(client); promptWatch.drop(client); typingLeases.leave(client.data.connectionId); } });
+  // the one Ovis on its runtime: this server holds its herdr-core's lock (S3). On herdr, or a core another Ovis holds, none
+  const leaseAuthority = () => heldCoreEndpoint() !== null;
+  const leaseFrames = createLeaseFrames({ authority: leaseAuthority, clients, sight, mayType: (client) => mayType(client) });
+  const status = createStatusHub({ options, sessions, devices, preferences, clients, present, pending, drainPending, holdPendingPane, usage, usageLogin,
+    // the messages first: the old ID's terminal closing holds what it still leases
+    paneMoved: (from, to) => { movePendingPane(from, to); paneMoved(from, to); } });
+  // the hub's one herdr lifetime: a pane ID the herdr before used names no pane of the next one
+  sessions.lifetime.onReplace(() => { watchedOpenCode = new OpenCodePromptState(); watchedOmp = new Map(); promptWatch.replaced(); });
+  const { push, alertWebhook, clientSnapshot, passiveSnapshot, currentHerdrLifetime, countVisit, machines, broadcastAll, logPushError, collector, waitTimer, hookTurn, contextChanged } = status;
+  const socketHandlers = createSocket({
+    chatLeft: options.chatLeft,
+    typingLease: leaseAuthority,
+    herdrFailure: options.herdrFailure,
+    accountEnabled: options.accountOpensAll,
+    clients, present, stopped: () => stopped, admit, setRole: (client, mode) => { setRole(client, mode); if (mode === "observe") { releaseFit(client); typingLeases.leave(client.data.connectionId); } }, watchable: () => capabilities().attach === "pty-cli", terminalHistory: () => capabilities().attach !== "pty-cli", terminalModes: () => capabilities().attach === "hc", watchPane, unwatchPane, end, holdPending, attachments, clientSnapshot, herdrLifetime: currentHerdrLifetime, browserSnapshot, countVisit, drainOutput,
+    // each frame type by name, with the handler of the module that owns it: anything else on a frame object never
+    // becomes a frame a client can send, and a type named twice fails the build instead of replacing a handler
+    frames: {
+      attach: terminalFrames.attach,
+      "take-over": terminalFrames["take-over"],
+      detach: terminalFrames.detach,
+      "conversation-watch": terminalFrames["conversation-watch"],
+      "prompt-watch": promptWatch.frames["prompt-watch"],
+      "pty-ack": terminalFrames["pty-ack"],
+      resize: terminalFrames.resize,
+      "release-size": terminalFrames["release-size"],
+      input: inputFrames.input,
+      keys: inputFrames.keys,
+      secret: inputFrames.secret,
+      insert: inputFrames.insert,
+      submit: pendingFrames.submit,
+      "pending-action": pendingFrames["pending-action"],
+      "lease-request": leaseFrames["lease-request"],
+      "lease-ack": leaseFrames["lease-ack"],
+      "lease-release": leaseFrames["lease-release"],
+      "lease-leave": leaseFrames["lease-leave"],
+    },
+  });
+  const websocket: WebSocketHandler<SocketData> = {
+    ...socketHandlers,
+    open: (ws) => socketHandlers.open(ws),
+    message: (ws, message) => socketHandlers.message(ws, message),
+    close: (ws, code, reason) => socketHandlers.close(ws, code, reason),
+    drain: (ws) => socketHandlers.drain(ws),
+  };
+  let outputTimer: ReturnType<typeof setInterval> | undefined;
+
+  return {
+    readPaneServices: () => { sessions.lifetime.observe(); return status; },
+    sessions, agents, sidecar, serialize, settleAfterTyping, personTyped, push, alertWebhook, logPushError, clientSnapshot, passiveSnapshot, machines, broadcastAll, collector, websocket, queueFirstMessage, askFirstMessage, hookTurn,
+    chatConnected,
+    /**
+     * Readies an agent's input box before typing a command (such as Claude Code's `/model` switch).
+     */
+    freeAgentInput(paneId: string, kind: string, sent: string | null, deadline: number, mayType: () => boolean): Promise<void> {
+      const authorize = () => { if (!mayType()) throw new HerdrError("taken_over", "A person took this session over."); };
+      return kind === "claude" ? freeClaudeBox(ovisWriter("composer"), paneId, false, authorize, deadline, false, sent) : freeAgentInput(paneId, kind);
+    },
+    hookContextChanged(paneId: string, context: PaneContext | null): void {
+      contextChanged(paneId, context);
+      // A model's window or its live token count can change without a transcript append.
+      notifyConversation(paneId, context === null ? "context:unknown" : `context:${context.used}:${context.window}`);
+    },
+    holdsPending: (paneId: string): boolean => pending.holds(paneId),
+    inputEmpty: async (paneId: string, agent: string): Promise<boolean | null> => {
+      if (agent !== "claude") return null;
+      try { return claudeInputEmpty(...await claudeBoxReads(paneId)); } catch { return false; }
+    },
+    socketHandlers,
+    start(): void {
+      // ACKs can stop arriving entirely (a suspended tab). Bound the pause even then.
+      outputTimer = setInterval(() => {
+        for (const paneId of pending.expire()) drainPending(paneId);
+        for (const paneId of attachments.keys()) reconcileOutput(paneId);
+      }, 100);
+      outputTimer.unref();
+    },
+    stop(beforeTerminals: () => void): Promise<void> | undefined {
+      stopped = true;
+      stopConversationDeltas();
+      conversations.stop();
+      promptWatch.stop();
+      clearInterval(outputTimer);
+      collector.stop();
+      status.omo.stop();
+      status.gjc.stop();
+      status.letta.stop();
+      status.claudeAgents.stop();
+      status.opencodeAgents.stop();
+      clearInterval(waitTimer);
+      status.plans.stop();
+      const stoppingMachines = machines?.stop();
+      beforeTerminals();
+      for (const client of clients) killWatches(client);
+      closeAttachments();
+      return stoppingMachines;
+    },
+  };
+}

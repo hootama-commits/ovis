@@ -1,0 +1,34 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "exactOptionalPropertyTypes": true,
+    "lib": [
+      "ES2022"
+    ],
+    "types": [
+      "bun"
+    ],
+    "composite": true,
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": ".",
+    "outDir": "../../.tsbuild/protocol-bun",
+    "tsBuildInfoFile": "../../.tsbuild/protocol-bun.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "../crypto/tsconfig.bun.json"
+    }
+  ],
+  "include": [
+    "**/*.ts",
+    "**/*.json"
+  ],
+  "exclude": [
+    "**/*.test.ts",
+    "**/*test-helpers.ts",
+    "**/*.fixture.ts",
+    "package.json"
+  ]
+}

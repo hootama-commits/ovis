@@ -1,4 +1,4 @@
-import type { ClientMessage, ServerMessage } from "../shared/protocol.ts";
+import type { ClientMessage, ServerMessage } from "../packages/protocol/protocol.ts";
 
 type Viewer = {
   send(frame: ClientMessage): void;

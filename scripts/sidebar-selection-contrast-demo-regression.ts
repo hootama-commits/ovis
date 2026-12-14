@@ -1,5 +1,5 @@
 /**
- * Purpose: measure the selected workspace and agent rows of the sidebar in every theme entry of src/styles.css
+ * Purpose: measure the selected workspace and agent rows of the sidebar in every theme entry of apps/web/src/styles.css
  * (SUPPORTED_ENTRIES, both modes) on the real demo client, as the browser paints them: selected with the focus
  * elsewhere, selected and hovered, selected and keyboard-focused. In a theme the selection is the row's fill alone,
  * with no leading stroke (the owner's call after #2352: on a rounded row the stroke read as a bracket); its contrast
@@ -18,7 +18,7 @@ import { join } from "node:path";
 import type { Browser, Locator, Page } from "playwright-core";
 import { appContext } from "./app-context.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
-import { SUPPORTED_ENTRIES } from "../src/lib/themes.ts";
+import { SUPPORTED_ENTRIES } from "../apps/web/src/lib/themes.ts";
 
 type Mode = "dark" | "light";
 type RowKind = "workspace" | "agent";

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { SlashCommand } from "../../shared/protocol.ts";
+import type { SlashCommand } from "../../packages/protocol/protocol.ts";
 import { agentBuiltins, type CaseRun } from "../skill-menu-case.ts";
 
 export const agent = "hermes";
@@ -20,11 +20,10 @@ export const expect = async ({ page, width, box, menu, scenario, clear, rowNames
     await menu.locator(".menu-item").first().waitFor();
     const rows = await rowNames();
     assert.deepEqual([...rows].sort(), commands.filter((row) => !row.chatPaletteHidden).map(({ name }) => name).sort());
-    assert.ok(rows.includes("new") && rows.includes("status") && rows.includes("prompt"));
-    // Hermes's terminal screens are listed, in the Terminal commands group; start is not a command of its own
-    for (const screen of ["model", "resume", "sessions", "config", "agents", "plugins", "skills", "skin"]) assert.ok(rows.includes(screen), screen);
-    assert.ok(!rows.includes("start"));
-    assert.deepEqual(await menu.locator(".menu-heading").allTextContents(), ["Built in", "User", "Your skills", "Project skills", "Built-in skills", "Terminal commands"]);
+    assert.ok(rows.includes("new") && rows.includes("status") && rows.includes("resume"));
+    // Hermes's terminal-only screens are omitted from Chat; start is not a command of its own
+    for (const screen of ["model", "sessions", "config", "agents", "plugins", "skills", "skin", "start"]) assert.ok(!rows.includes(screen), screen);
+    assert.deepEqual(await menu.locator(".menu-heading").allTextContents(), ["Built in", "User", "Your skills", "Project skills", "Built-in skills"]);
     await menuFits("Hermes full menu");
     await rowsBrief("Hermes full menu");
     await menu.evaluate((node) => { node.scrollTop = node.scrollHeight; });

@@ -5,7 +5,7 @@ import type { Page } from "playwright-core";
 import { browserEvidencePage, browserEvidenceTracing, startBrowserEvidence } from "./browser-evidence.ts";
 import type { BrowserEvidenceSession } from "./browser-evidence.ts";
 import { appFaces } from "./app-faces.ts";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { withDemoBrowser } from "./demo-browser.ts";
 
 // A second, tall form (steps, reference text, descriptions, a
@@ -258,7 +258,7 @@ await withDemoBrowser({ tempPrefix: "herdr-prompt-dock-demo-", afterTransport: `
       localStorage.setItem("ovis:settings", settings!);
       const enterSends: unknown = JSON.parse(settings!).enterSends;
       if (typeof enterSends === "boolean") localStorage.setItem("ovis:enter-sends", String(enterSends));
-      // held under the demo's herdr (site/demo/transport.ts), not an earlier release's (lib/paneLifetime.ts)
+      // held under the demo's herdr (apps/web/site/demo/state.ts), not an earlier release's (lib/paneLifetime.ts)
       localStorage.setItem("ovis:pane-lifetime:local", "demo-local");
       if (messages !== "") localStorage.setItem(`ovis:queue:${owner}`, messages!);
     }, [panes.web, held.length === 0 ? "" : JSON.stringify({ version: 1, messages: held.map((text, at) => ({ id: `m${at}`, text })) }), JSON.stringify({ language, theme, enterSends: true, ...settings })] as const);

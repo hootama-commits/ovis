@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="public/icons/icon-192.png" alt="Ovis" width="100">
+  <img src="apps/web/public/icons/icon-192.png" alt="Ovis" width="100">
 </p>
 
 <h1 align="center">Ovis</h1>
@@ -39,17 +39,11 @@ Ovis 运行在智能体所在的那台电脑上，手机或任意浏览器都可
 
 **桌面应用：** [Mac](https://ovis.sh/Ovis-mac-arm64.dmg)（[Intel](https://ovis.sh/Ovis-mac-x64.dmg)）· [Windows](https://ovis.sh/Ovis-win-x64.exe) · [Linux](https://ovis.sh/Ovis-linux-x64.deb)（[全部版本](docs/guide.md#the-desktop-app)）。无需安装其他东西。它只显示自己启动的终端；想看到 herdr 或 Herdr 应用里已有的终端，请改用下面的命令安装。
 
-**已经在用 herdr 或 Herdr 应用：** 一条命令即可把 Ovis 装在它旁边。在 Linux 或 macOS 上运行：
+**在终端里，** 三步：
 
-```bash
-curl -fsSL https://ovis.sh/install.sh | sh
-```
-
-在 Windows 上，用 PowerShell 运行：
-
-```powershell
-irm https://ovis.sh/install.ps1 | iex
-```
+1. **安装：** Linux 或 macOS 上运行 `curl -fsSL https://ovis.sh/install.sh | sh`，Windows 上在 PowerShell 里运行 `irm https://ovis.sh/install.ps1 | iex`。
+2. **打开：** http://127.0.0.1:7317（有桌面的电脑上，安装程序会替你打开）。
+3. **运行时：** 在 Linux 和 macOS 上全新安装时安装并使用 herdr-core（有 Herdr 应用时用它自带的）；只要已有 herdr 或以前装过的 Ovis 插件，就继续用 herdr。有 Herdr 应用但它的 herdr-core 没有响应时也用 herdr，不会去下载 herdr-core。在 Windows 上，除非装了 herdr-core 而没有 herdr，安装程序都用 herdr，用其他方式启动的 Ovis 也用 herdr。在 **设置 > 运行时** 里可以看到当前用的是哪一个，在受支持的版本上也可以更改。
 
 **在手机上：** iPhone 应用已在 [App Store](https://apps.apple.com/app/id6824664162) 上架，Android 应用已在 [Google Play](https://play.google.com/store/apps/details?id=sh.ovis.app) 上架（也可通过签名的 [GitHub APK / Obtainium](docs/guide.md#android-apk-without-google-play) 安装）。打开应用就是 **连接电脑** 页面。[手机设置 →](docs/guide.md#on-your-phone)
 
@@ -71,7 +65,7 @@ irm https://ovis.sh/install.ps1 | iex
 - **真正的终端，一键即达。** 手机上还有按键栏。
 - **随时随地启动新智能体。** 在桌面或手机上选好文件夹即可。
 - **所有工作区，一个列表。** 也包括通过中继或 SSH 连接的你的其他电脑。
-- **用你选的浏览器。** 在 **设置 → 浏览器** 中给 Claude Code、Codex 或 GitHub Copilot 配上浏览器工具（Chrome DevTools MCP 或 Playwright MCP），桌面应用也能用你选的浏览器打开链接。
+- **用你选的浏览器打开链接。** 桌面应用可以用你选的浏览器打开网页链接（**设置 → 聊天 → 文件**）。
 
 [全部功能 →](docs/guide.md#features)
 
@@ -90,15 +84,16 @@ irm https://ovis.sh/install.ps1 | iex
 
 ## 文档
 
-- **[用户指南](docs/guide.md)：** [快速入门](docs/guide.md#quick-start) · [支持的智能体](docs/guide.md#supported-agents) · [手机](docs/guide.md#on-your-phone) · [远程电脑](docs/remote-pcs.md) · [配置](docs/guide.md#configuration) · [常见问题](docs/guide.md#faq)
-- **[INSTALL.md](INSTALL.md)：** 所有安装方式的分步说明。
+- **[用户指南](docs/guide.md)：** [快速入门](docs/guide.md#quick-start) · [支持的智能体](docs/guide.md#supported-agents) · [手机](docs/guide.md#on-your-phone) · [远程电脑](docs/remote-pcs.md) · [终端界面（`ovis tui`）](docs/tui.md) · [配置](docs/guide.md#configuration) · [常见问题](docs/guide.md#faq)
+- **[INSTALL.md](INSTALL.md)：** 一行安装命令的分步说明。
+- **[用编程智能体设置电脑](docs/agent-setup.md)：** 一句可直接粘贴的话，以及智能体安装 Ovis 并把电脑加入你账户时遵循的 [Skill](skills/ovis-setup/SKILL.md)。
 - **[演示](https://ovis.sh/demo/)** · **[更新日志](CHANGELOG.md)**
 
 文档以英文撰写。
 
 ## 参与贡献
 
-环境准备和检查步骤见 [CONTRIBUTING.md](CONTRIBUTING.md)，另可参考[开发文档](docs/development.md)、[DESIGN.md](DESIGN.md) 和 [SECURITY.md](SECURITY.md)。编程智能体在帮人安装时遵循 [INSTALL.md](INSTALL.md)，修改仓库时遵循 [AGENTS.md](AGENTS.md) 和[评审规则](.github/REVIEW.md)。
+环境准备和检查步骤见 [CONTRIBUTING.md](CONTRIBUTING.md)，另可参考[开发文档](docs/development.md)、[DESIGN.md](DESIGN.md) 和 [SECURITY.md](SECURITY.md)。编程智能体在帮人安装时遵循 [INSTALL.md](INSTALL.md)，设置电脑并加入账户时遵循 [ovis-setup Skill](skills/ovis-setup/SKILL.md)。
 
 ## 致谢
 

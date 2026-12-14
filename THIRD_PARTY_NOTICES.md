@@ -4,36 +4,49 @@ Ovis includes material from the projects below, under their own licenses.
 
 ## Paseo endpoint encryption
 
-`shared/vendor/paseo-e2ee/` vendors the Noise NK endpoint encryption from
+`packages/crypto/vendor/paseo-e2ee/` is Ovis's fork of the Noise NK endpoint encryption from
 [getpaseo/paseo](https://github.com/getpaseo/paseo) at revision
 `1aef1ec6625f2c32cbd62cfbeb02cffb43a275d2`, under Apache-2.0,
 Copyright (c) 2025-present Mohamed Boudra. The full upstream license is included
-at `shared/vendor/paseo-e2ee/LICENSE`; the Apache-2.0 text below also applies.
+at `packages/crypto/vendor/paseo-e2ee/LICENSE`; the Apache-2.0 text below also applies.
 The Noise fixture retains its rweather/noise-c source URLs. Its vector assertions
-are ported to `shared/relay-e2ee.spike.test.ts`. The vendored sources and LICENSE are unchanged;
-only `tsconfig.json` is adapted to the flattened layout, as that directory's README says.
+are ported to `packages/mux/relay-e2ee.spike.test.ts`. Ovis may change the forked files in place;
+that directory's README lists every file with its upstream SHA-256 and says which ones Ovis modified,
+and each modified file says what changed. LICENSE is upstream's, unchanged.
 
-The relay code also bundles the MIT-licensed packages those files and `shared/relay-mux.ts` import.
+The relay code also bundles the MIT-licensed packages those files and `packages/mux/relay-mux.ts` import.
 The MIT license text below applies, with these copyright notices:
 
 - `@noble/ciphers` 2.4.0: `Copyright (c) 2022 Paul Miller (https://paulmillr.com)` and
   `Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>`
 - `@noble/curves` 2.4.0 and `@noble/hashes` 2.4.0: `Copyright (c) 2022 Paul Miller (https://paulmillr.com)`
+- `@noble/post-quantum` 0.7.1 (ML-KEM-768 for the forked Noise code's NKhfs pattern; no connection uses that
+  pattern yet): `Copyright (c) 2024 Paul Miller (https://paulmillr.com)`
 - `base64-js` 1.5.1: `Copyright (c) 2014 Jameson Little`
 - `jsonc-parser` 3.3.1: `Copyright (c) Microsoft`
 
 It also bundles `tweetnacl` 1.0.3, which its authors released into the public domain (the
 Unlicense).
 
-## QR Code generator
+## NIST ACVP ML-KEM-768 test vectors
 
-`app/windows/src/QrCode.cs` ports the byte-mode encoder from
-[Project Nayuki's QR Code generator](https://github.com/nayuki/QR-Code-generator),
-under MIT, Copyright (c) Project Nayuki. The MIT license text below applies.
+`packages/crypto/fixtures/acvp-ml-kem-768.json` holds the ML-KEM-768 test cases of NIST's
+[ACVP-Server](https://github.com/usnistgov/ACVP-Server/tree/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files)
+at commit `c719d09ba78c58c8a2083f0967c23fafb2e088bc` (`ML-KEM-keyGen-FIPS203` and `ML-KEM-encapDecap-FIPS203`).
+Source: the National Institute of Standards and Technology. Ovis changed it on 2026-12-10: it kept only the
+ML-KEM-768 groups and, of each test, the fields its test uses, in one file; `scripts/acvp-ml-kem-fixture.ts`
+repeats the cut. The ACVP-Server repository's terms:
+
+NIST-developed software is provided by NIST as a public service. You may use, copy, and distribute copies of the software in any medium, provided that you keep intact this entire notice. You may improve, modify, and create derivative works of the software or any portion of the software, and you may copy and distribute such modifications or works. Modified works should carry a notice stating that you changed the software and should note the date and nature of any such change. Please explicitly acknowledge the National Institute of Standards and Technology as the source of the software.
+
+NIST-developed software is expressly provided "AS IS." NIST MAKES NO WARRANTY OF ANY KIND, EXPRESS, IMPLIED, IN FACT, OR ARISING BY OPERATION OF LAW, INCLUDING, WITHOUT LIMITATION, THE IMPLIED WARRANTY OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, NON-INFRINGEMENT, AND DATA ACCURACY. NIST NEITHER REPRESENTS NOR WARRANTS THAT THE OPERATION OF THE SOFTWARE WILL BE UNINTERRUPTED OR ERROR-FREE, OR THAT ANY DEFECTS WILL BE CORRECTED. NIST DOES NOT WARRANT OR MAKE ANY REPRESENTATIONS REGARDING THE USE OF THE SOFTWARE OR THE RESULTS THEREOF, INCLUDING BUT NOT LIMITED TO THE CORRECTNESS, ACCURACY, RELIABILITY, OR USEFULNESS OF THE SOFTWARE.
+
+You are solely responsible for determining the appropriateness of using and distributing the software and you assume all risks associated with its use, including but not limited to the risks and costs of program errors, compliance with applicable laws, damage to or loss of data, programs or equipment, and the unavailability or interruption of operation. This software is not intended to be used in any situation where a failure could cause risk of injury or damage to property. The software developed by NIST employees is not subject to copyright protection within the United States.
 
 ## Herdr app tab bar and status line
 
-The desktop header's one row (`src/App.tsx` `stripInHeader`, `src/styles.css` `.header-tabs`) and
+The desktop header's one row (`src/App.tsx` `stripInHeader`, drawn by `src/AppHeader.tsx`, `src/styles.css`
+`.header-tabs`) and
 the pane column's status bar (`src/components/StatusBar.tsx`) follow the Herdr app,
 <https://github.com/herdrdev/herdr-app> (`defaults/mods/tabs/main.js` and
 `defaults/mods/workspace-status/main.js`, commit `cfcf836`): the workspace's tabs in the top row
@@ -57,7 +70,7 @@ app's authors.
 
 ## Agent of Empires request correlation
 
-`server/request-log.ts` adapts the request-completion boundary and client correlation-ID
+`apps/host/routes/request-log.ts` adapts the request-completion boundary and client correlation-ID
 validation approach from
 [`agent-of-empires/agent-of-empires`](https://github.com/agent-of-empires/agent-of-empires),
 `src/server/router.rs` and `src/server/access.rs`, under MIT, Copyright (c) 2026 Nathan Brake.
@@ -77,11 +90,11 @@ preedit and commit handling, not that project's hidden-input model.
 
 ## Collie Muse record mapping
 
-`server/muse.ts` adapts the choice of Muse Code session records that carry a conversation, and
+`apps/host/agents/muse/muse.ts` adapts the choice of Muse Code session records that carry a conversation, and
 the reading of a tool result's JSON envelope and `tool denied:` / `tool failed:` verdicts, from
 [`AltanS/collie`](https://github.com/AltanS/collie), `bridge/journal/muse.ts`, under MIT,
 Copyright (c) 2026 Altan Sarisin. The MIT license text below applies. The session binding in
-`server/muse-store.ts` is Ovis's own.
+`apps/host/agents/muse/muse-store.ts` is Ovis's own.
 
 ## GOAT FleetGraph orbit layout and spring drag
 
@@ -96,8 +109,8 @@ are Ovis's own.
 
 ## Ovis for the desktop
 
-The desktop app (`app/electron`) ships these programs unmodified, downloaded at build time from
-their official releases and checked against the SHA-256 pinned in `app/electron/scripts/runtimes.ts`.
+The desktop app (`apps/desktop`) ships these programs unmodified, downloaded at build time from
+their official releases and checked against the SHA-256 pinned in `apps/desktop/scripts/runtimes.ts`.
 None of them is in this repository.
 
 - [herdr-core](https://github.com/herdrdev/herdr-core) 0.1.23 (`hc`), under Apache-2.0, from
@@ -114,9 +127,9 @@ None of them is in this repository.
 The app's main process bundles [electron-updater](https://github.com/electron-userland/electron-builder)
 6.8.11 (MIT) and the packages it uses: builder-util-runtime, debug, fs-extra, has-flag, js-yaml,
 jsonfile, lazy-val, lodash.escaperegexp, lodash.isequal, ms, supports-color and universalify (MIT),
-graceful-fs and semver (ISC), and sax (Blue Oak Model License 1.0.0). Their license texts, with
+semver (ISC), and graceful-fs and sax (Blue Oak Model License 1.0.0). Their license texts, with
 their copyright notices, ship in the app as `out/THIRD_PARTY_LICENSES.txt`, which
-`app/electron/scripts/build.ts` writes from the packages the bundle took in.
+`apps/desktop/scripts/build.ts` writes from the packages the bundle took in.
 
 ## oh-my-pi figure tokens
 
@@ -129,7 +142,7 @@ Ovis's own.
 
 ## oh-my-pi theme dim colors
 
-`server/omp-input.ts` lists the `dim` colors of oh-my-pi's built-in themes (`OMP_DIM_TRUECOLOR`,
+`apps/host/agents/omp/omp-input.ts` lists the `dim` colors of oh-my-pi's built-in themes (`OMP_DIM_TRUECOLOR`,
 `OMP_DIM_256`), taken from [`can1357/oh-my-pi`](https://github.com/can1357/oh-my-pi)
 `packages/tui/src/theme/defaults.json`, `dark.json` and `light.json` (omp 18.18), under MIT,
 Copyright (c) 2025 Mario Zechner, Copyright (c) 2025-2026 Can Bölük, Copyright (c) 2026 Stencil
@@ -163,7 +176,7 @@ licenses follow. Tokyo Night Day uses folke's Apache-2.0 port, not the original 
 
 ## Legend List
 
-The chat timeline uses [`@legendapp/list`](https://github.com/LegendApp/legend-list) 3.3.5.
+The chat timeline uses [`@legendapp/list`](https://github.com/LegendApp/legend-list) 3.9.2.
 
 ```
 MIT License
@@ -191,9 +204,10 @@ SOFTWARE.
 
 ### t3code DOM reorder adaptation
 
-The web ESM entry adapts t3code's state-preserving `Element.moveBefore` approach
-from revision `bed923986fbcbe8279f23b9367efde1596bde1f9`, under the MIT License
-printed above, with this copyright notice:
+Up to `@legendapp/list` 3.3.5, Ovis's patch of the web ESM entry adapted t3code's
+state-preserving `Element.moveBefore` approach from revision
+`bed923986fbcbe8279f23b9367efde1596bde1f9`, under the MIT License printed above, with this
+copyright notice (3.9.2 reorders rows with `moveBefore` itself, and the patch no longer carries it):
 
 ```
 Copyright (c) 2026 T3 Tools Inc.
@@ -272,11 +286,20 @@ Copyright (c) 2026 T3 Tools Inc.
 - `src/lib/typography.ts`, `src/lib/settings.ts`, `src/components/SettingsAppearancePage.tsx` <-
   `apps/web/src/appearanceFonts.ts`,
   `apps/web/src/components/settings/SettingsPanels.tsx`
-- `src/components/Composer.tsx`, `src/components/Composer.css` <-
+- `src/components/Composer.tsx`, `src/components/Composer.css`, `src/components/ComposerMenu.tsx`,
+  `src/components/ComposerAttachments.tsx`, `src/components/ComposerNoteLine.tsx`,
+  `src/components/ComposerStatus.tsx`, `src/components/useComposerAttachments.ts`,
+  `src/components/ComposerControls.tsx`, `src/components/composerTaps.ts`, `src/components/useComposerFit.ts` <-
   `apps/web/src/components/chat/ComposerSurface.tsx`,
   `apps/web/src/components/chat/ComposerControl.tsx`,
   `apps/web/src/components/chat/ChatComposer.tsx`
-- `src/lib/chatScrollMemory.ts`, `src/components/ChatView.tsx` <-
+- `src/lib/chatScrollMemory.ts`, `src/components/ChatView.tsx`,
+  `src/components/ChatFallback.tsx`, `src/components/ChatTranscriptRow.tsx`,
+  `src/components/chatViewScope.ts`, `src/components/chatViewState.ts`,
+  `src/components/useChatPrompt.ts`, `src/components/useChatRestore.ts`,
+  `src/components/useConversationReads.ts`, `src/components/useOlderTurns.ts`,
+  `src/components/useReplyAnnouncement.ts`, `src/components/useScrollFollow.ts`,
+  `src/components/useSendTimings.ts`, `src/components/useShownConversation.ts` <-
   `apps/web/src/components/chat/timelineScrollAnchoring.ts`,
   `apps/web/src/components/chat/MessagesTimeline.tsx`
 - `src/lib/chatMinimap.ts`, `src/components/ChatMinimap.tsx` <-
@@ -355,11 +378,12 @@ SOFTWARE.
 ## Pierre diffs
 
 The file viewer draws a source of more than 2 000 lines as a window of rows from
-[`@pierre/diffs`](https://github.com/pierrecomputer/pierre) 1.5.2, colored in the package's own
-worker. The built client in `dist/` carries it with `@pierre/theme` 2.0.0 (its code themes) and
-`@pierre/theming` 1.0.1, all three under the Apache License 2.0, and with the packages they bundle,
-listed under [Pierre's bundled dependencies](#pierres-bundled-dependencies) below. The three Pierre
-packages ship this license; its closing lines are their copyright notice.
+[`@pierre/diffs`](https://github.com/pierrecomputer/pierre) 1.7.2, colored in the package's own
+worker. The built client in `dist/` carries it with `@pierre/theme` 2.1.0 (its code themes),
+`@pierre/theming` 1.0.2, `@pierre/highlights` 0.6.0 (its second highlighter and that one's themes)
+and `@pierre/patches` 0.0.1 (its diff and patch code), all five under the Apache License 2.0, and
+with the packages they bundle, listed under [Pierre's bundled dependencies](#pierres-bundled-dependencies)
+below. The five Pierre packages ship this license; its closing lines are their copyright notice.
 
 ```
                                  Apache License
@@ -590,6 +614,211 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 ````
 
+`@pierre/highlights` also ships this notice, for the themes it bundles:
+
+````
+# Bundled theme licenses
+
+Community themes are pruned copies of pinned Zed theme files or conversions of
+the pinned Shiki TextMate files listed below. Theme names and appearances are
+normalized to Shiki's catalog.
+
+## Sources
+
+Terminal palettes use the same pinned sources as the themes below. Exceptions:
+
+- Horizon's original repository is unavailable. Its palette comes from the
+  [Zed Horizon 0.0.1 archive](https://api.zed.dev/extensions/horizon/0.0.1/download).
+- Andromeeda's two null black entries and both Horizon themes' four null black
+  and white entries use their inherited
+  [Zed defaults at `ce48461`](https://github.com/zed-industries/zed/blob/ce48461eaadd16c65c31f835511ab96bd3b6e746/crates/theme/src/default_colors.rs).
+- LaserWave leaves ten terminal colors undefined; Slack Dark leaves all 16
+  undefined. These entries use the dark palette in
+  [VS Code at `3623f17`](https://github.com/microsoft/vscode/blob/3623f170559712f7ee16f59dfbd87c885b6a2b31/src/vs/workbench/contrib/terminal/common/terminalColorRegistry.ts).
+- Pierre's palettes come from
+  [its Zed theme](https://github.com/pierrecomputer/pierre/blob/861ce3c61e1cfeaf283d83e95a3767479e75bfee/packages/theme/zed/themes/pierre.json).
+  The vibrant variants preserve the Display P3 values in
+  [Pierre Dark Vibrant](https://github.com/pierrecomputer/pierre/blob/861ce3c61e1cfeaf283d83e95a3767479e75bfee/packages/theme/themes/pierre-dark-vibrant.json)
+  and
+  [Pierre Light Vibrant](https://github.com/pierrecomputer/pierre/blob/861ce3c61e1cfeaf283d83e95a3767479e75bfee/packages/theme/themes/pierre-light-vibrant.json).
+
+Dracula's `ffffffff` bright white value is normalized to `#ffffffff`.
+
+The Zed version is the extension version published in the
+[Zed registry](https://github.com/zed-industries/extensions) at
+`ab756766c27fca3de3d275149f6937105f464dec`. "Built in" means the theme ships
+with Zed itself. GitHub-only sources have no marketplace version.
+
+| Highlights themes                                                                      | Pinned source                                                                                                                                                                                 | Zed version                    |
+| -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `andromeeda`                                                                           | [ChocolateNao/andromeda-zed `23f6768`](https://github.com/ChocolateNao/andromeda-zed/blob/23f67684252059f46b508ae71964ad6085df552a/themes/andromeda.json)                                     | `andromeda` 0.1.2              |
+| `aurora-x`                                                                             | [iamrajjoshi/aurora `83477d4`](https://github.com/iamrajjoshi/aurora/blob/83477d4b4abc4aeca9465d9b1b56409e2cd6da97/themes/aurora.json)                                                        | `aurora-theme` 0.0.1           |
+| `ayu-dark`, `ayu-light`, `ayu-mirage`                                                  | [Zed Ayu `ce48461`](https://github.com/zed-industries/zed/blob/ce48461eaadd16c65c31f835511ab96bd3b6e746/assets/themes/ayu/ayu.json)                                                           | Built in                       |
+| `catppuccin-*`                                                                         | [catppuccin/zed `b54cb81`](https://github.com/catppuccin/zed/blob/b54cb81708d06912d50e6bb9fd2fd2103b9dda25/themes/catppuccin-mauve.json)                                                      | `catppuccin` 0.2.25            |
+| `dark-plus`, `light-plus`, `monokai`, `red`, `solarized-*`                             | [alanisme/vscode-themes-for-zed `ea65e4d`](https://github.com/alanisme/vscode-themes-for-zed/tree/ea65e4df055035888b6bd0b0c68c6986c3ce4699/themes)                                            | `vscode-classic-themes` 0.4.1  |
+| `dracula`                                                                              | [dracula/zed `92f4605`](https://github.com/dracula/zed/blob/92f46057151693648bd3acac1e0c138696f34433/themes/dracula.json)                                                                     | `dracula` 1.1.2                |
+| `everforest-dark`, `everforest-light`                                                  | [albertsko/zed-everforest `1f1c84e`](https://github.com/albertsko/zed-everforest/blob/1f1c84e081f6dcaaac7105812032086608ca7a44/themes/everforest-regular.json)                                | `everforest` 0.2.0             |
+| `github-dark`, `github-light`                                                          | [meocoder31099/Github-Classic-Theme-Zed `751146a`](https://github.com/meocoder31099/Github-Classic-Theme-Zed/blob/751146a4387066dd4e2fb7ee4ff91ab089d7c7dd/themes/github-classic.json)        | `github-classic` 0.0.3         |
+| `github-dark-default`                                                                  | [MordFustang21/zed-github-dark `dbbd661`](https://github.com/MordFustang21/zed-github-dark/blob/dbbd66167753686ff3ff627208e15f7e27a9b1f9/themes/dark-default.json)                            | `github-dark-default` 1.0.10   |
+| `github-dark-dimmed`, `github-light-default`, and both `github-*-high-contrast` themes | [PyaeSoneAungRgn/github-zed-theme `89ae5f9`](https://github.com/PyaeSoneAungRgn/github-zed-theme/blob/89ae5f92ca0bc5b96b721b69e41db83aa482cfd6/themes/github_theme.json)                      | `github-theme` 0.1.8           |
+| `gruvbox-*`                                                                            | [Zed Gruvbox `ce48461`](https://github.com/zed-industries/zed/blob/ce48461eaadd16c65c31f835511ab96bd3b6e746/assets/themes/gruvbox/gruvbox.json)                                               | Built in                       |
+| `horizon`, `horizon-bright`                                                            | [ayn2op/zed-horizon `b3cf502`](https://github.com/ayn2op/zed-horizon/blob/b3cf5022a583455f2e815c4c58996ce6dc3082f5/themes/horizon.json)                                                       | `horizon` 0.0.1                |
+| `houston`                                                                              | [rudolfjs/houston-zed `2830d5c`](https://github.com/rudolfjs/houston-zed/blob/2830d5c55d80b2c2bce44b184f2370f814509f1f/themes/houston.json)                                                   | GitHub only; manifest 0.2.0    |
+| `kanagawa-*`                                                                           | [ethangilmore/zed-kanagawa `45b4295`](https://github.com/ethangilmore/zed-kanagawa/blob/45b4295e708a5720d75514013a20a00917d50cc5/themes/Kanagawa.json)                                        | `kanagawa-themes` 0.1.2        |
+| `material-theme*`                                                                      | [Codextor/zed-material-theme `e4145b6`](https://github.com/Codextor/zed-material-theme/blob/e4145b69351b773ba8c9c8b0c44e7d89faacbfee/themes/material-theme.json)                              | `material-theme` 0.0.1         |
+| `min-dark`, `min-light`                                                                | [phibr0/zed-min-theme `0efe9ac`](https://github.com/phibr0/zed-min-theme/blob/0efe9ac439bd27ceb19d6506ed4986d9f348e216/themes/min-theme.json)                                                 | `min-theme` 0.2.2              |
+| `night-owl`, `night-owl-light`                                                         | [elGusto/night-owlz `29b5fed`](https://github.com/elGusto/night-owlz/blob/29b5fedfee923b2598d97520962215d26d51d67d/themes/NightOwl.json)                                                      | `night-owlz` 0.0.5             |
+| `nord`                                                                                 | [mikasius/zed-nord-theme `d0b459c`](https://github.com/mikasius/zed-nord-theme/blob/d0b459c49797aec598622bed992537e4a83688da/themes/nord.json)                                                | `nord` 0.1.7                   |
+| `one-dark-pro`                                                                         | [hadez8877/one-dark-pro-enhanced `0411a00`](https://github.com/hadez8877/one-dark-pro-enhanced/blob/0411a00f702b609746a29c49e2796d6993e9f461/themes/oneDark-Pro.json)                         | `one-dark-pro-enhanced` 0.0.12 |
+| `one-light`                                                                            | [Stelath/zed-atom-one-theme `ed0513f`](https://github.com/Stelath/zed-atom-one-theme/blob/ed0513f0655ec72ffcfd33e87e31fb0a06c28948/themes/one-light.json)                                     | `atom-one-theme` 0.1.0         |
+| `plastic`                                                                              | [ibnuh/zed-plastic-theme `98c34dc`](https://github.com/ibnuh/zed-plastic-theme/blob/98c34dc4b59c65d64a9410aa25e4f66be0918cf8/themes/plastic.json)                                             | `plastic-theme` 1.0.0          |
+| `rose-pine*`                                                                           | [rose-pine/zed `2c7b4ee`](https://github.com/rose-pine/zed/tree/2c7b4ee61c78334f8f1e9960d1d9e44d447ee9ef/themes)                                                                              | `rose-pine-theme` 1.5.0        |
+| `snazzy-light`                                                                         | [seyhajin/zed-snazzy-light `1d54608`](https://github.com/seyhajin/zed-snazzy-light/blob/1d54608af795053e47d4151612c56b49aff6ed9b/themes/snazzy-light.json)                                    | `snazzy-light` 0.1.0           |
+| `synthwave-84`                                                                         | [hydepwns/synthwave84-zed `332a002`](https://github.com/hydepwns/synthwave84-zed/blob/332a002eb64bece661585607fd59d3f9b4250acf/themes/synthwave84.json)                                       | `synthwave84` 0.2.0            |
+| `tokyo-night`                                                                          | [ssaunderss/zed-tokyo-night `6d731d0`](https://github.com/ssaunderss/zed-tokyo-night/blob/6d731d0724a6fa487f9031cbb4f8db0b80769568/themes/tokyo-night.json)                                   | `tokyo-night` 0.8.0            |
+| `vesper`                                                                               | [bdsqqq/vesper-zed `4ae700c`](https://github.com/bdsqqq/vesper-zed/blob/4ae700c4a2a279c722bdd6c63409a701b4a3236e/themes/vesper-dark.json)                                                     | `vesper` 0.0.2                 |
+| `vitesse-black`, `vitesse-dark`, `vitesse-light`                                       | [colinlienard/zed-vitesse-theme-refined `a2b193e`](https://github.com/colinlienard/zed-vitesse-theme-refined/blob/a2b193ec9e5d36a05de4385b127c94597b025b46/themes/vitesse-theme-refined.json) | `vitesse-theme-refined` 0.5.0  |
+
+No suitable licensed Zed port was available for `dracula-soft`, `laserwave`,
+`poimandres`, `slack-dark`, or `slack-ochin`. Those files use the corresponding
+sources from
+[`tm-themes@1.12.10`](https://github.com/shikijs/textmate-grammars-themes/blob/950dad95387e73a8b2ae36aed2ef19b8a4419f10/packages/tm-themes/index.js),
+converted with
+[Zed's scope mapping](https://github.com/zed-industries/zed/blob/ce48461eaadd16c65c31f835511ab96bd3b6e746/crates/theme_importer/src/vscode/syntax.rs).
+
+Missing syntax captures in the other community ports are supplemented from their
+corresponding TextMate themes at the same `tm-themes@1.12.10` pin. Existing Zed
+palette choices are retained. Pierre and the Aurora substitute use colors from
+their own palettes for missing captures.
+
+The Zed registry's `aurora-theme` is an MIT-licensed substitute, not an Aurora X
+port. The original Aurora X source is GPL-3.0-only; bundling it would require
+GPL-3.0 distribution terms, contrary to this package's Apache-2.0-only policy.
+
+## MIT themes
+
+Copyright notices retained from the sources:
+
+- Andromeda: Copyright (c) 2017 <eliverlara@gmail.com>; Zed port Copyright (c)
+  2025 Andrey L.
+- Aurora: Copyright (c) 2026 Raj Joshi
+- Ayu: Copyright (c) 2016 Ike Ku
+- Catppuccin: Copyright (c) 2021 Catppuccin
+- Dracula: Copyright (c) 2016 Dracula Theme; Zed port Copyright (c) 2023 Dracula
+  Theme
+- Everforest: Copyright (c) 2020 sainnhe; Zed port Copyright (c) 2025 Albert
+  Skonieczny
+- GitHub Classic: Copyright (c) 2020 Primer; Zed port Copyright (c) 2021
+  Catppuccin
+- GitHub Theme: Copyright (c) 2020 Primer; Zed port Copyright (c) 2025 Pyae Sone
+  Aung
+- Gruvbox: the original palette is by Pavel Pertsev. Zed's theme-local MIT
+  license contains the unfilled line `Copyright (c) <YEAR> <COPYRIGHT HOLDER>`
+- Horizon: Copyright (c) 2018 Jonathan Olaleye; Zed port Copyright (c) 2024
+  Ayyan
+- Houston: Copyright (c) 2022 The Astro Technology Company; Copyright (c) 2026
+  github.com/rudolfjs
+- Kanagawa: Copyright (c) 2021 Tommaso Laurenzi; Zed port Copyright (c) 2024
+  Ethan Gilmore
+- LaserWave: Copyright (c) 2019 Jared Jones
+- Min: Copyright (c) 2018-2021 Miguel Solorio; Zed port Copyright (c) 2024
+  Phillip
+- Night Owl: Copyright (c) 2018 Sarah Drasner
+- Nord: Copyright (c) 2016-present Sven Greb <development@svengreb.de>
+  (https://www.svengreb.de); Zed port Copyright (c) 2025 Sergei Metlenkin
+- One Dark Pro: Copyright (c) 2013-2022 Binaryify; Zed port Copyright (c) 2025
+  /devs/hadez
+- One Light: Copyright (c) 2015 Mahmoud Ali; Zed port Copyright (c) 2026 Alex
+- Plastic: Copyright (c) 2017-present, Will Stone; Zed port Copyright (c) 2026
+  Ibnuh
+- Poimandres: Copyright (c) 2023 drcmda
+- Rosé Pine: Copyright (c) Rosé Pine
+- Slack: Copyright (c) 2017 Felipe Mendes
+- Snazzy Light: Copyright (c) 2020 Florian Reuschel; Zed port Copyright (c) 2026
+  Christophe TES
+- Synthwave84: Copyright (c) 2019 Robb Owen; Zed port Copyright (c) 2025 DROO
+- TextMate theme collection: Copyright (c) 2021 Pine Wu; Copyright (c) 2023
+  Anthony Fu
+- Tokyo Night: Copyright (c) 2018-present Enkia; Zed port Copyright (c) 2024
+  Austin Saunders
+- Vesper: Copyright (c) 2023 Rauno Freiberg; Zed port Copyright (c) 2024 Igor
+  Bedesqui
+- Vitesse: Copyright (c) 2020 Primer; Copyright (c) 2021 Anthony Fu; Zed port
+  Copyright (c) 2024 Colin Lienard
+- VS Code Classics: Copyright (c) 2015 - present Microsoft Corporation; Zed port
+  Copyright (c) 2026 alanisme
+
+```text
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+## Apache-2.0 themes
+
+`github-dark-default` and the Material themes are Apache-2.0. The Material
+themes retain Copyright 2017 Mattia Astorino. `github-dark-default` also derives
+from the MIT-licensed GitHub/Primer theme credited above. Highlights extracts
+individual themes and prunes unused Zed style properties. The full Apache-2.0
+text is included in the package's [`LICENSE.md`](./LICENSE.md).
+````
+
+`@pierre/patches` also ships this notice, for the code it ports from jsdiff:
+
+````
+This project includes code ported from
+[jsdiff](https://github.com/kpdecker/jsdiff). The Myers diff, the tokenizers,
+and the patch format in `src/` follow jsdiff's logic, so that the results match
+it.
+
+Original license for `jsdiff`:
+
+```
+BSD 3-Clause License
+
+Copyright (c) 2009-2015, Kevin Decker <kpdecker@gmail.com>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+````
+
 ### Pierre's bundled dependencies
 
 The chunks of `@pierre/diffs` in `dist/` carry the code below. Each license text follows once,
@@ -597,7 +826,7 @@ under the packages that share it, with every copyright line the packages ship.
 
 | Package | Upstream | Version | License |
 |---|---|---|---|
-| shiki, @shikijs/core, @shikijs/engine-javascript, @shikijs/engine-oniguruma, @shikijs/langs, @shikijs/primitive, @shikijs/themes, @shikijs/transformers, @shikijs/types | https://github.com/shikijs/shiki | 4.5.0 | MIT |
+| shiki, @shikijs/core, @shikijs/engine-javascript, @shikijs/engine-oniguruma, @shikijs/langs, @shikijs/primitive, @shikijs/themes, @shikijs/types | https://github.com/shikijs/shiki | 4.5.0 | MIT |
 | @shikijs/vscode-textmate | https://github.com/shikijs/vscode-textmate | 10.0.2 | MIT |
 | diff (jsdiff) | https://github.com/kpdecker/jsdiff | 9.0.0 | BSD 3-Clause |
 | lru_map | https://github.com/rsms/js-lru | 0.4.1 | MIT |
@@ -631,7 +860,7 @@ under the packages that share it, with every copyright line the packages ship.
 | trim-lines | https://github.com/wooorm/trim-lines | 3.0.1 | MIT |
 | zwitch | https://github.com/wooorm/zwitch | 2.0.4 | MIT |
 
-#### Shiki 4.5.0: shiki, @shikijs/core, @shikijs/engine-javascript, @shikijs/engine-oniguruma, @shikijs/langs, @shikijs/primitive, @shikijs/themes, @shikijs/transformers, @shikijs/types
+#### Shiki 4.5.0: shiki, @shikijs/core, @shikijs/engine-javascript, @shikijs/engine-oniguruma, @shikijs/langs, @shikijs/primitive, @shikijs/themes, @shikijs/types
 
 ```
 MIT License
@@ -1600,7 +1829,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ## libghostty-vt
 
-`shared/ghostty/ghostty-vt.wasm` is libghostty-vt from [Ghostty](https://github.com/ghostty-org/ghostty) at
+`packages/ghostty-wasm/ghostty-vt.wasm` is libghostty-vt from [Ghostty](https://github.com/ghostty-org/ghostty) at
 commit e95bed6, built for wasm32 by `scripts/ghostty-vt/build.sh` with `kitty-on-wasm.patch`
 (Kitty graphics on, file media off), `screen-generation.patch` (a read-only screen generation
 for TUI selections) and `erase-ends-wrap.patch` (ends soft wraps on erases and line feeds as in xterm),
@@ -2014,8 +2243,8 @@ Copyright 2024 Mozilla Foundation, under the Apache License 2.0, whose full text
 
 ## Mermaid
 
-The chat's diagrams and the file viewer's are drawn by [Mermaid](https://github.com/mermaid-js/mermaid),
-which `dist/` carries as its own chunk. Its bundled dependencies keep their own licenses, which
+The chat's diagrams and the file viewer's are drawn by [Mermaid](https://github.com/mermaid-js/mermaid)
+(`mermaid` 12.1.0), which `dist/` carries as its own chunk. Its bundled dependencies keep their own licenses, which
 [Mermaid's repository](https://github.com/mermaid-js/mermaid) lists.
 
 ```
@@ -2044,8 +2273,10 @@ SOFTWARE.
 
 ## elkjs
 
-Mermaid's bundled layout engine includes [elkjs 0.9.3](https://github.com/kieler/elkjs),
-under the [Eclipse Public License 2.0](https://www.eclipse.org/legal/epl-2.0/).
+Mermaid's bundled layout engine includes [elkjs 0.12.2](https://github.com/kieler/elkjs), which is
+offered under the Eclipse Public License 2.0 or GPL-3.0-or-later. Ovis elects the
+[Eclipse Public License 2.0](https://www.eclipse.org/legal/epl-2.0/) and distributes elkjs under it,
+unmodified.
 
 Copyright (c) 2017 Kiel University and others.
 
@@ -2649,4 +2880,127 @@ schemes in d3-scale-chromatic.
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+```
+
+## Runtime packages under the MIT license
+
+`dist/`, the server and the mobile shell carry these packages, unmodified, under the MIT license below,
+with these copyright notices:
+
+- `react` and `react-dom` 19.3.0: `Copyright (c) Meta Platforms, Inc. and affiliates.`
+- `katex` 0.18.9: `Copyright (c) 2013-2020 Khan Academy and other contributors`
+- `qrcode-generator` 2.0.4: `Copyright (c) 2009 Kazuhiko Arase`
+- `@sindresorhus/slugify` 2.2.1: `Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com)`
+- `khroma` 2.1.0 (through Mermaid): `Copyright (c) 2019-present Fabio Spampinato, Andrew Maney`
+- `@capacitor/core`, `@capacitor/android` and `@capacitor/ios` 8.5.3: `Copyright (c) 2017-present Drifty Co.`
+- `@capacitor/barcode-scanner` 3.1.3: `Copyright (c) 2024 OutSystems`
+
+```
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Lucide
+
+The app's icons come from [lucide-react](https://github.com/lucide-icons/lucide) 1.47.0, unmodified:
+
+```
+ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+---
+
+The following Lucide icons are derived from the Feather project:
+
+airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circle, arrow-down-left, arrow-down-right, arrow-down, arrow-left-circle, arrow-left, arrow-right-circle, arrow-right, arrow-up-circle, arrow-up-left, arrow-up-right, arrow-up, at-sign, calendar, cast, check, chevron-down, chevron-left, chevron-right, chevron-up, chevrons-down, chevrons-left, chevrons-right, chevrons-up, circle, clipboard, clock, code, columns, command, compass, corner-down-left, corner-down-right, corner-left-down, corner-left-up, corner-right-down, corner-right-up, corner-up-left, corner-up-right, crosshair, database, divide-circle, divide-square, dollar-sign, download, external-link, feather, frown, hash, headphones, help-circle, info, italic, key, layout, life-buoy, link-2, link, loader, lock, log-in, log-out, maximize, meh, minimize, minimize-2, minus-circle, minus-square, minus, monitor, moon, more-horizontal, more-vertical, move, music, navigation-2, navigation, octagon, pause-circle, percent, plus-circle, plus-square, plus, power, radio, rss, search, server, share, shopping-bag, sidebar, smartphone, smile, square, table-2, tablet, target, terminal, trash-2, trash, triangle, tv, type, upload, x-circle, x-octagon, x-square, x, zoom-in, zoom-out
+
+The MIT License (MIT) (for the icons listed above)
+
+Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## web-push
+
+The server sends Web Push notifications with [web-push](https://github.com/web-push-libs/web-push)
+3.6.7, unmodified, under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/). Its source is
+published on npm and at the link above.
+
+Copyright 2015 Marco Castelluccio.
+
+## FAP link contract
+
+`packages/fap-link/link.ts` states the Link (`hello`, `call`, `subscribe`, `close`) and its pipe
+frames as the public FAP specification describes them,
+[sisyphuslabs/fap](https://github.com/sisyphuslabs/fap) at revision
+`4a91ea69030fc625cc74df02824c151fed382f0b` (`docs/protocol/link.mdx`, `docs/protocol/events.mdx`, `schema/ops.json` and `schema/events.json`), under the MIT
+license below. The type shapes follow those documents; no code was copied.
+
+```
+MIT License
+
+Copyright (c) 2026 Sisyphus Labs
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```

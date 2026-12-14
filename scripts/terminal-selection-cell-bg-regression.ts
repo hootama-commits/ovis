@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { herdrRpc } from "../server/herdr/client.ts";
-import { contrastRatio } from "../src/lib/terminalFold.ts";
+import { herdrRpc } from "../apps/host/herdr/client.ts";
+import { contrastRatio } from "../apps/web/src/lib/terminalFold.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 import { shownRow, shownRows } from "./shown-rows.ts";
 
@@ -57,24 +57,14 @@ setInterval(() => {}, 1 << 30);
     await page.locator(shownRows(), { hasText: "ROWS_READY" }).waitFor();
     await page.evaluate(() => document.fonts.ready.then(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))));
 
+    // a cell's centre from the grid's own cell size and the row's place, whichever renderer draws the text: the rows'
+    // text is laid out by the browser, and under WebGL2 it is a mirror whose wide characters keep their font's width
     const cellCentre = (row: string, column: number) => page.evaluate(([text, at, rowSelector]) => {
       const element = [...document.querySelectorAll<HTMLElement>(rowSelector)].find((candidate) => candidate.textContent?.includes(text))!;
-      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-      const glyph = (wanted: string): DOMRect => {
-        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-          const index = node.textContent!.indexOf(wanted);
-          if (index < 0) continue;
-          const range = document.createRange();
-          range.setStart(node, index);
-          range.setEnd(node, index + 1);
-          return range.getBoundingClientRect();
-        }
-        throw new Error(`no ${wanted} in the row`);
-      };
-      const first = glyph(text);
-      walker.currentNode = element;
-      const width = (glyph("NORMAL").left - first.left) / 23;
-      return { x: first.left + width * (at + 0.5), y: first.top + first.height / 2, width };
+      const layer = element.closest(".ghostty-layer") ?? document.querySelector(".pane-terminal .ghostty-layer")!;
+      const width = parseFloat(getComputedStyle(layer).getPropertyValue("--ghostty-cw"));
+      const left = layer.getBoundingClientRect().left, box = element.getBoundingClientRect();
+      return { x: left + width * (at + 0.5), y: box.top + box.height / 2, width };
     }, [row, column, shownRow()] as const);
 
     // the app's CSP refuses a data: URL, so the screenshot is decoded in a blank page of its own
@@ -83,6 +73,12 @@ setInterval(() => {}, 1 << 30);
       // xterm's own renderer highlights coloured cells: measured after a fallback to it, the test would prove nothing
       assert.equal(await page.evaluate(() => document.querySelector<HTMLElement>(".pane-terminal")?.dataset["renderer"]), "ghostty",
         "libghostty draws the pane at every measurement");
+      // and with the text layer the run asked for (scripts/app-context.ts), at every measurement
+      const asked = process.env["OVIS_TEST_RENDERER"];
+      if (asked === "webgl2" || asked === "dom") {
+        assert.equal(await page.evaluate(() => document.querySelector<HTMLElement>(".pane-terminal")?.dataset["rendererKind"]), asked,
+          `the pane draws with the ${asked} this run asked for`);
+      }
       const shot = (await page.screenshot()).toString("base64");
       return decoder.evaluate(async ([data, at]) => {
         const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob());
@@ -132,13 +128,25 @@ setInterval(() => {}, 1 << 30);
       check(near(selected[index]!, plain), `the ${probe.name} shows the selection colour ${plain}, not ${selected[index]}`);
     });
     check(near(selected[PROBES.length]!, PROBES[truecolor]!.own!), `a coloured cell outside the selection keeps its colour (${selected[PROBES.length]})`);
-    const dark = await page.evaluate(([rowSelector]) => {
-      const row = [...document.querySelectorAll<HTMLElement>(rowSelector)].find((candidate) => candidate.textContent?.includes("DARK-ON-LIGHT"))!;
-      const glyphs = [...row.querySelectorAll<HTMLElement>("span")].find((span) => span.textContent?.startsWith("DARK"))!;
-      return getComputedStyle(glyphs).color;
-    }, [shownRow()] as const);
+    // the selected letter's ink as drawn, whichever renderer drew it. A blank selected cell of the same light run shows
+    // the selection, not the run's own light background; the letter's cell then holds ink unlike that background, and
+    // its darkest pixels are the ink read against it
+    const [blankSelected] = await pixels([await cellCentre("DARK-ON-LIGHT-TEXT", 19)]);
+    check(near(blankSelected!, boxRgb), `a blank selected cell of the light run shows the selection ${boxRgb.join(",")}, not ${blankSelected!.join(",")}`);
+    const letterCell = await cellCentre("DARK-ON-LIGHT-TEXT", 0);
+    const letterPixels = await pixels(Array.from({ length: 49 }, (_, i) => ({ x: letterCell.x + ((i % 7) - 3) * letterCell.width / 8, y: letterCell.y + (Math.floor(i / 7) - 3) * letterCell.width / 5 })));
+    const far = (pixel: Rgb): number => pixel.reduce((sum, value, i) => sum + Math.abs(value - blankSelected![i]!), 0);
+    const inked = letterPixels.filter((pixel) => far(pixel) >= 60);
+    // a drawn letter leaves the selection showing around its strokes: a cell all of one other colour is a fill, not ink
+    const around = letterPixels.filter((pixel) => far(pixel) <= 9).length;
+    check(inked.length >= 3 && around >= 10, `the selected letter is drawn on the selection: ${inked.length} of its cell's samples are ink, ${around} show the selection`);
+    check(!letterPixels.some((pixel) => near(pixel, [230, 230, 230])), "no light fill is left in the selected letter's cell");
+    const luminance = (pixel: Rgb): number => 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
+    const inkRgb = inked.length > 0 ? inked.reduce((best, pixel) => (luminance(pixel) < luminance(best) ? pixel : best)) : blankSelected!;
+    const dark = `rgb(${inkRgb.join(", ")})`;
     const hex = (rgb: string): string => `#${rgb.match(/\d+/g)!.slice(0, 3).map((n) => Number(n).toString(16).padStart(2, "0")).join("")}`;
-    const darkContrast = contrastRatio(hex(dark), hex(box))!;
+    // against the selection as drawn next to it
+    const darkContrast = contrastRatio(hex(dark), hex(`rgb(${blankSelected!.join(", ")})`))!;
     check(darkContrast >= MINIMUM_CONTRAST - 0.05, `selected text is readable on the selection: ${dark} on ${box} is ${darkContrast.toFixed(2)}:1`);
 
     await page.mouse.click(bottom.x, bottom.y + bottom.width * 6);

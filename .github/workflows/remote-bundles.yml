@@ -2,17 +2,31 @@ name: Remote PC bundles
 on:
   pull_request:
     paths:
+      - 'apps/host/**'
+      - 'apps/cli/**'
       - 'server/**'
-      - 'shared/**'
+      - 'packages/hc/**'
+      # No host, CLI or legacy server notes ship in the bundle. Packages are added below.
+      - '!**/*.md'
+      - 'packages/protocol/**'
+      - 'packages/crypto/**'
+      - 'packages/mux/**'
+      - 'packages/ghostty-wasm/**'
       # no bundle carries a unit test or a note: the Windows smoke's own test file is the one they run
       - '!server/**/*.test.ts'
-      - '!shared/**/*.test.ts'
-      - '!server/**/*.md'
-      - 'server/windows-native.test.ts'
+      - '!apps/host/**/*.test.ts'
+      - '!apps/cli/**/*.test.ts'
+      - '!packages/protocol/**/*.test.ts'
+      - '!packages/crypto/**/*.test.ts'
+      - '!packages/mux/**/*.test.ts'
+      - '!packages/ghostty-wasm/**/*.test.ts'
+      - '!packages/hc/**/*.test.ts'
+      - 'apps/host/services/machines/windows-native.test.ts'
       - 'scripts/build-remote-bundle.ts'
+      - 'scripts/remote-bundle-assets.ts'
+      - 'scripts/release-asset.ts'
       - 'scripts/server-artifact.ts'
       - 'scripts/install-*-integration.ts'
-      - 'integrations/**'
       - 'scripts/remote-bundle-smoke.ts'
       - 'scripts/pty-sidecar.ts'
       - 'crates/pty-sidecar/**'
@@ -59,6 +73,10 @@ jobs:
           cache: none
       - run: bun install --frozen-lockfile
       - run: bun run typecheck && bun run build
+      - name: Pinned bundle herdr
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bun ./scripts/remote-bundle-assets.ts
       - run: bun scripts/pty-sidecar.ts build ${{ matrix.pty }} pty-sidecar
       - run: bun run scripts/build-remote-bundle.ts
       - run: bun run scripts/remote-bundle-smoke.ts
@@ -69,15 +87,20 @@ jobs:
   # A pull request's Linux job also assembles the Windows bundle that smoke-windows starts and runs the SSH checks:
   # what bundle-windows and ssh do for a tag or a manual run, on one hosted runner instead of three. Each part runs
   # whatever became of the others, as it did in a job of its own: the Windows bundle goes up first, and smoke-windows
-  # starts on its upload, not on this job's result.
+  # starts on its upload, not on this job's result. A same-repository pull request's job takes CI_LIGHT_LABELS' runners (the
+  # cloud VMs, say) instead of GitHub's hosted queue; a fork's, any other event's and every job while the variable is unset
+  # stay on ubuntu-24.04. That pull-request form keeps release's artifacts hosted: release never runs for a pull request
+  # (scripts/privileged-jobs-workflow.test.ts). The password flow needs Docker, which those runners lack: ssh-password runs it
+  # GitHub-hosted on this job's Linux bundle, and remote-checks fails the run when it did not pass.
   bundle-linux:
     if: github.event_name == 'pull_request'
     timeout-minutes: 20
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_LIGHT_LABELS || '"ubuntu-24.04"') }}
     env:
       HERDR_BUNDLE_PTY_SIDECAR: ${{ github.workspace }}/pty-sidecar/ovis-pty-sidecar-linux-x64
     outputs:
       windows: ${{ steps.windows-artifact.outputs.artifact-id }}
+      linux: ${{ steps.linux-artifact.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -104,11 +127,24 @@ jobs:
       - id: pty-host
         if: "!cancelled() && steps.common.outcome == 'success'"
         run: bun scripts/pty-sidecar.ts build linux-x64 pty-sidecar
-      - id: linux-bundle
+      - id: linux-assets
+        name: Pinned bundle herdr
         if: "!cancelled() && steps.pty-host.outcome == 'success'"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bun ./scripts/remote-bundle-assets.ts
+      - id: linux-bundle
+        if: "!cancelled() && steps.linux-assets.outcome == 'success'"
         run: bun run scripts/build-remote-bundle.ts
       - if: "!cancelled() && steps.linux-bundle.outcome == 'success'"
         run: bun run scripts/remote-bundle-smoke.ts
+      # the Linux bundle as built, for ssh-password's password flow
+      - id: linux-artifact
+        if: "!cancelled() && steps.linux-bundle.outcome == 'success'"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: remote-linux-x64
+          path: remote-bundles/*
       # the SSH checks on that Linux bundle, with its Rust PTY host, as the ssh job's, whatever became of the smoke
       - name: OpenSSH server
         if: "!cancelled() && steps.linux-bundle.outcome == 'success'"
@@ -116,9 +152,44 @@ jobs:
       - name: SSH integration
         if: "!cancelled() && steps.linux-bundle.outcome == 'success'"
         run: bash scripts/ci-ssh-checks.sh integration
-      - name: SSH password in a disposable container
-        if: "!cancelled() && steps.linux-bundle.outcome == 'success'"
-        run: bash scripts/ci-ssh-checks.sh password
+  # the password flow on bundle-linux's Linux bundle, where Docker is: GitHub-hosted, whatever runner built the bundle
+  ssh-password:
+    name: SSH password in a disposable container
+    needs: bundle-linux
+    if: "!cancelled() && needs.bundle-linux.outputs.linux != ''"
+    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: remote-linux-x64
+          path: remote-bundles
+      # the bundle under test is this run's: without its manifest the flow would fetch the published release instead
+      - name: This run's Linux bundle
+        run: test -s remote-bundles/manifest-linux-x64.json
+      # straight to the flow, not ci-ssh-checks.sh password, which skips where Docker is missing: here it must run
+      - run: bun run scripts/ssh-password-docker.ts
+  # One result for a pull request's bundle checks: it fails unless the Linux bundle, its password flow and the Windows
+  # smoke all passed, so a skipped or missing password check never reads as a pass.
+  remote-checks:
+    name: Remote bundle checks
+    needs: [bundle-linux, ssh-password, smoke-windows]
+    if: "always() && github.event_name == 'pull_request'"
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_LIGHT_LABELS || '"ubuntu-24.04"') }}
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "bundle-linux, ssh-password, smoke-windows: $RESULTS"
+          [ "$RESULTS" = "success success success" ]
   bundle-windows:
     if: github.event_name != 'pull_request'
     timeout-minutes: 20
@@ -162,13 +233,13 @@ jobs:
         run: curl.exe -fsSLo install.cmd https://herdr.dev/install.cmd && install.cmd && del install.cmd
       - run: bun run scripts/remote-bundle-smoke.ts
         shell: pwsh
-      # what only a real Windows PC shows: its process table and its path rules (server/windows-native.test.ts)
+      # what only a real Windows PC shows: its process table and its path rules (apps/host/services/machines/windows-native.test.ts)
       - run: bun install --frozen-lockfile
       - name: Windows-only code on Windows
         shell: pwsh
         env:
           HERDR_TEST_MODE: unit
-        run: bun test ./server/windows-native.test.ts
+        run: bun test ./apps/host/services/machines/windows-native.test.ts
   ssh:
     if: github.event_name != 'pull_request'
     timeout-minutes: 20
@@ -183,13 +254,24 @@ jobs:
         with:
           bun-version: 1.4.4
           no-cache: true
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      # read-only, and release waits for this job: the tag's commit holds no pending gate's first half without its rest
+      # (scripts/release-gates-workflow.test.ts). Here rather than in a job of its own, whose Bun pin would count as a
+      # bundle input (release-guards.ts bunPins).
+      - name: Check the release gates on the tag's commit
+        env:
+          SHA: ${{ github.sha }}
+        run: bun scripts/release-guards.ts --gates-at "$SHA" --artifact host,bridge
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           package-manager-cache: false
       - name: OpenSSH server
         run: bash scripts/ci-ssh-checks.sh server
       - run: bun install --frozen-lockfile && bun run build
+      - name: Pinned bundle herdr
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bun ./scripts/remote-bundle-assets.ts
       - run: bun scripts/pty-sidecar.ts build linux-x64 pty-sidecar
       - run: bun run scripts/build-remote-bundle.ts
       - name: SSH integration

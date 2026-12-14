@@ -1,0 +1,39 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "exactOptionalPropertyTypes": true,
+    "lib": [
+      "ES2022",
+      "ES2024.Promise",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [],
+    "composite": true,
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": ".",
+    "outDir": "../../.tsbuild/protocol-web",
+    "tsBuildInfoFile": "../../.tsbuild/protocol-web.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "../crypto/tsconfig.web.json"
+    }
+  ],
+  "include": [
+    "**/*.ts",
+    "**/*.json"
+  ],
+  "exclude": [
+    "**/*.test.ts",
+    "**/*test-helpers.ts",
+    "**/*.fixture.ts",
+    "package.json",
+    "desktop-command-listener.ts",
+    "desktop-process.ts",
+    "gjc-native.ts",
+    "user-home.ts"
+  ]
+}

@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser } from "playwright-core";
-import { workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import { workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { saveEvidence, withBrowserPage } from "./browser-page.ts";
 import { openLens } from "./header-lens.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
@@ -105,7 +105,9 @@ export async function checkHeaderLensSwitch(browser: Browser, origin: string, ev
           qa.releaseMedia = () => { qa.holdMedia = false; for (const run of qa.heldMedia.splice(0)) run(); };
           const add = MediaQueryList.prototype.addEventListener;
           MediaQueryList.prototype.addEventListener = function (this: MediaQueryList, type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions) {
-            if (type !== "change" || !listener) return add.call(this, type, listener, options);
+            // a null listener adds nothing (addEventListener ignores it)
+            if (!listener) return;
+            if (type !== "change") return add.call(this, type, listener, options);
             const query = this;
             const wrapped = (event: Event) => {
               const deliver = () => typeof listener === "function" ? listener.call(query, event) : listener.handleEvent(event);

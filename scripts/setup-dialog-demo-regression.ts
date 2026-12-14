@@ -806,7 +806,7 @@ try {
       sessionStorage.setItem("seeded", "1");
     }, [WELCOME] as const);
     const page = await context.newPage();
-    // the fictional phone waits until it is let go (site/demo/transport.ts `demo_pairing=held`)
+    // the fictional phone waits until it is let go (apps/web/site/demo/pcRoutes.ts `demo_pairing=held`)
     await page.goto(`${root}?demo_devices=empty&demo_via=device&demo_pairing=held`);
     const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
     for (const heading of ["Pick an agent", "Pick a look"]) {

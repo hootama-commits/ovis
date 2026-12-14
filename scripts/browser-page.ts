@@ -6,27 +6,27 @@ import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 
 export interface BrowserPageOptions {
-  readonly viewport?: { width: number; height: number };
-  readonly width?: number;
-  readonly height?: number;
+  readonly viewport?: { width: number; height: number } | undefined;
+  readonly width?: number | undefined;
+  readonly height?: number | undefined;
   /**
    * A touch phone: `isMobile` and `hasTouch` at the default scale of 1, and 390x844 unless sized otherwise. Never
    * inferred from the width; a script that wants a device scale passes `deviceScaleFactor` in `contextOptions`.
    */
-  readonly phone?: boolean;
-  readonly theme?: "light" | "dark";
-  readonly language?: string;
-  readonly settings?: Record<string, unknown> | false;
-  readonly preserveSettings?: boolean;
-  readonly storage?: Record<string, string>;
-  readonly contextOptions?: BrowserContextOptions;
-  readonly timeoutMs?: number;
-  readonly consoleErrors?: boolean;
-  readonly url?: string;
-  readonly waitUntil?: "load" | "domcontentloaded" | "networkidle" | "commit";
-  readonly waitForLive?: boolean | string;
-  readonly checkErrors?: boolean | string;
-  readonly beforeGoto?: (page: Page, context: BrowserContext) => Promise<void>;
+  readonly phone?: boolean | undefined;
+  readonly theme?: "light" | "dark" | undefined;
+  readonly language?: string | undefined;
+  readonly settings?: Record<string, unknown> | false | undefined;
+  readonly preserveSettings?: boolean | undefined;
+  readonly storage?: Record<string, string> | undefined;
+  readonly contextOptions?: BrowserContextOptions | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly consoleErrors?: boolean | undefined;
+  readonly url?: string | undefined;
+  readonly waitUntil?: "load" | "domcontentloaded" | "networkidle" | "commit" | undefined;
+  readonly waitForLive?: boolean | string | undefined;
+  readonly checkErrors?: boolean | string | undefined;
+  readonly beforeGoto?: ((page: Page, context: BrowserContext) => Promise<void>) | undefined;
 }
 
 export interface BrowserPageSession {
@@ -70,7 +70,8 @@ export async function waitUntil(check: () => boolean | Promise<boolean>, label: 
 }
 
 export async function launchBrowser(args: string[] = ["--no-sandbox"], ignoreDefaultArgs?: string[]): Promise<Browser> {
-  return chromium.launch({ executablePath: chromePath(), headless: process.env["HEADED"] !== "1", args, ignoreDefaultArgs });
+  // Playwright reads an undefined option as absent; its LaunchOptions do not say so under exactOptionalPropertyTypes
+  return chromium.launch({ executablePath: chromePath(), headless: process.env["HEADED"] !== "1", args, ignoreDefaultArgs: ignoreDefaultArgs as string[] });
 }
 
 export async function withBrowser<T>(args: string[] | undefined, run: (browser: Browser) => Promise<T>, ignoreDefaultArgs?: string[]): Promise<T> {

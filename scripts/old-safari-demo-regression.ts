@@ -1,6 +1,6 @@
 /**
  * The app on a browser older than the built-ins it calls (#2513): it runs from Safari 16.4, so each
- * newer one it uses must be there by the time a module runs (src/lib/builtins.ts). Each page here
+ * newer one it uses must be there by the time a module runs (apps/web/src/lib/builtins.ts). Each page here
  * loses those built-ins before the app's script runs, as Safari 16.4 to 17.3 lacks them, and a chat
  * pane and a terminal pane must both draw with no "can't be shown" and no uncaught error. No herdr
  * session and no user state: the demo build on a loopback server on port 0 under the app's
@@ -10,8 +10,8 @@ import { devices } from "playwright-core";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import panes from "../site/demo/fixtures/panes.json";
-import { CONTENT_SECURITY_POLICY } from "../server/static.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import { CONTENT_SECURITY_POLICY } from "../apps/host/routes/static.ts";
 import { shownRows } from "./shown-rows.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 

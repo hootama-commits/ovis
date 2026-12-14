@@ -4,14 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { build as viteBuild } from "vite";
-import { CONTENT_SECURITY_POLICY } from "../server/static.ts";
+import { CONTENT_SECURITY_POLICY } from "../apps/host/routes/static.ts";
 import { chromePath } from "./chrome-path.ts";
-import { parseClaudeTranscript } from "../server/conversation.ts";
-import type { ConversationTurn, InteractivePrompt } from "../shared/protocol.ts";
+import { parseClaudeTranscript } from "../apps/host/panes/conversation.ts";
+import type { ConversationTurn, InteractivePrompt } from "../packages/protocol/protocol.ts";
 import type {} from "./chat-fallback-fixture.tsx";
-import { parseInteractivePrompt } from "../server/prompt.ts";
-import { parseOmpTranscript } from "../server/transcript-records.ts";
-import piNavigation from "../server/fixtures/pi-ask-navigation.json";
+import { parseInteractivePrompt } from "../apps/host/panes/prompt-read.ts";
+import { parseOmpTranscript } from "../apps/host/agents/common/transcript-records.ts";
+import piNavigation from "../apps/host/fixtures/pi-ask-navigation.json";
 /** `until`, or a failure naming `what` after 10 s: a callback the chat never makes fails the script, not the runner's timeout */
 const bounded = async (what: string, until: Promise<unknown>): Promise<void> => {
   let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -27,7 +27,7 @@ try {
   symlinkSync(join(repo, "node_modules"), join(root, "node_modules"), "dir");
   symlinkSync(join(repo, "scripts/chat-fallback-fixture.tsx"), join(root, "fixture.tsx"));
   writeFileSync(join(root, "index.html"), '<html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/fixture.tsx"></script></body></html>');
-  await viteBuild({ configFile: join(repo, "vite.config.ts"), root, publicDir: false, logLevel: "warn", build: { outDir: output, emptyOutDir: true } });
+  await viteBuild({ configFile: join(repo, "apps", "web", "vite.config.ts"), root, publicDir: false, logLevel: "warn", build: { outDir: output, emptyOutDir: true } });
   const terminalReads: string[] = [];
   let structured = false, resolveAgent!: () => void, agentReadArrived!: () => void;
   let lookupTimeout = false;
@@ -288,7 +288,7 @@ try {
   }
   for (const viewport of [{ width: 390, height: 844 }, { width: 390, height: 420 }, { width: 1440, height: 900 }]) {
     await page.setViewportSize(viewport);
-    prompt = parseInteractivePrompt("claude", readFileSync(join(repo, "server/fixtures/claude-question-words-2.1.311-40.txt"), "utf8"))!;
+    prompt = parseInteractivePrompt("claude", readFileSync(join(repo, "apps", "host", "fixtures", "claude-question-words-2.1.311-40.txt"), "utf8"))!;
     assert.ok(prompt.screen_words, "the recorded question includes Claude's preceding words");
     await page.evaluate(() => { window.chatFallbackQA.agent("claude"); window.chatFallbackQA.refresh(); });
     const card = page.locator(".prompt-card");
@@ -497,5 +497,5 @@ try {
   console.log("chat fallback: browser OK (no hidden terminal reads, opened stalled output cannot block structured refresh, late cleanup, non-agent inline output, fallback error announcement and accurate empty state)");
 
 } finally {
-  await browser?.close(); server?.stop(true); rmSync(root, { recursive: true, force: true });
+  await browser?.close(); await server?.stop(true); rmSync(root, { recursive: true, force: true });
 }

@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Page } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { herdrRpc, paneRead, paneSendKeys, paneSendText } from "../server/herdr/client.ts";
+import { createServer } from "../apps/host/index.ts";
+import { herdrRpc, paneRead, paneSendKeys, paneSendText } from "../apps/host/herdr/client.ts";
 import { waitUntil } from "./browser-page.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 import { shownRow } from "./shown-rows.ts";
+import { runClientDir } from "./built-client.ts";
 
 const probe = resolve("scripts/fixtures/modifier-probe.py");
 
@@ -75,7 +76,7 @@ await withLiveBrowser({
   server: (root) => ({ stateDir: join(root, "state-attached") }),
 }, async ({ root, origin: attachedOrigin, createWorkspace, openPage, shot }) => {
   // a PC without Node for the PTY sidecar: the pane is mirrored, and xterm never learns a mouse mode
-  const mirrored = createServer({ port: 0, hostname: "127.0.0.1", stateDir: join(root, "state-mirrored"), token: "", sidecar: false });
+  const mirrored = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", stateDir: join(root, "state-mirrored"), token: "", sidecar: false });
   const mirroredOrigin = `http://127.0.0.1:${mirrored.port}`;
   try {
     const withPane = async (
@@ -163,7 +164,7 @@ await withLiveBrowser({
       // An arrow goes through herdr's RPC, around the attach pty the letter before it was typed into.
       // herdr has no barrier for bytes in that pty, so the server holds the arrow KEY_SETTLE_MS after the
       // letter (TYPED_SETTLE_MS after an ESC, which herdr holds ~150ms): a margin, not an
-      // acknowledgement (#634), which a stall on a busy PC outlasts. server/core/key-settle.test.ts
+      // acknowledgement (#634), which a stall on a busy PC outlasts. apps/host/core/key-settle.test.ts
       // proves the hold with the shipped settle values; here the letter is read before its arrow is
       // pressed. A letter typed while the arrow waits goes behind it in the pane's queue, which is order
       // by construction: pressed at once.

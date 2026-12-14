@@ -1,0 +1,47 @@
+diff --git a/dist/internal/script.js b/dist/internal/script.js
+index 2ddf12102e2664ce2962531fddf5c7c3105bf8ea..5ea2c44af4b3ecaac9debfd55ab5eb36cc25b368 100644
+--- a/dist/internal/script.js
++++ b/dist/internal/script.js
+@@ -1,7 +1,15 @@
+ import { collectPatternRanges, offsetRanges } from './patterns.js';
+ const keywords = 'abstract|as|asserts|async|await|break|case|catch|class|const|continue|debugger|declare|default|delete|do|else|enum|export|extends|finally|for|from|function|get|if|implements|import|in|infer|instanceof|interface|is|keyof|let|module|namespace|new|of|override|package|private|protected|public|readonly|return|satisfies|set|static|super|switch|this|throw|try|type|typeof|using|var|while|with|yield';
+ const semanticPatterns = [
+-    [/(?<!\.)\.([A-Za-z_$][\w$]*)/g, 'property', 1],
++    // `.name` after no dot, checked without a lookbehind: Safari before 16.4 cannot parse one
++    (code) => {
++        const ranges = [];
++        for (const match of code.matchAll(/\.([A-Za-z_$][\w$]*)/g)) {
++            if (code[match.index - 1] !== '.')
++                ranges.push({ start: match.index + 1, end: match.index + match[0].length, className: 'property' });
++        }
++        return ranges;
++    },
+     [/@[A-Za-z_$][\w$]*/g, 'function'],
+     [new RegExp(`\\b(?:${keywords})\\b`, 'g'), 'keyword'],
+     [/\b(?:false|null|true|undefined|NaN|Infinity)\b/g, 'literal'],
+diff --git a/dist/languages/cpp.js b/dist/languages/cpp.js
+index d2c5f0cd21b750f0b2401a01a360dae697703f61..f6bbea1b759ed87c19bb24b1a5e8c57d3052a7ce 100644
+--- a/dist/languages/cpp.js
++++ b/dist/languages/cpp.js
+@@ -4,7 +4,20 @@ export const cpp = defineLanguage({
+     name: 'cpp',
+     aliases: ['c++', 'cc', 'cxx', 'hpp', 'hxx'],
+     tokenize: patternTokenizer([
+-        [/\/\/(?:\\\r?\n|[^\n])*|\/\*[\s\S]*?\*\/|(?:u8|u|U|L)?R"([^ ()\\\t\r\n]{0,16})\([\s\S]*?\)\1"|(?:u8|u|U|L)?"(?:\\[\s\S]|[^"\\])*"|(?<![\w'])(?:u8|u|U|L)?'(?:\\.|[^'\\\r\n])*'/g, (match) => match[0].startsWith('/') ? 'comment' : 'string'],
++        // a character literal after no word character or `'` (`1'000` is a number), checked
++        // without a lookbehind: Safari before 16.4 cannot parse one
++        (code) => {
++            const regex = /\/\/(?:\\\r?\n|[^\n])*|\/\*[\s\S]*?\*\/|(?:u8|u|U|L)?R"([^ ()\\\t\r\n]{0,16})\([\s\S]*?\)\1"|(?:u8|u|U|L)?"(?:\\[\s\S]|[^"\\])*"|(?:u8|u|U|L)?'(?:\\.|[^'\\\r\n])*'/g;
++            const ranges = [];
++            for (let match = regex.exec(code); match; match = regex.exec(code)) {
++                if (/^(?:u8|u|U|L)?'/.test(match[0]) && /[\w']/.test(code[match.index - 1] ?? '')) {
++                    regex.lastIndex = match.index + 1;
++                    continue;
++                }
++                ranges.push({ start: match.index, end: match.index + match[0].length, className: match[0].startsWith('/') ? 'comment' : 'string' });
++            }
++            return ranges;
++        },
+         [/^[ \t]*#[ \t]*include[ \t]*(<[^>\r\n]+>)/gm, 'string', 1],
+         [/^[ \t]*(#[ \t]*[A-Za-z_]\w*)/gm, 'meta', 1],
+         [/\b(?:alignas|alignof|and|and_eq|asm|auto|bitand|bitor|break|case|catch|class|compl|concept|const|consteval|constexpr|constinit|const_cast|continue|co_await|co_return|co_yield|decltype|default|delete|do|dynamic_cast|else|enum|explicit|export|extern|for|friend|goto|if|inline|mutable|namespace|new|noexcept|not|not_eq|operator|or|or_eq|private|protected|public|register|reinterpret_cast|requires|return|sizeof|static|static_assert|static_cast|struct|switch|template|this|thread_local|throw|try|typedef|typeid|typename|union|using|virtual|volatile|while|xor|xor_eq)\b/g, 'keyword'],

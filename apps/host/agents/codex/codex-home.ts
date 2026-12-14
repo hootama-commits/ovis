@@ -1,0 +1,212 @@
+/** Where a Codex keeps its store (CODEX_HOME), and the store's database opened read-only. */
+import { constants as sqliteConstants, Database } from "bun:sqlite";
+import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { stat } from "node:fs/promises";
+import nodePath, { isAbsolute, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { envEntry, psEnvironmentLine, readLinuxEnviron } from "../../platform/process-env.ts";
+import { record, string } from "./codex-transcript-parser.ts";
+import { WRITER_LOCK } from "./codex-held-threads.ts";
+import { rolloutMetaLine, codexRolloutPath } from "./codex-rollout-paths.ts";
+
+export class CodexStoreChanged extends Error {}
+
+/**
+ * Codex's store (state_5.sqlite), read-only and never written. With a side file beside it (-wal, -shm or
+ * -journal) a Codex holds it, and it opens read-only as before. Without one, a WAL-mode store may not open
+ * read-only at all (macOS's SQLite will not make the -shm it asks for, #2444), but every row is in the file
+ * then: it opens immutable, so SQLite reads it without side files or locks. Such a read holds only while no
+ * Codex writes: `settled`, called after the last query and before anything read is used, throws
+ * CodexStoreChanged when the file changed (its identity, size, modification or change time) or a side file
+ * appeared, and the caller falls back. Coarse timestamps can hide a same-size rewrite within one tick: the
+ * limit, as for the session stores (apps/host/panes/session-history.ts).
+ */
+export function openCodexStore(home: string): { db: Database; immutable: boolean; settled: () => void } {
+  const named = join(home, "state_5.sqlite");
+  // the store itself, links resolved: its side files lie beside it, not beside a link to it, and it is
+  // opened by that path. One that will not resolve is opened read-only by its name, as before (never immutable)
+  let store: string;
+  try { store = realpathSync(named); } catch { return { db: new Database(named, { readonly: true, create: false }), immutable: false, settled: () => {} }; }
+  const before = statSync(store, { bigint: true });
+  // still the store read: a link re-pointed since it was resolved names another store now
+  const same = () => {
+    let now: string;
+    try { now = realpathSync(named); } catch { return false; }
+    const stat = statSync(now, { bigint: true, throwIfNoEntry: false });
+    return now === store && stat !== undefined && stat.dev === before.dev && stat.ino === before.ino;
+  };
+  const held = () => ["-wal", "-shm", "-journal"].some((suffix) => existsSync(store + suffix));
+  if (held()) {
+    return {
+      db: new Database(store, { readonly: true, create: false }),
+      immutable: false,
+      settled: () => { if (!same()) throw new CodexStoreChanged("Codex's store was moved while it was read"); },
+    };
+  }
+  const db = new Database(`${pathToFileURL(store).href}?immutable=1`, sqliteConstants.SQLITE_OPEN_READONLY | sqliteConstants.SQLITE_OPEN_URI);
+  return {
+    db,
+    immutable: true,
+    settled: () => {
+      const now = statSync(store, { bigint: true, throwIfNoEntry: false });
+      if (now === undefined || !same() || held() || now.size !== before.size
+        || now.mtimeNs !== before.mtimeNs || now.ctimeNs !== before.ctimeNs) throw new CodexStoreChanged("Codex's store changed while it was read");
+    },
+  };
+}
+
+export const storeUnchanged = (opened: ReturnType<typeof openCodexStore> | undefined): boolean => {
+  if (opened?.immutable !== true) return true;
+  try { opened.settled(); return true; } catch { return false; }
+};
+
+const processHomes = new Map<string, { home: string | null; at: number }>();
+/**
+ * A visible chat reads its conversation up to every 2 s while the transcript changes, the
+ * conversation monitor re-resolves its file every 5 s, and macOS reads the environment with
+ * a `ps` spawn: a process's environment does not change, so its answer is kept. A pid
+ * reused by another process carries other arguments or comes after this; ponytail: a
+ * reused pid with the same argv inside it reads the old store until it runs out.
+ */
+const PROCESS_HOME_TTL_MS = 30_000;
+
+export async function processCodexHome(pid: number, argv: readonly string[] = []): Promise<string | null> {
+  const key = `${pid}\0${argv.join("\0")}`;
+  const known = processHomes.get(key);
+  if (known && Date.now() - known.at < PROCESS_HOME_TTL_MS) return known.home ?? openProcessCodexHome(pid);
+  const home = await readProcessCodexHome(pid);
+  processHomes.delete(key);
+  processHomes.set(key, { home, at: Date.now() });
+  if (processHomes.size > 256) processHomes.delete(processHomes.keys().next().value!);
+  return home ?? openProcessCodexHome(pid);
+}
+
+function openProcessCodexHome(pid: number): string | null {
+  if (process.platform !== "linux") return null;
+  try {
+    const named = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").find((entry) => entry.startsWith("CODEX_HOME="))?.slice(11);
+    if (named) return null;
+    const directory = `/proc/${pid}/fd`;
+    const descriptors = readdirSync(directory);
+    if (descriptors.length > 512) return null;
+    const paths: string[] = [];
+    const locks: { path: string; id: string }[] = [];
+    for (const fd of descriptors) {
+      const link = `${directory}/${fd}`;
+      let path: string;
+      let held;
+      try {
+        path = readlinkSync(link);
+        held = statSync(link, { bigint: true });
+      } catch { continue; } // A descriptor may close while enumerating it.
+      const lockId = nodePath.basename(nodePath.dirname(path)) === "thread-writer-locks"
+        ? WRITER_LOCK.exec(nodePath.basename(path))?.[1] : undefined;
+      if (!isAbsolute(path) || (nodePath.basename(path) !== "state_5.sqlite" && !path.endsWith(".jsonl") && !lockId)) continue;
+      const current = statSync(path, { bigint: true });
+      // A resumed Codex may close its database. Its matching exclusive writer lock
+      // still proves ownership; merely having the lock file open does not.
+      const ownsLock = lockId !== undefined && readFileSync(`/proc/${pid}/fdinfo/${fd}`, "utf8").split("\n")
+        .some((line) => new RegExp(`^lock:\\s+\\d+: FLOCK\\s+ADVISORY\\s+WRITE\\s+${pid}\\s+[0-9a-fA-F]+:[0-9a-fA-F]+:${held.ino}\\s+0\\s+EOF\\s*$`).test(line));
+      let stillHeld: boolean;
+      try { stillHeld = readlinkSync(link) === path; } catch { continue; } // Closed while inspecting it.
+      if (held.isFile() && held.dev === current.dev && held.ino === current.ino && stillHeld) {
+        paths.push(path);
+        if (ownsLock) locks.push({ path, id: lockId! });
+      }
+    }
+    const homes = new Set<string>();
+    for (const path of paths) {
+      if (nodePath.basename(path) !== "state_5.sqlite") continue;
+      const home = realpathSync(nodePath.dirname(path));
+      if (paths.some((file) => file.endsWith(".jsonl") && codexRolloutPath(file, home) !== null)) homes.add(home);
+    }
+    for (const lock of locks) {
+      const canonical = realpathSync(lock.path);
+      const home = nodePath.dirname(nodePath.dirname(canonical));
+      if (nodePath.basename(nodePath.dirname(canonical)) !== "thread-writer-locks"
+        || nodePath.basename(canonical) !== `${lock.id}.lock`) continue;
+      if (paths.some((file) => {
+        if (!file.endsWith(".jsonl")) return false;
+        const rollout = codexRolloutPath(file, home);
+        return rollout !== null && string(record(rolloutMetaLine(rollout)?.payload).id).toLowerCase() === lock.id.toLowerCase();
+      })) homes.add(home);
+    }
+    return homes.size === 1 ? [...homes][0]! : null;
+  } catch { return null; }
+}
+
+async function readProcessCodexHome(pid: number): Promise<string | null> {
+  let home: string | null = null;
+  try {
+    if (process.platform === "linux") {
+      const entries = await readLinuxEnviron(pid);
+      home = entries ? envEntry(entries, "CODEX_HOME") : null;
+    } else if (process.platform === "darwin") {
+      // the environment follows the arguments, space-separated: the last match is the
+      // environment's, and its value runs to the next `NAME=` (a path may hold spaces).
+      // ponytail: a value holding ` NAME=` is cut there, and with none in the environment an
+      // argument spelled CODEX_HOME=/path would be taken. /proc on Linux has neither problem
+      home = codexHomeInPsLine((await psEnvironmentLine(pid)) ?? "");
+    }
+  } catch { home = null; }
+  return home !== null && (await isCodexHomeDir(home)) ? home : null;
+}
+
+/**
+ * The store a process's Codex writes to, only as far as its environment tells it for certain
+ * (#1191): the CODEX_HOME directory it names, else .codex in the HOME it names, or null. Null
+ * covers an environment that cannot be read (another user's process, a gone one, Windows), a
+ * CODEX_HOME that is relative or no directory (Codex places one itself, while paneCodexHome falls
+ * back to the default store for it), no HOME or a relative one, and on macOS a command line that
+ * spells CODEX_HOME= or HOME= itself, which `ps -E` cannot tell from the environment. Never this
+ * server's own home: the pane's Codex may run with another HOME.
+ */
+export async function certainProcessCodexHome(pid: number, argv: readonly string[]): Promise<string | null> {
+  let named: string | null = null;
+  let home: string | null = null;
+  try {
+    if (process.platform === "linux") {
+      const environment = await readLinuxEnviron(pid);
+      if (environment === null) return null;
+      named = envEntry(environment, "CODEX_HOME") ?? "";
+      home = envEntry(environment, "HOME");
+    } else if (process.platform === "darwin" && !argv.some((word) => word.includes("HOME="))) {
+      // ps draws another user's process without its environment, and then names no HOME either
+      const line = await psEnvironmentLine(pid);
+      if (line !== null) {
+        named = codexHomeInPsLine(line) ?? "";
+        home = [...line.matchAll(/(?:^|\s)HOME=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|\s*$)/g)].at(-1)?.[1] ?? null;
+      }
+    }
+  } catch { return null; }
+  if (named === null) return null;
+  // Codex reads an empty CODEX_HOME as none, and then keeps its store in the HOME it runs with
+  if (named === "") return home !== null && isAbsolute(home) ? join(home, ".codex") : null;
+  return (await isCodexHomeDir(named)) ? named : null;
+}
+
+/** An absolute path to a directory that is there: `ps` cannot tell an argument from the environment, a store can be checked. */
+async function isCodexHomeDir(home: string): Promise<boolean> {
+  if (!isAbsolute(home)) return false;
+  try { return (await stat(home)).isDirectory(); } catch { return false; }
+}
+
+/**
+ * CODEX_HOME in one `ps -E -o command=` line: the environment follows the arguments,
+ * space-separated, so the last assignment is taken and its value runs to the next `NAME=`
+ * (a path may hold spaces). A value holding ` NAME=` is cut there; an argument spelled
+ * `CODEX_HOME=/path` is taken when the environment has none, which the directory check above
+ * narrows. /proc on Linux has neither problem.
+ */
+export function codexHomeInPsLine(text: string): string | null {
+  return [...text.matchAll(/(?:^|\s)CODEX_HOME=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|\s*$)/g)].at(-1)?.[1] || null;
+}
+
+/**
+ * Interactive threads only, where the store says (`source`): subagents (often with a NULL
+ * agent_role) and `codex exec` runs share a TUI's cwd but are never its conversation.
+ */
+export function interactive(db: Database): string {
+  return db.query("SELECT 1 FROM pragma_table_info('threads') WHERE name = 'source'").get() !== null
+    ? " AND source IN ('cli', 'vscode')" : "";
+}

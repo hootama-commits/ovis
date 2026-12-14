@@ -1,0 +1,43 @@
+name: From zero
+# Follows CONTRIBUTING.md on a fresh GitHub-hosted runner with no secret: scripts/from-zero.ts runs its shell blocks
+# tagged ```bash from-zero, in order, in one shell (install the dependencies, build the Rust PTY host with the image's
+# cargo, then the Fast checks steps). Every night,
+# from Actions, and for a pull request that changes the guide or this check. Not a required check: a red run means a
+# new contributor following the guide gets stuck right now, so fix the guide or what it names.
+on:
+  schedule:
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'CONTRIBUTING.md'
+      - '.github/workflows/from-zero.yml'
+      - 'scripts/from-zero.ts'
+      - 'scripts/from-zero.test.ts'
+permissions:
+  contents: read
+concurrency:
+  group: from-zero-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  guide:
+    name: CONTRIBUTING.md from zero
+    # a fork's copy of this file has the schedule too (1374928133 is this repository's id, which a rename or a
+    # transfer keeps)
+    if: github.event_name != 'schedule' || github.repository_id == '1374928133'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      # stands in for the guide's `git clone`, so a pull request follows the guide on its own code; the whole history
+      # brings the tags a clone has, which some unit tests read
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # the Bun the guide's Set up names (package.json's packageManager)
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - name: Run the guide's from-zero blocks
+        run: bun scripts/from-zero.ts CONTRIBUTING.md

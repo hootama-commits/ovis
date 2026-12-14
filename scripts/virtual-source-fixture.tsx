@@ -1,10 +1,11 @@
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
-import "../src/fonts/fonts.css";
-import "../src/styles.css";
-import { FileViewer } from "../src/components/FileViewer.tsx";
-import { MachineContext } from "../src/lib/machineContext.tsx";
-import { SettingsProvider, useSettings, type Settings } from "../src/lib/settings.ts";
+import "../apps/web/src/fonts/fonts.css";
+import "../apps/web/src/styles.css";
+import { FileViewer } from "../apps/web/src/components/FileViewer.tsx";
+import { MachineContext } from "../apps/web/src/lib/machineContext.tsx";
+import { SettingsProvider, useSettings } from "../apps/web/src/lib/settings.ts";
+import type { Settings } from "../apps/web/src/lib/settings-model.ts";
 declare global { interface Window { virtualQA: { open: (path: string, machine?: string) => void; close: () => void; settings: (patch: Partial<Settings>) => void } } }
 function Fixture() {
   const [target, setTarget] = useState<{ path: string; machine: string } | null>(null);

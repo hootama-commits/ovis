@@ -1,21 +1,14 @@
 # Verify terminal attach and join
 
 This explorer checks what a viewer receives when it joins a shared terminal. Native herdr
-on Unix can repaint a truncated replay. The hc run records the limit of a backend without
-that repaint; it does not weaken the CLI check.
-
-```sh
-bun .claude/skills/verify-attach-join/check.ts --list
-bun .claude/skills/verify-attach-join/check.ts mixed
-bun .claude/skills/verify-attach-join/check.ts limit-hc-truncated-replay
-bun .claude/skills/verify-attach-join/check.ts        # every run against its expected verdict
-bun test scripts/verify-attach-join.test.ts
-```
+on Unix can repaint a truncated replay. On hc a read-only channel supplies a fresh screen
+and the live output that follows it. `scripts/verify-attach-join.ts` prints the instructions
+for checking a changed source file. Each run's verdict is `expected` in `check.ts`.
 
 ## What runs
 
 Each schedule starts with fresh clients, registry, output windows, processes, clock and promises.
-`load.ts` compiles the checkout's `server/core/{terminals,terminal-process,attach-batch}.ts`
+`load.ts` compiles the checkout's `apps/host/core/{terminals,terminal-process,attach-batch}.ts`
 in memory. It supplies an explicit import table and a local clock; a new unknown import fails,
 not falls back to the host. The native PTY is a fake. On hc the **real** `CoreAttachSession`
 runs over an in-memory channel. Snapshot lookup, command discovery and the conversation monitor
@@ -36,8 +29,7 @@ string **before** compilation, not the observed result; a missing or ambiguous e
 `graphs` in `explore.ts` specifies the event alphabet and precedence for each run. The search
 visits **all linear extensions** of each stated graph, not random shuffles. Closures, pending
 promises and client identities can't be restored from a value snapshot, so each order is replayed
-from the start. No merging of apparently identical states. Counts below are **executions**, not
-distinct heap states. The cuts between steps are external events: the microtasks from the previous
+from the start. No merging of apparently identical states. The cuts between steps are external events: the microtasks from the previous
 event drain before the next. A pending lookup stays pending until `resolve`; the existing-attach
 path from membership through replay doesn't yield to a new socket frame. A timer step fires the
 earliest outstanding timer (or does nothing if none); at the end timers run to quiescence.
@@ -70,54 +62,22 @@ These are scenario bounds, **not** all combinations of arbitrary frames up to de
 The suite does not cover Windows mirroring, role changes mid-request, malicious clients, arbitrary
 ANSI/UTF-8 splitting, repeated restarts or the optional stale-session timer invariant. It tests
 the CLI bridge's response to a modeled SIGWINCH redraw, not a particular terminal program or
-operating system. Each payload is one logical chunk.
+operating system. Each payload is one logical chunk. A search stops at the first violation and
+prints the executed prefix; it need not be a shortest path.
 
-## Measured results
+## Fresh screens on hc
 
-Production baseline `bf2884d408` (origin/main at the merge), Bun 1.4.4 on Linux. Wall time includes compiling the selected
-source, excludes CLI startup. Depth is the maximum number of scheduled events reached. Searches
-stop at the first violation and print the executed prefix; it need not be a shortest path.
+A program draws a title on row one and then updates only row two until the title falls out
+of the 128 KiB replay. In `hc-repaint`, B must receive the stationary title from the first
+paint of a read-only channel on the same terminal. A keeps its original view. The fixture
+models the screen separately from the retained bytes. Only a typing viewer counts as a
+PTY start. The observing channel has no input, focus or resize methods.
 
-| Run | Bound (above) | Executions | Depth | Wall, ms | Verdict |
-| --- | --- | ---: | ---: | ---: | --- |
-| create | create | 160 | 5 | 204 | holds |
-| failure | failure | 4 | 4 | 184 | holds |
-| stream | stream | 24 | 4 | 192 | holds |
-| recovery | recovery | 60 | 6 | 191 | holds |
-| repaint | repaint, CLI | 12 | 4 | 214 | holds |
-| limit-hc-truncated-replay | repaint, hc | 6 | 4 | 219 | ATT-5 breaks as expected (hc limit) |
-| repaint-recovery | repaint-recovery | 84 | 7 | 498 | holds |
-| repaint-held | repaint-held, CLI | 42 | 7 | 545 | holds |
-| mixed | mixed | 4,032 | 9 | 955 | holds |
-| pressure | pressure, CLI | 60 | 5 | 276 | holds |
-| broken-late-flush | stream | 13 | 4 | 209 | ATT-3/4: member added before flush |
-| broken-no-recovering | recovery | 10 | 6 | 237 | ATT-7: marker missing |
-| broken-no-repaint | repaint, CLI | 6 | 4 | 222 | ATT-5: no full draw |
-| broken-two-spawns | create | 1 | 3 | 206 | ATT-17: two live processes |
-| broken-placeholder | failure | 1 | 3 | 189 | ATT-17: failed constructor left a placeholder |
-| broken-observer-grid | create | 6 | 5 | 168 | ATT-18: spawn used B's width |
-| broken-keep-size | create | 41 | 5 | 191 | ATT-18: passive join changed grid |
+`broken-hc-tail` disables that channel and must lose the title. `repaint` still checks the
+native CLI redraw. `repaint-recovery` also covers a replacement stream supplying a new paint.
+The live hc tests repeat the stationary-cell case with real main and alternate screens.
 
-## What it has found
-
-**hc truncated replay (documented limit).** A opens the pane. The program draws a title on
-row one, then updates only row two until the title falls outside the 128 KiB replay tail.
-B opens the same pane. The title is still on A's screen, but B receives only the tail.
-The repaint timer fires; `CoreAttachSession.winch()` does nothing by design, because a
-same-size resize could take control of the grid from its current operator. The tail alone
-cannot reconstruct a row it never draws.
-
-`limit-hc-truncated-replay` exits 0 only when `TruncatedReplayRepainted` breaks as expected.
-Closing this limit requires hc to provide a repaint or a fresh first paint for a joiner.
-If hc adds that capability, the unexpected pass prompts moving this case into the passing
-runs. `repaint` already requires ATT-5 to hold on the CLI PTY path, where SIGWINCH requests
-a full draw. `repaint-recovery` also requires it to hold when a replacement stream supplies
-a fresh first paint.
-
-## Updating the pins
+## A new trace
 
 For a new trace, check whether the fake could produce those events on that backend, then replay
 it against the direct registry fixture. Don't accept a new failure merely by changing its verdict.
-When pinned code changes, the pin test prints the procedure: inspect the changed AST slices,
-adjust the event boundaries or fakes if needed, rerun the original and every broken copy, then
-`bun scripts/verify-attach-join.ts --record`. Commit the reviewed `pins.json` with the change.

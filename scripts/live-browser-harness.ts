@@ -3,10 +3,11 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, Locator, Page, PageScreenshotOptions } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import { UsageService } from "../server/usage.ts";
+import { createServer } from "../apps/host/index.ts";
+import { workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
+import { UsageService } from "../apps/host/services/usage/usage.ts";
 import { ensureEvidenceDir, launchBrowser, saveEvidence, withBrowserPage, type BrowserPageOptions, type BrowserPageSession } from "./browser-page.ts";
+import { ensureBuiltClient } from "./built-client.ts";
 
 export type LiveServerOptions = Omit<NonNullable<Parameters<typeof createServer>[0]>, "port"> & { stateDir?: string };
 
@@ -18,6 +19,8 @@ export interface LiveBrowserOptions {
   readonly server?: false | LiveServerOptions | ((root: string) => LiveServerOptions);
   readonly args?: string[];
   readonly cleanupLabel?: string;
+  /** The web client the default server serves, ready before any server or browser starts (ensureBuiltClient). */
+  readonly ensureClient?: () => Promise<string>;
 }
 
 export interface LiveBrowserSession {
@@ -40,7 +43,8 @@ export async function withLiveBrowser<T>(
   options: LiveBrowserOptions,
   run: (session: LiveBrowserSession) => Promise<T>,
 ): Promise<T> {
-  const { tempPrefix, isolatedHerdr = true, args = ["--no-sandbox"], cleanupLabel } = options;
+  const { tempPrefix, isolatedHerdr = true, args = ["--no-sandbox"], cleanupLabel, ensureClient = () => ensureBuiltClient(cleanupLabel ?? tempPrefix) } = options;
+  const distDir = options.server === false ? undefined : await ensureClient();
   if (isolatedHerdr) {
     assert.notEqual(process.env["HERDR_TEST_LIVE"], "1", "Live-session mode is forbidden");
     assert.notEqual(process.env["HERDR_TEST_MODE"], "unit", "This regression requires isolated herdr");
@@ -67,6 +71,7 @@ export async function withLiveBrowser<T>(
         token: "",
         tailscaleOwner: null,
         usage: new UsageService(undefined, []),
+        ...(distDir === undefined ? {} : { distDir }),
         ...extra,
         port: 0,
         stateDir: extra.stateDir ?? join(root, "state"),

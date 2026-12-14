@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright-core";
 import { appContext } from "./app-context.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
+import { drawsNoDroplet } from "./draws-no-droplet.ts";
 import { openPcMenu, pcHeaderOf, pcMenuItems } from "./pc-menu.ts";
 import { openSettingsPage } from "./settings-page.ts";
 import { closeSettings } from "./settings-pages-harness.ts";
@@ -62,6 +63,7 @@ async function newPage(browser: Browser, scene: Scene, search: string, stored: R
   const context = await appContext(browser, scene.phone
     ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 3, colorScheme: scene.theme }
     : { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, colorScheme: scene.theme });
+  await drawsNoDroplet(context);
   await context.addInitScript(({ settings, stored }) => {
     if (sessionStorage.getItem("declutter-seeded") !== null) return;
     sessionStorage.setItem("declutter-seeded", "1");
@@ -88,12 +90,11 @@ async function capture(page: Page, scene: Scene, state: string, wholePage = fals
   mkdirSync(evidence, { recursive: true });
   const file = `sidebar-declutter-${sceneName(scene)}-${state}.png`;
   await page.evaluate(() => Promise.all(document.getAnimations().filter((animation) => animation.effect?.getComputedTiming().endTime !== Infinity).map((animation) => animation.finished.catch(() => undefined))));
-  const style = ".droplet { visibility: hidden !important; }";
   if (scene.phone || wholePage) {
     await page.mouse.move(-50, -50);
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await page.screenshot({ path: join(evidence, file), style });
-  } else await page.locator(".sidebar").screenshot({ path: join(evidence, file), style });
+    await page.screenshot({ path: join(evidence, file) });
+  } else await page.locator(".sidebar").screenshot({ path: join(evidence, file) });
   manifest.push({ file, state, viewport: scene.phone ? 390 : 1440, theme: scene.theme });
 }
 

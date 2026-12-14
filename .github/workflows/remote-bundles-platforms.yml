@@ -7,15 +7,17 @@ on:
   pull_request:
     paths:
       - 'scripts/build-remote-bundle.ts'
+      - 'scripts/remote-bundle-assets.ts'
+      - 'scripts/release-asset.ts'
       - 'scripts/server-artifact.ts'
       - 'scripts/install-*-integration.ts'
-      - 'integrations/**'
+      - 'apps/host/integrations/**'
       - 'scripts/remote-bundle-smoke.ts'
       - 'scripts/pty-sidecar.ts'
       - 'crates/pty-sidecar/**'
-      - 'server/pty/**'
-      - 'server/*darwin*'
-      - 'server/process-start.ts'
+      - 'apps/host/pty/**'
+      - 'apps/host/platform/*darwin*'
+      - 'apps/host/platform/process-start.ts'
       - 'package.json'
       - 'bun.lock'
       - '.github/workflows/remote-bundles.yml'
@@ -50,6 +52,10 @@ jobs:
           cache: none
       - run: bun install --frozen-lockfile
       - run: bun run typecheck && bun run build
+      - name: Pinned bundle herdr
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bun ./scripts/remote-bundle-assets.ts
       - run: bun scripts/pty-sidecar.ts build ${{ matrix.pty }} pty-sidecar
       - run: bun run scripts/build-remote-bundle.ts
       - run: bun run scripts/remote-bundle-smoke.ts

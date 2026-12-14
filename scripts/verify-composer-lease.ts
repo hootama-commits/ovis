@@ -5,9 +5,9 @@ import ts from "typescript-api";
 import { fail, read, repo } from "./source-scan.ts";
 
 export const pinsFile = ".claude/skills/verify-composer-lease/pins.json";
-const draft = "src/lib/composerDraft.ts";
-const composer = "src/components/Composer.tsx";
-const mover = "src/lib/paneMove.ts";
+const draft = "apps/web/src/lib/composerDraft.ts";
+const composer = "apps/web/src/components/Composer.tsx";
+const mover = "apps/web/src/lib/paneMove.ts";
 const declarations = new Set(["SEND_LEASE_MS", "SENDING_PREFIX", "DRAFT_PREFIX", "AGENT_ONLY_PREFIX",
   "composerDraftKey", "agentOnlyKey", "sendLease", "underSendLock", "storageEventDraft", "onDraftStorage"]);
 const members = new Set(["read", "inFlight", "refresh", "set", "restorePending", "markAgentOnly", "adoptMark",

@@ -10,13 +10,15 @@ image=${1:?$usage}
 src=$(cd "${2:?$usage}" && pwd)
 out=$(cd "${3:?$usage}" && pwd)
 name=ovis-hook-kill-tests
-expected="0 fail;8 pass;"
+expected="0 fail;11 pass;"
 gone() { [ -z "$(docker ps -a --filter "name=^/$name\$" --format '{{.Names}}')" ]; }
 test -d "$src/node_modules" || { echo "STOP: $src has no node_modules: run bun install --frozen-lockfile --ignore-scripts there first"; exit 1; }
 test -z "$(ls -A "$out")" || { echo "STOP: $out is not empty"; exit 1; }
 gone || { echo "STOP: a container named $name exists already"; exit 1; }
 chmod 0777 "$out"
 host_ns=$(readlink /proc/self/ns/pid)
+# docker's events are read from this moment on, so the container's removal is seen however early it comes
+since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 echo "host pidns: $host_ns"
 cid=$(docker run -d --rm --init --name "$name" --user hooktest --network none \
   --cap-drop ALL --security-opt no-new-privileges --pids-limit 2048 \
@@ -82,8 +84,17 @@ echo "go given: every proof checked"
 # the container's own bound is 60 + 120 + 300 s: wait for its status file, at most 600 polls of 1 s
 for _ in $(seq 1 600); do [ -e "$out/status" ] && break; sleep 1; done
 [ -e "$out/status" ] || { echo "STOP: no status from $name after 600 s; it ends itself, nothing was done to it"; exit 1; }
+# the removal itself: docker's destroy event for this container, replayed from before it started, at most 30 s from the
+# status (the event stream runs on in the background until its timeout; nothing waits for it). Should the stream end
+# without it (its error is in this log), the name is polled for what is left of the 30 s, as before
+deadline=$((SECONDS + 30))
+grep -q -m1 '^destroy$' < <(timeout 30 docker events --since "$since" --filter "container=$cid" --filter event=destroy --format '{{.Action}}') || true
+while ! gone && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; done
 removed=no
-for _ in $(seq 1 30); do if gone; then removed=yes; break; fi; sleep 1; done
+if gone; then removed=yes; fi
+# what a container still there 30 s after its status is doing: running (a process left in it), or exited and not removed
+[ "$removed" = yes ] || docker inspect --format 'state: {{.State.Status}} running={{.State.Running}} pid={{.State.Pid}} exit={{.State.ExitCode}} finished={{.State.FinishedAt}} dead={{.State.Dead}} error={{.State.Error}}' "$cid" 2>&1 || true
+[ "$removed" = yes ] || docker top "$cid" 2>&1 || true
 echo "----- the container's log"; cat "$out/log.txt"; echo "----- end of the container's log"
 status=$(cat "$out/status")
 echo "container command exit status: $status"

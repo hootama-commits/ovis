@@ -4,15 +4,15 @@ import { Database } from "bun:sqlite";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BrowserContext, Page } from "playwright-core";
-import { startBunRelay } from "../relay/bun.ts";
-import { fileInfo, fileResponse, pagePolicy } from "../server/file-view.ts";
-import { herdrRpc, sessionSnapshot, workspaceClose } from "../server/herdr/client.ts";
-import { opencodeImage } from "../server/opencode.ts";
-import { decodeOffer, encodeOffer } from "../shared/relay-offer.ts";
-import { relayResourcePath } from "../shared/relay-mux.ts";
-import { fileUrl } from "../src/lib/api.ts";
-import { userMessageImages } from "../src/lib/chatImages.ts";
-import { readerHref } from "../src/lib/fileReader.ts";
+import { startBunRelay } from "../apps/relay/bun.ts";
+import { fileInfo, fileResponse, pagePolicy } from "../apps/host/services/files/file-view.ts";
+import { herdrRpc, sessionSnapshot, workspaceClose } from "../apps/host/herdr/client.ts";
+import { opencodeImage } from "../apps/host/agents/opencode/opencode.ts";
+import { decodeOffer, encodeOffer } from "../packages/mux/relay-offer.ts";
+import { relayResourcePath } from "../packages/mux/relay-mux.ts";
+import { host as webHost } from "../apps/web/src/lib/host.ts";
+import { userMessageImages } from "../apps/web/src/lib/chatImages.ts";
+import { readerHref } from "../apps/web/src/lib/fileReader.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 import { loadPagesSite, pagesResponse } from "./pages-static.ts";
 import { relayBrowserSocket, relayServerTree } from "./relay-browser-bridge.ts";
@@ -81,7 +81,7 @@ export async function relayMediaQa(tree: RelayServerTree): Promise<void> {
     const pcs: Awaited<ReturnType<typeof pc>>[] = [];
     const workspaces: string[] = [];
     const contexts: BrowserContext[] = [];
-    const png = readFileSync(join(repo, "public/icons/icon-192.png"));
+    const png = readFileSync(join(repo, "apps", "web", "public", "icons", "icon-192.png"));
     const video = join(root, "seek.mp4");
     const remoteId = "remote pc:한%";
     const remoteDir = join(root, "remote");
@@ -101,7 +101,7 @@ export async function relayMediaQa(tree: RelayServerTree): Promise<void> {
     async function pc(name: string) {
       const dir = mkdtempSync(join(root, `${name}-`));
       const stateDir = mkdtempSync(join(root, `${name}-state-`));
-      copyFileSync(join(repo, "public/icons/icon-192.png"), join(dir, "picture.png"));
+      copyFileSync(join(repo, "apps", "web", "public", "icons", "icon-192.png"), join(dir, "picture.png"));
       copyFileSync(video, join(dir, "seek.mp4"));
       writeFileSync(join(dir, "large.pdf"), Buffer.alloc(70 * 1024 * 1024));
       const pdfPage = await browser.newPage();
@@ -650,7 +650,10 @@ export async function relayMediaQa(tree: RelayServerTree): Promise<void> {
         const ctx = await context();
         const page = await pair(ctx, first);
         await controlled(page);
-        const src = relayResourcePath(first.id, fileUrl(join(first.dir, "hostile-html.pdf"), null));
+        // the frame's request goes over the page's relay channel, which may still be coming up after the pairing on the
+        // page's own timers (a frozen clock never runs them, and nothing here advances it): this page needs no frozen time
+        await page.clock.resume();
+        const src = relayResourcePath(first.id, webHost.files.fileUrl(join(first.dir, "hostile-html.pdf"), null));
         const navigated = page.waitForEvent("framenavigated", { predicate: (frame) => frame.url() === origin + src });
         await page.evaluate(async (src) => {
           const frame = document.createElement("iframe");
@@ -691,9 +694,9 @@ export async function relayMediaQa(tree: RelayServerTree): Promise<void> {
       await bounded(Promise.all([disconnected, browser.close()]), "browser close");
       assert.equal(browser.isConnected(), false);
       const ports = [shell.port, remote?.port, relay.port, ...pcs.map((p) => p.app.port)];
-      shell.stop(true);
-      remote?.stop(true);
-      for (const p of pcs) { await bounded(p.service.shutdown(), `${p.name} relay service shutdown`); p.app.stop(); }
+      await shell.stop(true);
+      await remote?.stop(true);
+      for (const p of pcs) { await bounded(p.service.shutdown(), `${p.name} relay service shutdown`); await p.app.stop(); }
       await bounded(relay.stop(), "relay stop");
       for (const workspace of workspaces) await bounded(workspaceClose(workspace), `workspace ${workspace} close`);
       for (const port of ports) if (port !== undefined) {

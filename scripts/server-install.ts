@@ -7,7 +7,7 @@
  *                                           signature as checked, and the optional native binaries and records in bin/
  *   <home>/releases/.stage-<id>             a download in progress; one an interrupted run left is removed first
  *
- * An in-app update (server/binary-updates.ts, `stage`) stops before the rename: the release waits in
+ * An in-app update (apps/host/services/updates/binary-updates.ts, `stage`) stops before the rename: the release waits in
  * releases/<version>-<id> for the launcher (crates/ovis-launcher) to point bin at it once it answers.
  */
 import { createHash, randomBytes } from "node:crypto";
@@ -15,7 +15,7 @@ import { accessSync, constants, chmodSync, existsSync, lstatSync, mkdirSync, mkd
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { checked, download, unpack } from "./server-release-files.ts";
-import { installKeeper, installLauncher } from "./install-keeper.ts";
+import { installLauncher } from "./install-launcher.ts";
 export { download } from "./server-release-files.ts";
 import { PTY_HOST, runsHere } from "./pty-sidecar.ts";
 import { binaryName, checkManifest, DIST_ARCHIVE, MANIFEST, oldShapeRelease, ptyAssetFor, RELEASE_PUBLIC_KEY, releaseFile, SERVER_PLATFORMS, type ReleaseAsset, type ServerPlatform, SIGNATURE } from "./server-manifest.ts";
@@ -202,17 +202,17 @@ export interface InstallServerOptions {
   home: string;
   version: string;
   platform?: ServerPlatform;
-  releases?: string;
+  releases?: string | undefined;
   /** a test's own key; the launcher passes none, so only RELEASE_PUBLIC_KEY is trusted */
-  publicKey?: string;
+  publicKey?: string | undefined;
   repairKeeper?: boolean;
   ptyRuns?: (path: string) => boolean;
   inWindow?: () => Promise<void>;
-  /** the git trees of the checkout that asks (scripts/plugin-launch.ts): its binary only when the manifest names them */
+  /** the git trees of the checkout that asks (apps/cli/plugin-launch.ts): its binary only when the manifest names them */
   sources?: { server: string; shared: string } | { error: string };
   lockWaitMs?: number;
   onLockWait?: () => void;
-  fetchFile?: typeof fetch;
+  fetchFile?: typeof fetch | undefined;
   /** an in-app update: the release is checked into releases/<name> and bin left as it is; the releases kept are bin's,
    * `keep` (the one that runs) and the new one */
   stage?: { keep: string[] };
@@ -282,7 +282,6 @@ async function installLocked(options: InstallServerOptions, platform: ServerPlat
       const build = ptyAssetFor(platform);
       if (build) {
         notes.push(await installPty(join(current, "bin"), releases, release.at, installed.pty[build], options, AbortSignal.timeout(12_000)));
-        notes.push(await installKeeper(join(current, "bin"), build, release));
       }
       notes.push(await installLauncher(join(current, "bin"), launcherAssetFor(platform), release));
     }
@@ -326,8 +325,7 @@ async function installLocked(options: InstallServerOptions, platform: ServerPlat
     const release = { releases, at, version, publicKey, serverBytes: manifestBytes, fetchFile: options.fetchFile };
     if (build) {
       native.push(await installPty(bin, releases, at, manifest.pty[build], options));
-      native.push(await installKeeper(bin, build, release));
-    } else native.push("no Rust PTY host or ACP keeper on this platform");
+    } else native.push("no Rust PTY host on this platform");
     native.push(await installLauncher(bin, launcherAssetFor(platform), release));
     await options.inWindow?.();
     // the release bin names now: a server started from it may still run, so it stays until the next install

@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { Browser, Locator, Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { appContext } from "./app-context.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 import { openMoreGroup } from "./header-more.ts";
@@ -203,7 +203,7 @@ await withDemoBrowser({ tempPrefix: "ovis-safe-area-demo-", prefix: "/" }, async
   }, true);
 
   // the web pane's agent waits on its question for good: closing its tab always asks first. The api pane's turn ends
-  // 4.5 s after load (site/demo/transport.ts), and an idle tab among others closes without a confirmation
+  // 4.5 s after load (apps/web/site/demo/transport.ts), and an idle tab among others closes without a confirmation
   await open(browser, origin, LANDSCAPE, async (page) => {
     const label = LANDSCAPE.label;
     await page.locator(".sidebar").getByRole("button", { name: /^Settings/ }).first().click();

@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { appFaces } from "./app-faces.ts";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { withComposerFitDemo } from "./composer-fit-harness.ts";
 import { openSettingsPage } from "./settings-page.ts";
-import { SUPPORTED_ENTRIES } from "../src/lib/themes.ts";
+import { SUPPORTED_ENTRIES } from "../apps/web/src/lib/themes.ts";
 
 await withComposerFitDemo(async ({ browser, url, withCard }) => {
       for (const width of [390, 1440]) await withCard(browser, width, { status: "idle", model: "gpt-5.6" }, async (page) => {

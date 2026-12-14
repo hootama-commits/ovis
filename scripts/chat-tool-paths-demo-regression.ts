@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, BrowserContext, Locator, Page } from "playwright-core";
 import { appFaces } from "./app-faces.ts";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { appContext } from "./app-context.ts";
 import { buildDemoApp } from "./demo-build.ts";
 import { chromePath } from "./chrome-path.ts";
@@ -192,12 +192,12 @@ async function prepareDemo(): Promise<string> {
 
 async function prepareBare(): Promise<void> {
   const entry = `
-import "./src/styles.css";
+import "./apps/web/src/styles.css";
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { ChatView } from "./src/components/ChatView.tsx";
-import { MachineContext } from "./src/lib/machineContext.tsx";
-import { SettingsProvider } from "./src/lib/settings.ts";
+import { ChatView } from "./apps/web/src/components/ChatView.tsx";
+import { MachineContext } from "./apps/web/src/lib/machineContext.tsx";
+import { SettingsProvider } from "./apps/web/src/lib/settings.ts";
 const FOLDERS = { local: "${ROOT}", remote: "/srv/other", unknown: null, unc: "//server/share/app" };
 function Fixture() {
   const [machine, setMachine] = useState("local");
@@ -605,7 +605,7 @@ try {
         writeFileSync(join(evidence, "tool-paths-captures.json"), JSON.stringify(captures, null, 2));
       }
     } finally { await browser.close(); }
-  } finally { demoServer.stop(); bareServer.stop(); }
+  } finally { await demoServer.stop(); await bareServer.stop(); }
   for (const [scenario, checks] of Object.entries(results)) console.log(`RESULT ${scenario} ${JSON.stringify(checks)}`);
   console.log(`PASS tool-file labels read from the pane's folder${evidence !== null ? `: ${shots} screenshots in ${evidence}` : ""}`);
 } finally {
