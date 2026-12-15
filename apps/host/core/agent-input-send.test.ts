@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import * as codex from "../approvals/codex.ts";
 import * as agy from "../panes/agy-selection.ts";
+import * as herdrClient from "../herdr/client.ts";
 import { HerdrError } from "../herdr/client.ts";
 import { HERDR_CORE, serveRuntime } from "../runtime/capabilities.ts";
 import { agentSessionKey, sessionBinding } from "../../../packages/protocol/live-session.ts";
@@ -17,7 +18,7 @@ const recorded = (path: string): string => readFileSync(join(FIXTURES, path), "u
 let root: string;
 let listener: ReturnType<typeof Bun.listen>;
 let socketBefore: string | undefined;
-let pane: { agent: string; argv: string[]; status?: string; session?: { agent: string; source: string; kind: string; value: string } };
+let pane: { agent: string | null; argv: string[]; status?: string; session?: { agent: string; source: string; kind: string; value: string } };
 let screens: { visible: string; live?: string };
 let next: typeof screens | undefined;
 let reads: number;
@@ -200,6 +201,11 @@ it("types into a Codex on herdr that reported its own thread, and holds one on h
   await submit();
   expect(prompted()).toBe(true);
   calls.length = 0;
+  // herdr keeps the report after that Codex quits, and no longer finds an agent: nothing may be typed into the shell
+  pane = { agent: null, argv: ["bash"], session };
+  await expect(submit()).rejects.toMatchObject({ code: "pending_target_changed" });
+  expect(prompted()).toBe(false);
+  pane = { agent: "codex", argv: ["codex", "resume", "thread", "--no-daemon"], session };
   serveRuntime(HERDR_CORE);
   try {
     await expect(submit()).rejects.toMatchObject({ code: "pending_target_changed" });
@@ -218,6 +224,10 @@ it("writes a queued message into a herdr Codex only while herdr still reports th
   expect(await confirmCodexMessage("w:p1", queued)).toBe(false);
   // queued before herdr had a report: nothing to hold it to, as before
   expect(await confirmCodexMessage("w:p1", { ...queued, session: null })).toBe(true);
+  // one read herdr does not answer is asked again, rather than holding the message
+  pane.session = thread;
+  const lookup = spyOn(herdrClient, "paneGet").mockRejectedValueOnce(new HerdrError("timeout", "herdr did not answer"));
+  try { expect(await confirmCodexMessage("w:p1", queued)).toBe(true); } finally { lookup.mockRestore(); }
 });
 
 it("holds an unpinned send once the pane no longer shows the thread its server named", async () => {
