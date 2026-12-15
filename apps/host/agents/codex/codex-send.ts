@@ -43,7 +43,13 @@ export async function confirmCodexMessage(paneId: string, identity: {
   codexSelection?: string | null | undefined; terminalId: string; session: string | null;
 }): Promise<boolean> {
   const token = identity.codexSelection;
-  if (token === undefined) return servedSelection(paneId) === null && !servesCommands(paneId);
+  if (token === undefined) {
+    if (servedSelection(paneId) !== null || servesCommands(paneId)) return false;
+    // unbound, but herdr's report of the thread it was queued under (an unserved Codex's own hook) must still stand
+    if (identity.session === null) return true;
+    const now = await paneGet(paneId).catch(() => null);
+    return !!now && now.terminal_id === identity.terminalId && agentSessionKey(now.agent_session) === identity.session;
+  }
   if (!token) return false;
   const live = await paneGet(paneId).catch(() => null);
   const connection = servedConnection(paneId);

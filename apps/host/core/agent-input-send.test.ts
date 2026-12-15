@@ -7,7 +7,8 @@ import * as codex from "../approvals/codex.ts";
 import * as agy from "../panes/agy-selection.ts";
 import { HerdrError } from "../herdr/client.ts";
 import { HERDR_CORE, serveRuntime } from "../runtime/capabilities.ts";
-import { sessionBinding } from "../../../packages/protocol/live-session.ts";
+import { agentSessionKey, sessionBinding } from "../../../packages/protocol/live-session.ts";
+import { confirmCodexMessage } from "../agents/codex/codex-send.ts";
 import { createSubmitText } from "./composer.ts";
 
 const FIXTURES = join(import.meta.dir, "../../web/src/lib/fixtures-input-rows");
@@ -204,6 +205,19 @@ it("types into a Codex on herdr that reported its own thread, and holds one on h
     await expect(submit()).rejects.toMatchObject({ code: "pending_target_changed" });
     expect(prompted()).toBe(false);
   } finally { serveRuntime(null); }
+});
+
+it("writes a queued message into a herdr Codex only while herdr still reports the thread it was queued under", async () => {
+  const thread = { agent: "codex", source: "herdr:codex", kind: "id", value: "thread" };
+  pane = { agent: "codex", argv: ["codex", "resume", "thread", "--no-daemon"], session: thread };
+  const queued = { codexSelection: undefined, terminalId: "t1", session: agentSessionKey(thread) };
+  expect(await confirmCodexMessage("w:p1", queued)).toBe(true);
+  pane.session = { ...thread, value: "other" };
+  expect(await confirmCodexMessage("w:p1", queued)).toBe(false);
+  delete pane.session;
+  expect(await confirmCodexMessage("w:p1", queued)).toBe(false);
+  // queued before herdr had a report: nothing to hold it to, as before
+  expect(await confirmCodexMessage("w:p1", { ...queued, session: null })).toBe(true);
 });
 
 it("holds an unpinned send once the pane no longer shows the thread its server named", async () => {
