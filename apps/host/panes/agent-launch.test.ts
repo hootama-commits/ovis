@@ -190,6 +190,9 @@ describe("agentLaunch", () => {
       expect(await started(["resume", session.toUpperCase()])).toEqual(["resume", session.toUpperCase()]);
       held = null;
       expect(await started(args)).toEqual(args);
+      // a holders' read that fails starts the resume as asked, never fails it
+      holds.mockImplementationOnce(async () => { throw Object.assign(new Error("EACCES: permission denied, scandir"), { code: "EACCES" }); });
+      expect(await started(args)).toEqual(args);
       held = new Map([["019c95d1-7730-7000-8000-000000009999", { loadedAt: 0, exec: false, pid: 1 }]]);
       expect(await started(args)).toEqual([...args, "--no-daemon"]);
       // herdr-core starts Codex through its own launcher, which may run it on Ovis's server (--remote)
