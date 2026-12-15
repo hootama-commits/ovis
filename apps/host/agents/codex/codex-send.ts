@@ -3,6 +3,7 @@ import type { HerdrPane } from "../../../../packages/protocol/protocol.ts";
 import { isPlainCodexText } from "../../../../packages/protocol/submit.ts";
 import { servedConnection, servedPlan, servedSelection, servedStatus, servedTurn, servesCommands } from "../../approvals/codex.ts";
 import { HerdrError, paneGet } from "../../herdr/client.ts";
+import { capabilities } from "../../runtime/capabilities.ts";
 import { closeMention, type CommandDataRoute, type DataSent, type TextSent } from "../common/command-driver.ts";
 
 /** The app server can observe a switch away and back while a request awaits its last lookup. */
@@ -19,13 +20,21 @@ export function codexSelectionCurrent(pane: Pick<HerdrPane, "agent_session" | "p
   return current !== null && !!session.value && !codexDisagrees(pane, current.threadId);
 }
 
+/**
+ * Whether herdr's Codex session report in `pane` may stand for a launch Ovis's own server proved, and so outlive that
+ * server. Only where the runtime runs Ovis's launcher: on herdr no Codex is ever on Ovis's server, and the report is
+ * Codex's own SessionStart hook's (herdr's integration), which a Codex outside the shared daemon makes for its own pane
+ * (codex-no-daemon.ts). That pane takes Chat's text typed, as one with no report does.
+ */
+const reportOfServed = (pane: Pick<HerdrPane, "agent_session">): boolean => pane.agent_session?.agent === "codex" && capabilities().launcher;
+
 /** Undefined is unbound. Null is a bound launch whose selection cannot be proven. */
 export function codexMessageSelection(pane: HerdrPane): string | null | undefined {
   const session = pane.agent_session;
   if (session?.source === OVIS_CODEX_SOURCE) return session.selection ?? null;
-  if (session?.agent === "codex" && !session.value) return null;
+  if (reportOfServed(pane) && !session?.value) return null;
   const selected = servedSelection(pane.pane_id);
-  if (!selected) return session?.agent === "codex" || servesCommands(pane.pane_id) ? null : undefined;
+  if (!selected) return reportOfServed(pane) || servesCommands(pane.pane_id) ? null : undefined;
   return codexDisagrees(pane, selected.threadId) ? null : selected.selection;
 }
 
@@ -51,7 +60,7 @@ async function shownThread(pane: HerdrPane, forUse?: "message"): Promise<string 
   const threadId = servedStatus(pane.pane_id, forUse)?.threadId;
   if (threadId === undefined || codexDisagrees(pane, threadId)) {
     if (forUse === "message" && (!codexSelectionCurrent(pane)
-      || (pane.agent_session?.agent === "codex" && !threadId && !servedSelection(pane.pane_id)))) throw targetChanged();
+      || (reportOfServed(pane) && !threadId && !servedSelection(pane.pane_id)))) throw targetChanged();
     return null;
   }
   const now = await paneGet(pane.pane_id);

@@ -6,6 +6,7 @@ import { stripVTControlCharacters } from "node:util";
 import * as codex from "../approvals/codex.ts";
 import * as agy from "../panes/agy-selection.ts";
 import { HerdrError } from "../herdr/client.ts";
+import { HERDR_CORE, serveRuntime } from "../runtime/capabilities.ts";
 import { sessionBinding } from "../../../packages/protocol/live-session.ts";
 import { createSubmitText } from "./composer.ts";
 
@@ -188,6 +189,21 @@ it.each(["hello", "/plan"])("checks the Codex selection when %s leaves for the s
     turn.mockRestore();
     plan.mockRestore();
   }
+});
+
+it("types into a Codex on herdr that reported its own thread, and holds one on herdr-core whose server is gone", async () => {
+  // Codex outside the shared daemon (an Earlier sessions resume, #5710) runs herdr's SessionStart hook itself
+  const session = { agent: "codex", source: "herdr:codex", kind: "id", value: "thread" };
+  pane = { agent: "codex", argv: ["codex", "resume", "thread", "--no-daemon"], session };
+  screens.visible = recorded("codex-0.167.0/composer-ultra-empty-100.ansi");
+  await submit();
+  expect(prompted()).toBe(true);
+  calls.length = 0;
+  serveRuntime(HERDR_CORE);
+  try {
+    await expect(submit()).rejects.toMatchObject({ code: "pending_target_changed" });
+    expect(prompted()).toBe(false);
+  } finally { serveRuntime(null); }
 });
 
 it("holds an unpinned send once the pane no longer shows the thread its server named", async () => {
