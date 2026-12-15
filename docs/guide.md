@@ -1092,11 +1092,11 @@ See [Access and safety](#access-and-safety) for who can connect to the app.
 
 The chat needs the agent's own session file. Check that the agent runs in a herdr pane on this PC (or on an added PC) and has already written its first message. Agents without a native reader always get the terminal-text view, and the Terminal view always works.
 
-On Linux or WSL, several Codex panes can share one background server. If Codex shows **Back to bottom** in Terminal, return to the live end of the transcript and try Chat again.
+Since Codex 0.157, several Codex panes can share one background server. If Codex shows **Back to bottom** in Terminal, return to the live end of the transcript and try Chat again.
 
-With Codex 0.174 on herdr, exit the old Codex process when it is idle, then reopen the conversation from **Earlier sessions…** in Ovis. Ovis resumes it outside the shared server so it can read its saved history as soon as Codex opens the transcript. If Terminal says the conversation is open in another app, close any other copy and use Codex's **Retry** after the shared server releases the conversation.
+On herdr on Linux or macOS, a conversation reopened from **Earlier sessions…** with Codex 0.156 or later runs outside the shared server, so Ovis can read its saved history as soon as Codex opens it, even when another saved conversation said the same. While the shared server still holds the conversation (for about a minute after the last Codex showing it exits), Ovis opens it on the shared server as before. If Chat cannot tell which conversation a pane on the shared server shows, exit that Codex when it is idle, wait a minute, then reopen the conversation from **Earlier sessions…**.
 
-To resume from a shell, run `codex resume <session-id> --no-daemon`. For a new conversation, run `codex --no-daemon`. The flag applies to that launch only.
+To resume from a shell, run `codex resume <session-id> --no-daemon`. For a new conversation, run `codex --no-daemon`. The flag applies to that launch only. If Terminal says the conversation is open in another app, close any other copy and use Codex's **Retry** once the shared server releases it.
 </details>
 
 <details>
