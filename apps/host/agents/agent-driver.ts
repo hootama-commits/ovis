@@ -21,6 +21,7 @@ import { pageReaders, streamReaders, type StreamReader } from "./agent-transcrip
 import { parseClaudeSuggestion } from "./claude/claude-input.ts";
 import { agentStartArgs } from "./claude/claude-settings-file.ts";
 import { codexCommands, codexTakesAsData, sendCodexTextAsData } from "./codex/codex-send.ts";
+import { resumeOutsideDaemon } from "./codex/codex-no-daemon.ts";
 import { versionReader, type VersionReader } from "./common/agent-version.ts";
 import type { CommandDataRoute, DataSent, TextSent } from "./common/command-driver.ts";
 import { ConversationUnavailable, type StreamSource } from "./common/conversation-shared.ts";
@@ -48,6 +49,8 @@ interface NativeLaunch {
   readonly projectSettings?: true;
   readonly args?: typeof agentStartArgs;
   readonly program?: (servers: CodexServers, paneId: string, args: string[] | undefined, version: string | null) => Launcher | undefined;
+  /** The args of a start where the runtime runs no launcher, in place of those asked for; null keeps them (agentLaunch). */
+  readonly withoutLauncher?: (args: readonly string[], context: { platform: string; version: () => Promise<string | null> }) => Promise<string[] | null>;
 }
 
 interface CommandDriver {
@@ -112,7 +115,7 @@ const drivers = {
     launch: { program(servers, paneId, args, version) {
       const program = servers.launch(paneId, args, version);
       return program == null ? undefined : { program, abandon: () => servers.abandon(paneId, program) };
-    } },
+    }, withoutLauncher: resumeOutsideDaemon },
   },
   pi: {
     models: cliProbe("pi"),

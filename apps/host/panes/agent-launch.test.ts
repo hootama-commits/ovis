@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import * as herdr from "../herdr/client.ts";
 import * as runtime from "../herdr-core/runtime.ts";
 import * as served from "../runtime/capabilities.ts";
+import * as heldThreads from "../agents/codex/codex-held-threads.ts";
 import * as shellAgent from "../agents/shell-agents.ts";
 import { dshEffortArgs } from "../agents/dsh/dsh-launch.ts";
 import { agentLaunch, readAgentAliases, useApprovalHub } from "./agent-launch.ts";
@@ -147,30 +148,55 @@ describe("agentLaunch", () => {
     } finally { found.mockRestore(); runtime.mockRestore(); useApprovalHub(null); hub.stop(); }
   });
 
-  it("resumes an exact Codex 0.174 session on Linux herdr without the shared daemon", async () => {
+  it("reopens a saved Codex thread on herdr outside the shared daemon, where Codex takes --no-daemon and no Codex holds the thread", async () => {
     const dir = settingsDir();
     const session = "019c95d1-7730-7000-8000-000000001122";
     const args = ["resume", session];
     const hub = new ApprovalHub(join(dirname(dir), "h"), []);
-    const runtimeHere = spyOn(served, "capabilities").mockReturnValue(served.HERDR);
+    let runtimeNow = served.HERDR;
+    const runtimeHere = spyOn(served, "capabilities").mockImplementation(() => runtimeNow);
     const snapshot = spyOn(herdr, "sessionSnapshot").mockResolvedValue({ version: "0.9.5", protocol: 22, panes: [], workspaces: [], tabs: [], layouts: [], agents: [] });
-    let version: string | null = "0.174.0";
+    let held: Awaited<ReturnType<typeof heldThreads.heldThreadIds>> = new Map();
+    const holds = spyOn(heldThreads, "heldThreadIds").mockImplementation(async () => held);
+    let version: string | null = "0.177.4";
     useApprovalHub(hub, async () => ({ version }));
-    try {
-      expect((await launch("codex", args, { platform: "linux", settingsDir: dir })).args).toEqual([...args, "--no-daemon"]);
-      for (const other of ["0.173.0", "0.175.0", null]) {
-        version = other;
-        starts.length = 0;
-        expect((await launch("codex", args, { platform: "linux", settingsDir: dir })).args).toEqual(args);
-      }
-      version = "0.174.0";
-      for (const other of [["resume"], ["resume", "--last"], ["resume", "a saved thread"], [...args, "--no-daemon"]]) {
-        starts.length = 0;
-        expect((await launch("codex", other, { platform: "linux", settingsDir: dir })).args).toEqual(other);
-      }
+    const started = async (launched: string[], platform = "linux") => {
       starts.length = 0;
-      expect((await launch("codex", args, { platform: "win32", settingsDir: dir })).args).toEqual(args);
+      return (await launch("codex", launched, { platform, settingsDir: dir })).args;
+    };
+    try {
+      // the first Codex that takes the flag, the two reproduced live, and a later one
+      for (const taking of ["0.156.0", "0.174.0", "0.177.4", "0.180.0"]) {
+        version = taking;
+        expect(await started(args)).toEqual([...args, "--no-daemon"]);
+      }
+      expect(await started(args, "darwin")).toEqual([...args, "--no-daemon"]);
+      // one that refuses it, or one whose version was not read
+      for (const refusing of ["0.155.1", "0.140.0", null, "unreadable"]) {
+        version = refusing;
+        expect(await started(args)).toEqual(args);
+      }
+      version = "0.177.4";
+      // any other launch, one that has the flag already included: Codex refuses it twice
+      for (const other of [["resume"], ["resume", "--last"], ["resume", "a saved thread"], [...args, "--no-daemon"], ["resume", "--no-daemon", session],
+        ["--no-daemon", "resume", session], ["resume", "-s", "danger-full-access", session], ["resume", session, "--remote", "ws://127.0.0.1:1"]]) {
+        expect(await started(other)).toEqual(other);
+      }
+      // Windows, where Ovis cannot read which threads a Codex holds
+      expect(await started(args, "win32")).toEqual(args);
+      // a thread a Codex still holds (the shared daemon, for a while after its last TUI quit), in either case, or holders not read
+      held = new Map([[session, { loadedAt: 0, exec: false, pid: 1 }]]);
+      expect(await started(args)).toEqual(args);
+      expect(await started(["resume", session.toUpperCase()])).toEqual(["resume", session.toUpperCase()]);
+      held = null;
+      expect(await started(args)).toEqual(args);
+      held = new Map([["019c95d1-7730-7000-8000-000000009999", { loadedAt: 0, exec: false, pid: 1 }]]);
+      expect(await started(args)).toEqual([...args, "--no-daemon"]);
+      // herdr-core starts Codex through its own launcher, which may run it on Ovis's server (--remote)
+      runtimeNow = served.HERDR_CORE;
+      expect(await started(args)).toEqual(args);
     } finally {
+      holds.mockRestore();
       snapshot.mockRestore();
       runtimeHere.mockRestore();
       useApprovalHub(null);

@@ -7,7 +7,6 @@ import { ovisWriter, inputController } from "../terminal/input-ledger.ts";
 import { requestFault } from "../herdr/worded-errors.ts";
 import type { ApprovalHub } from "../approvals/hub.ts";
 import type { CodexServers } from "../approvals/codex-servers.ts";
-import { parseVersion } from "../../../packages/protocol/agent-catalog.ts";
 import { launchArgsFault } from "../../../packages/protocol/launch-rules.ts";
 import { hcMachine } from "../herdr-core/runtime.ts";
 import { capabilities } from "../runtime/capabilities.ts";
@@ -29,7 +28,6 @@ export function agentFault(agent: AgentPayload | undefined): string | null {
 
 type Probe = (kind: string) => Promise<{ version: string | null; executable?: string | null } | null>;
 let approvals: { hub: ApprovalHub; probe: Probe; codex: CodexServers | null } | null = null;
-const CODEX_HISTORY_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 /**
  * What an agent this server starts asks its approvals through (apps/host/approvals/hub.ts), and how its installed version
@@ -85,13 +83,11 @@ export async function agentLaunch(paneId: string, agent: AgentPayload, launched?
       args = approvals.hub.launchArgs(kind, paneId, plain, !mod || cmdPath ? probe?.version ?? null : null, cwd);
       if (mod && cmdPath) launcher = mod(approvals.hub, paneId, cmdPath, args, plain);
     }
-    // Earlier sessions reopens an exact Codex thread. On Linux herdr, which cannot run our
-    // launcher, Codex 0.174 can hold that rollout itself even before the next message.
-    if (kind === "codex" && (options.platform ?? process.platform) === "linux" && !capabilities().launcher
-      && plain?.length === 2 && plain[0] === "resume" && CODEX_HISTORY_ID.test(plain[1]!)
-      && parseVersion((await approvals?.probe(kind))?.version ?? "")?.startsWith("0.174.")) {
+    // a start the runtime makes itself, such as a saved Codex thread reopened outside Codex's shared daemon (codex-no-daemon.ts)
+    if (!launch.shell && launch.withoutLauncher && !capabilities().launcher && args !== undefined) {
+      const own = await launch.withoutLauncher(args, { platform: options.platform ?? process.platform, version: async () => (await approvals?.probe(kind))?.version ?? null });
       checkRuntime();
-      args = [...args ?? plain, "--no-daemon"];
+      if (own !== null) args = own;
     }
     if (shell && !coreCmd) {
       checkRuntime();
