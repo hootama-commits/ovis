@@ -34,9 +34,16 @@ export interface FocusTrapOptions {
 
 const heldSurfaces = new Set<HTMLElement>();
 
+export function holdFocusSurface(node: HTMLElement): () => void {
+  heldSurfaces.add(node);
+  return () => { heldSurfaces.delete(node); };
+}
+
 export function inFocusTrap(node: Element): boolean {
   for (const surface of heldSurfaces) if (surface.contains(node)) return true;
-  return false;
+  // UiDialog (Base UI Dialog.Popup) hands Tab across external `.relay-pairing-prompt` cards itself
+  // without joining `heldSurfaces`; its open popup carries `data-open` and `aria-modal="true"` on `.modal`.
+  return node.closest('.modal[aria-modal="true"][data-open]') !== null;
 }
 
 function reachable(node: HTMLElement): boolean {
@@ -97,6 +104,18 @@ export function tabTarget(stops: readonly HTMLElement[], active: Element | null,
 }
 
 const openTraps: object[] = [];
+
+export function registerFocusTrap(trap: object): () => void {
+  openTraps.push(trap);
+  return () => {
+    const index = openTraps.indexOf(trap);
+    if (index !== -1) openTraps.splice(index, 1);
+  };
+}
+
+export function isTopFocusTrap(trap: object): boolean {
+  return openTraps.at(-1) === trap;
+}
 
 /**
  * A native modal (`showModal()`, as Add PC opens) the surface is not part of. It never joins

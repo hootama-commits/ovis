@@ -5,14 +5,18 @@ export interface PendingIdentity {
   agent: string | null;
   terminalId: string;
   session: string | null;
-  /** Once observed, losing the host's selection also invalidates a queued send. */
-  codexSelection?: string | undefined;
+  /** Undefined is unbound, null an unproven binding. A known selection never follows a new thread. */
+  codexSelection?: string | null | undefined;
   agySelection?: string | undefined;
   readonly claudeSelection?: string | undefined;
   pendingTarget?: string | undefined;
+  /** A later hold can replace the displayed error while the original launch remains unverified. */
+  readonly unverifiedLaunch?: Fault | undefined;
   processPid?: number | null | undefined;
   processBirth?: number | null | undefined;
   omoSession?: string | null | undefined;
+  /** True when `omoSession` was verified from a live foreground holder record, so losing it fails closed. */
+  omoSessionHeld?: boolean | undefined;
   /** the session Claude's PID record names: it changes with /clear and /resume in the same process, hook or not */
   claudeSession?: string | null | undefined;
   /** Pi discovery identified a different writer while the submitted message was waiting. */
@@ -271,6 +275,7 @@ export class PendingInputs<Owner, Lease> {
   /** The pending message `id`, still held here, was accepted for an agent alone: a saved copy's resend keeps that whatever it says. */
   agentOnly(paneId: string, id: string): boolean { const item = this.records.get(id); return item?.paneId === paneId && item.message.agent_only === true; }
 
+  unverifiedLaunch(id: string): Fault | undefined { return this.records.get(id)?.identity.unverifiedLaunch; }
   resendTarget(id: string): string | undefined { return this.records.get(id)?.identity.pendingTarget; }
   resendAgySelection(id: string): string | undefined { return this.records.get(id)?.identity.agySelection; }
 

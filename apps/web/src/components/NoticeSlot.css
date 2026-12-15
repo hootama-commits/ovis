@@ -1,0 +1,18 @@
+/* Retained for raw-CSS test harnesses (HeaderBannerDiet.test.tsx, notice-prompt-geometry-regression.ts). */
+.notice-slot {
+  flex: 0 0 auto;
+}
+
+.notice-slot[data-count="0"] {
+  display: none;
+}
+
+/* Specificity (0, 5, 0) ensures folded notices stay hidden even when a notice stylesheet
+   sets display: grid with multi-class selectors (e.g. PushHealthNotice.css on phones). */
+.notice-slot.notice-slot:not([data-expanded="true"]) > .notice-slot-items > [data-notice-folded="true"] {
+  display: none;
+}
+
+.notice-slot:not([data-expanded="true"]) .notice-slot-items > * {
+  border-bottom: 0;
+}

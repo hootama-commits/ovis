@@ -1,7 +1,6 @@
 import { tally, usageCounters } from "../lib/usageCounters.ts";
 import { createContext, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type DragEvent, type MouseEvent, type MutableRefObject, type PointerEvent, type ReactNode } from "react";
 import { ArchiveRestore, Bot, Columns2, Ellipsis, Eraser, Folder, FolderInput, Import, LockOpen, Maximize2, Minimize2, MoveHorizontal, Pencil, Plus, Rows2, ArrowLeftRight, Terminal, TextSearch, TextWrap, X } from "lucide-react";
-import { createPortal } from "react-dom";
 import type { HerdrPane, HerdrTab, PaneLayoutSnapshot, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 import { MAX_LABEL_CHARS } from "../../../../packages/protocol/labels.ts";
 import { customTabLabel, tabLabel } from "../lib/tabName.ts";
@@ -14,7 +13,8 @@ import { keepPressedButtonClick } from "../lib/pressedButton.ts";
 import { PaneCachedContext, PanePresentedContext, PaneShownContext, PaneSubmitContext, PaneWatchedContext } from "../lib/paneSubmitContext.ts";
 import { cachedPaneCells, orderedPaneCells, visitPaneTab } from "../lib/paneTabCache.ts";
 import { routeMissing } from "@ovis/sdk/host";
-import { layoutCells, zoomMode } from "../lib/layoutMap.ts";
+import { layoutCells, previewSplitLayout, zoomMode } from "../lib/layoutMap.ts";
+import { beginLayoutResize } from "../lib/resizeHold.ts";
 import { CRAMPED_QUERY, layoutTopology, paneContextPress, paneFieldTarget, paneInput, SOLO_PANE_QUERY, soloPane, splitPath, splitRatioAt, tabRowHidden } from "../lib/paneCanvas.ts";
 import { RosterPane, useRosterSnapshot, useRosterStore } from "../lib/rosterStore.ts";
 import { rosterPanes } from "../lib/dagPane.ts";
@@ -23,8 +23,6 @@ import { useSettings } from "../lib/settings.ts";
 import { MIRROR_WRAP_QUERY, wideGridKey, wideGrids } from "../lib/terminalFold.ts";
 import { userErrorMessage, type UserError } from "../lib/userError.ts";
 import { paneMoveNotice } from "../lib/useLayoutNotice.ts";
-import { useFocusTrap } from "../lib/useFocusTrap.ts";
-import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { SHEET_QUERY } from "../lib/sheets.ts";
 import type { RenameRequest } from "../lib/useRenameRequest.ts";
@@ -35,7 +33,13 @@ import { AgentMark } from "./AgentMark.tsx";
 import { displayPaneTitle } from "./SidebarParts.tsx";
 import { RowMenu, type RowMenuItem } from "./RowMenu.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
+import { Button } from "./ui/Button.tsx";
+import { UiDialog, UiDialogBody, UiDialogFooter, UiDialogHeader, UiDialogTitle } from "./ui/Dialog.tsx";
+import { cn } from "./ui/cn.ts";
 import "./PaneCanvas.css";
+
+const MENU_TARGET =
+  "pane-frame-menu-target block overflow-hidden text-text text-meta font-medium text-ellipsis whitespace-nowrap [.row-sheet-head_&]:text-text-strong [.row-sheet-head_&]:text-md [.row-sheet-head_&]:font-semibold";
 
 type PaneLayoutSplit = PaneLayoutSnapshot["splits"][number];
 export type PaneActions = (target: HerdrPane, options?: { readonly counted?: boolean; readonly includeTabRow?: boolean }) => RowMenuItem[];
@@ -67,6 +71,7 @@ interface Props {
 }
 type Menu = { paneId: string; anchor: HTMLElement; point?: { x: number; y: number } | undefined; previousFocus: HTMLElement | null };
 interface Drag {
+  owner: number;
   split: PaneLayoutSplit;
   layout: PaneLayoutSnapshot;
   path: boolean[];
@@ -75,14 +80,89 @@ interface Drag {
   pointerId: number;
   element: HTMLElement;
   latest: number | null;
-  running: boolean;
   done: boolean;
   cancelled: boolean;
-  lastSent: number;
+  frame: number | null;
   startX: number;
   startY: number;
   startRatio: number;
-  timer: ReturnType<typeof setTimeout> | null;
+  releaseHold: () => void;
+}
+interface ActiveSplitPreview {
+  readonly owner: number;
+  readonly splitId: string;
+  readonly ratio: number;
+  readonly topology: string;
+}
+interface PendingSplitCommit {
+  readonly owner: number;
+  readonly tabId: string;
+  readonly splitId: string;
+  readonly ratio: number;
+  readonly topology: string;
+  readonly resolved: boolean;
+  readonly baseAfterResolve: number | null;
+  readonly ignoredRatios: readonly number[];
+}
+interface SplitWriteTask {
+  readonly owner: number;
+  readonly tabId: string;
+  readonly splitId: string;
+  readonly path: boolean[];
+  readonly ratio: number;
+  readonly topology: string;
+  readonly send: (tabId: string, path: boolean[], ratio: number) => Promise<void>;
+  readonly canDispatch: () => boolean;
+  readonly onSuperseded: () => void;
+  readonly onSettled: () => void;
+  readonly onFailed: (reason: unknown) => void;
+}
+interface SplitWriteQueue {
+  inFlight: boolean;
+  queued: SplitWriteTask | null;
+  sentRatios: number[];
+}
+
+// Machine-scoped write queues survive PaneCanvas unmounts (e.g. switching machines while a POST is
+// in flight) so completed resize gestures still flush in order without touching unmounted state.
+const splitWriteQueues = new Map<string, SplitWriteQueue>();
+
+function scheduleSplitWrite(key: string, task: SplitWriteTask): readonly number[] {
+  const existing = splitWriteQueues.get(key);
+  const priorSent = existing ? [...existing.sentRatios] : [];
+  if (existing?.inFlight) {
+    existing.queued?.onSuperseded();
+    existing.queued = task;
+    return priorSent;
+  }
+  const queue: SplitWriteQueue = existing ?? { inFlight: false, queued: null, sentRatios: [] };
+  splitWriteQueues.set(key, queue);
+  queue.inFlight = true;
+  const runNext = (nextTask: SplitWriteTask): void => {
+    queue.sentRatios.push(nextTask.ratio);
+    const finish = (failed: boolean, reason?: unknown): void => {
+      const queued = queue.queued;
+      if (queued) {
+        queue.queued = null;
+        if (queued.canDispatch()) {
+          nextTask.onSuperseded();
+          runNext(queued);
+          return;
+        }
+        queued.onSuperseded();
+      }
+      queue.inFlight = false;
+      splitWriteQueues.delete(key);
+      if (failed) nextTask.onFailed(reason);
+      else nextTask.onSettled();
+    };
+    void nextTask.send(nextTask.tabId, nextTask.path, nextTask.ratio).then(
+      () => finish(false),
+      (reason) => finish(true, reason),
+    );
+  };
+  runNext(task);
+  return priorSent;
 }
 
 /** Insets a pane card by the full canvas gutter on outer edges and half-gutter on split seams. */
@@ -160,6 +240,13 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
     ?? snapshot?.panes.find((item) => item.tab_id === previousTab)
     ?? null;
   const layout = snapshot?.layouts.find((item) => item.tab_id === presented?.tab_id) ?? null;
+  const latestLayouts = useRef(snapshot?.layouts ?? []);
+  latestLayouts.current = snapshot?.layouts ?? [];
+  const tabTopology = (tabId: string): string | null => {
+    const layouts = alive.current ? latestLayouts.current : store.snapshot(machineId)?.layouts;
+    const tabLayout = layouts?.find((item) => item.tab_id === tabId);
+    return tabLayout ? layoutTopology(tabLayout) : null;
+  };
   const loneRowHidden = presented !== null
     && tabRowHidden(cramped, snapshot?.tabs.filter((tab) => tab.workspace_id === presented.workspace_id).length ?? 0, tabsInHeader);
   const topology = layout ? layoutTopology(layout) : "";
@@ -168,6 +255,9 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
     selection: latest.current.selection + (latest.current.paneId === selectedPaneId ? 0 : 1) };
   const alive = useRef(true);
   const drag = useRef<Drag | null>(null);
+  const dragSeq = useRef(0);
+  const [activePreview, setActivePreview] = useState<ActiveSplitPreview | null>(null);
+  const [pendingSplits, setPendingSplits] = useState<readonly PendingSplitCommit[]>([]);
   const closeMenu = useCallback(() => setMenu(null), []);
   const fail = (reason: unknown): void => {
     if (!alive.current) return;
@@ -179,15 +269,64 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
     const current = drag.current;
     if (!current) return;
     current.cancelled = true;
-    if (current.timer !== null) clearTimeout(current.timer);
-    if (current.element.hasPointerCapture(current.pointerId)) current.element.releasePointerCapture(current.pointerId);
+    if (current.frame !== null) cancelAnimationFrame(current.frame);
+    if (current.element.isConnected && current.element.hasPointerCapture(current.pointerId)) current.element.releasePointerCapture(current.pointerId);
     drag.current = null;
+    setActivePreview(null);
+    current.releaseHold();
   };
+  const cancelDragRef = useRef(cancelDrag);
+  cancelDragRef.current = cancelDrag;
   useEffect(() => {
     alive.current = true;
-    return () => { alive.current = false; cancelDrag(); };
+    return () => { alive.current = false; cancelDragRef.current(); };
   }, []);
-  useEffect(() => { cancelDrag(); }, [topology]);
+  useEffect(() => {
+    cancelDragRef.current();
+    setActivePreview(null);
+  }, [topology]);
+  useEffect(() => {
+    const layouts = snapshot?.layouts;
+    if (!layouts) return;
+    const byTab = new Map(layouts.map((item) => [item.tab_id, item]));
+    const prefix = `${machineId}:`;
+    for (const [key, queue] of splitWriteQueues) {
+      if (!key.startsWith(prefix) || !queue.queued) continue;
+      const origin = byTab.get(queue.queued.tabId);
+      if (!origin || layoutTopology(origin) !== queue.queued.topology) {
+        queue.queued.onSuperseded();
+        queue.queued = null;
+      }
+    }
+    setPendingSplits((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((entry) => {
+        const origin = byTab.get(entry.tabId);
+        if (!origin || layoutTopology(origin) !== entry.topology) return false;
+        const live = origin.splits.find((split) => split.id === entry.splitId);
+        if (!live) return false;
+        const matchesCommitted = Math.abs(live.ratio - entry.ratio) < 1e-3;
+        if (matchesCommitted && (entry.resolved || entry.ignoredRatios.length === 0)) return false;
+        if (entry.resolved && entry.baseAfterResolve !== null
+          && Math.abs(live.ratio - entry.baseAfterResolve) >= 1e-4
+          && !entry.ignoredRatios.some((ignored) => Math.abs(live.ratio - ignored) < 1e-3)) return false;
+        return true;
+      });
+      return next.length === prev.length ? prev : next;
+    });
+  }, [machineId, snapshot?.layouts]);
+  const draggingSplit = activePreview !== null;
+  useEffect(() => {
+    if (!draggingSplit) return;
+    const onEscape = (event: KeyboardEvent): void => {
+      if (event.key !== "Escape" || !drag.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancelDragRef.current();
+    };
+    window.addEventListener("keydown", onEscape, true);
+    return () => window.removeEventListener("keydown", onEscape, true);
+  }, [draggingSplit]);
   useEffect(() => { setMenu(null); setRenaming(null); setRenamingTab(null); setMovingTab(null); setBringing(null); setClosingTab(null); setClosing(null); setError(null); renameDrafts.current.clear(); }, [presented?.tab_id]);
   useLayoutEffect(() => {
     if (renameRequest === null || !loneRowHidden || !appLayout.rename || !presented) return;
@@ -312,6 +451,8 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
   const rowItems = (target: HerdrPane): { panes: RowMenuItem[]; tab: RowMenuItem[] } => {
     const tab = snapshot?.tabs.find((entry) => entry.tab_id === target.tab_id);
     const own = rosterPanes(snapshot?.panes.filter((item) => item.tab_id === target.tab_id) ?? [], selectedPaneId);
+    const workspaceTabs = snapshot?.tabs.filter((entry) => entry.workspace_id === target.workspace_id).length ?? 0;
+    const rowHidden = tabRowHidden(cramped, workspaceTabs, tabsInHeader);
     return {
       panes: own.length < 2 ? [] : own.map((item): RowMenuItem => ({
         id: `pane:${item.pane_id}`, label: displayPaneTitle(item), icon: Terminal,
@@ -319,7 +460,7 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
         current: item.pane_id === selectedPaneId, run: () => onSelect(item.pane_id),
       })),
       tab: [
-        ...(onNewTerminal && !tabsInHeader && !headInMore ? [{ id: "new-terminal", label: t("New terminal"), icon: Plus, disabled: watching, run: () => {
+        ...(onNewTerminal && !tabsInHeader && (!headInMore || rowHidden) ? [{ id: "new-terminal", label: t("New terminal"), icon: Plus, disabled: watching, run: () => {
           const tabId = latest.current.tabId;
           setError(null);
           void onNewTerminal().catch((reason: unknown) => {
@@ -335,7 +476,7 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
             const anchor = document.querySelector<HTMLElement>(".header-more-button") ?? canvas.current;
             if (anchor) setMovingTab({ tab, anchor });
           } }] : []),
-        ...(onNewTab && !tabsInHeader && !headInMore ? [{ id: "new-agent-tab", label: t("New tab with agent…"), icon: Bot, disabled: watching, run: onNewTab }] : []),
+        ...(onNewTab && !tabsInHeader && (!headInMore || rowHidden) ? [{ id: "new-agent-tab", label: t("New tab with agent…"), icon: Bot, disabled: watching, run: onNewTab }] : []),
         ...(!appLayout.rename || !tab ? [] : [{ id: "rename-tab", label: t("Rename tab"), icon: Pencil, disabled: watching, run: () => setRenamingTab(tab) }]),
         ...(tab && !tabLocked(tab.tab_id) ? [{ id: "close-tab", label: t("Close tab"), icon: X, danger: true, disabled: watching, run: () => setClosingTab(tab) }] : []),
       ],
@@ -376,33 +517,86 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
     if (last && last.ref.current === last.items) last.ref.current = null;
   }, []);
 
-  const flush = (current: Drag): void => {
-    if (current.cancelled || current.running || current.latest === null || latest.current.topology !== current.topology) return;
-    const delay = 33 - (performance.now() - current.lastSent);
-    if (!current.done && delay > 0) {
-      if (current.timer === null) current.timer = setTimeout(() => { current.timer = null; flush(current); }, delay);
-      return;
-    }
+  const pendingLayout = layout
+    ? pendingSplits.reduce((projected, entry) => {
+        if (entry.tabId !== layout.tab_id || entry.topology !== topology) return projected;
+        if (activePreview && activePreview.topology === topology && activePreview.splitId === entry.splitId) return projected;
+        return previewSplitLayout(projected, entry.splitId, entry.ratio);
+      }, layout)
+    : null;
+  const activeLayout = pendingLayout && activePreview && activePreview.topology === topology
+    ? previewSplitLayout(pendingLayout, activePreview.splitId, activePreview.ratio)
+    : pendingLayout;
+
+  const enqueueSplitWrite = (task: Pick<SplitWriteTask, "owner" | "tabId" | "splitId" | "path" | "ratio" | "topology">): void => {
+    const key = `${machineId}:${task.tabId}:${task.splitId}`;
+    const priorFromQueue = scheduleSplitWrite(key, {
+      ...task,
+      send: api.setSplitRatio,
+      canDispatch: () => tabTopology(task.tabId) === task.topology,
+      onSuperseded: () => {
+        if (!alive.current) return;
+        setPendingSplits((prev) => prev.filter((entry) => entry.owner !== task.owner));
+      },
+      onSettled: () => {
+        if (!alive.current) return;
+        const liveRatio = latestLayouts.current
+          .find((item) => item.tab_id === task.tabId)
+          ?.splits.find((split) => split.id === task.splitId)?.ratio ?? null;
+        setPendingSplits((prev) => prev.flatMap((entry) => {
+          if (entry.owner !== task.owner) return [entry];
+          if (liveRatio !== null && Math.abs(liveRatio - entry.ratio) < 1e-3) return [];
+          return [{ ...entry, resolved: true, baseAfterResolve: liveRatio }];
+        }));
+        onChanged();
+      },
+      onFailed: (reason) => {
+        if (!alive.current) return;
+        setPendingSplits((prev) => prev.filter((entry) => entry.owner !== task.owner));
+        if (latest.current.tabId === task.tabId) fail(reason);
+      },
+    });
+    setPendingSplits((prev) => {
+      const priorEntry = prev.find((entry) => entry.tabId === task.tabId && entry.splitId === task.splitId);
+      // Carry forward unacknowledged ratios across completed write queues so a delayed snapshot
+      // from an earlier resolved POST cannot clear a newer commit's preview.
+      const ignoredRatios = [
+        ...priorFromQueue,
+        ...(priorEntry ? [...priorEntry.ignoredRatios, priorEntry.ratio] : []),
+      ];
+      return [
+        ...prev.filter((entry) => !(entry.tabId === task.tabId && entry.splitId === task.splitId)),
+        { owner: task.owner, tabId: task.tabId, splitId: task.splitId, ratio: task.ratio, topology: task.topology, resolved: false, baseAfterResolve: null, ignoredRatios },
+      ];
+    });
+  };
+
+  const commitDrag = (current: Drag): void => {
+    setActivePreview((prev) => (prev?.owner === current.owner ? null : prev));
+    if (current.cancelled || latest.current.topology !== current.topology) return;
     const ratio = current.latest;
-    current.latest = null; current.running = true; current.lastSent = performance.now();
-    void api.setSplitRatio(current.layout.tab_id, current.path, ratio).then(() => {
-      if (!current.cancelled && alive.current) onChanged();
-    }).catch((reason) => { if (!current.cancelled) fail(reason); current.cancelled = true; }).finally(() => {
-      current.running = false;
-      if (current.cancelled) return;
-      if (current.latest !== null) flush(current);
-      else if (current.done && drag.current === current) drag.current = null;
+    if (ratio === null || Math.abs(ratio - current.startRatio) < 1e-4) return;
+    enqueueSplitWrite({
+      owner: current.owner,
+      tabId: current.layout.tab_id,
+      splitId: current.split.id,
+      path: current.path,
+      ratio,
+      topology: current.topology,
     });
   };
   const startDrag = (event: PointerEvent<HTMLDivElement>, item: PaneLayoutSplit): void => {
     const path = splitPath(item.id);
-    if (event.button !== 0 || !layout || !canvas.current || path === null) return;
-    event.preventDefault(); event.stopPropagation(); cancelDrag();
+    if (event.button !== 0 || drag.current !== null || !activeLayout || !canvas.current || path === null) return;
+    event.preventDefault(); event.stopPropagation();
     const element = event.currentTarget;
     element.setPointerCapture(event.pointerId);
-    drag.current = { split: item, layout, path, topology, box: canvas.current.getBoundingClientRect(),
-      pointerId: event.pointerId, element, latest: null, running: false, done: false, cancelled: false, lastSent: 0, timer: null,
-      startX: event.clientX, startY: event.clientY, startRatio: item.ratio };
+    const releaseHold = beginLayoutResize();
+    const owner = ++dragSeq.current;
+    drag.current = { owner, split: item, layout: activeLayout, path, topology, box: canvas.current.getBoundingClientRect(),
+      pointerId: event.pointerId, element, latest: null, done: false, cancelled: false, frame: null,
+      startX: event.clientX, startY: event.clientY, startRatio: item.ratio, releaseHold };
+    setActivePreview({ owner, splitId: item.id, ratio: item.ratio, topology });
   };
   const moveDrag = (event: PointerEvent<HTMLDivElement>, done = false): void => {
     const current = drag.current;
@@ -411,10 +605,23 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
     const initial = splitRatioAt(current.split, current.layout, current.box, current.startX, current.startY);
     current.latest = Math.max(0.1, Math.min(0.9, current.startRatio + splitRatioAt(current.split, current.layout, current.box, event.clientX, event.clientY) - initial));
     current.done = done;
-    if (done && current.element.hasPointerCapture(event.pointerId)) current.element.releasePointerCapture(event.pointerId);
-    flush(current);
+    if (done) {
+      if (current.frame !== null) { cancelAnimationFrame(current.frame); current.frame = null; }
+      if (current.element.isConnected && current.element.hasPointerCapture(event.pointerId)) current.element.releasePointerCapture(event.pointerId);
+      drag.current = null;
+      commitDrag(current);
+      current.releaseHold();
+      return;
+    }
+    if (current.frame === null) {
+      current.frame = requestAnimationFrame(() => {
+        current.frame = null;
+        if (current.cancelled || current.latest === null) return;
+        setActivePreview({ owner: current.owner, splitId: current.split.id, ratio: current.latest, topology: current.topology });
+      });
+    }
   };
-  const cells = layout ? layoutCells(layout) : pane ? [{ paneId: pane.pane_id, left: 0, top: 0, width: 100, height: 100, focused: true }] : [];
+  const cells = activeLayout ? layoutCells(activeLayout) : pane ? [{ paneId: pane.pane_id, left: 0, top: 0, width: 100, height: 100, focused: true }] : [];
   // a menu or dialog opened on a tab names it as the snapshot does now: a rename that lands after it opened shows
   const liveTab = (tab: HerdrTab): HerdrTab => snapshot?.tabs.find((entry) => entry.tab_id === tab.tab_id) ?? tab;
   const shownMovingTab = movingTab && liveTab(movingTab.tab);
@@ -423,6 +630,10 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
   const closingTabPanes = closingTab ? snapshot?.panes.filter((item) => item.tab_id === closingTab.tab_id) ?? [] : [];
   const closingTabWhat = closingTabPanes.length === 1 && closingTabPanes[0] ? displayPaneTitle(closingTabPanes[0]) : t("{n} panes", { n: closingTabPanes.length });
   const alone = soloPane(layout, cells.map((cell) => cell.paneId), selectedPaneId, narrow);
+  const dividersShown = alone === null && appLayout.arrange && (activeLayout?.splits.length ?? 0) > 0;
+  useEffect(() => {
+    if (!dividersShown) { cancelDragRef.current(); setActivePreview(null); }
+  }, [dividersShown]);
   const stacked = alone !== null && !layout?.zoomed;
   const zoomable = appLayout.arrange && !narrow && cells.length > 1;
   for (const cell of cells) lastCells.current.set(cell.paneId, alone === cell.paneId || stacked
@@ -445,7 +656,7 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
   paneOrder.current = mountedCells.map((cell) => cell.paneId);
   const mountedIds = new Set(mountedCells.map((cell) => cell.paneId));
   for (const id of lastCells.current.keys()) if (!mountedIds.has(id)) lastCells.current.delete(id);
-  return <PaneSubmitContext.Provider value={submits}><PaneFindContext.Provider value={reportFindBar}><div className={`pane-canvas${!pane && presented ? " is-pending" : ""}`} ref={canvas} aria-busy={!pane && presented ? true : undefined}>
+  return <PaneSubmitContext.Provider value={submits}><PaneFindContext.Provider value={reportFindBar}><div className={cn("pane-canvas", !pane && presented && "is-pending pointer-events-none")} ref={canvas} aria-busy={!pane && presented ? true : undefined}>
     {cells.length === 0 && renderPane(pane, true, false)}
     {mountedCells.map((cell) => {
       const base = snapshot?.panes.find((item) => item.pane_id === cell.paneId);
@@ -456,7 +667,7 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
       const hidden = offTab || (alone !== null && alone !== item.pane_id);
       const single = offTab ? cell.width === 100 && cell.height === 100 : cells.length === 1 || (alone === item.pane_id && !zoomable);
       const zoomedHere = alone === item.pane_id && layout?.zoomed === true;
-      const hasFrameHead = !(single && !offTab && (loneRowHidden || headInMore));
+      const hasFrameHead = !single;
       const hasFindBar = findOpenPanes.has(item.pane_id);
       // Capture contextmenu before xterm focuses its helper textarea; the menu keeps focus on the original pane.
       return <section data-layout-pane={item.pane_id}
@@ -514,15 +725,15 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
             // a double click's second press may land on the neighbour that took this corner: only a first press closes
             onClick={(event) => { if (event.detail > 1) return; event.currentTarget.focus({ preventScroll: true }); tally(() => usageCounters.paneUse("close_pane_by_button", machineId)); requestClose(item); }}><X aria-hidden="true" /></button>}
         </div>}
-        <div className="pane-frame-body"><PaneCachedContext.Provider value={cell.cached && !cell.retained}><PaneWatchedContext.Provider value={cell.cached && !cell.retained && watchedTabs.has(item.tab_id)}><PanePresentedContext.Provider value={!offTab}><PaneShownContext.Provider value={!hidden}>{renderPane(item, active, alone === null && cells.length > 1)}</PaneShownContext.Provider></PanePresentedContext.Provider></PaneWatchedContext.Provider></PaneCachedContext.Provider></div>
+        <div className="pane-frame-body relative flex-1 min-w-0 min-h-0"><PaneCachedContext.Provider value={cell.cached && !cell.retained}><PaneWatchedContext.Provider value={cell.cached && !cell.retained && watchedTabs.has(item.tab_id)}><PanePresentedContext.Provider value={!offTab}><PaneShownContext.Provider value={!hidden}>{renderPane(item, active, alone === null && cells.length > 1)}</PaneShownContext.Provider></PanePresentedContext.Provider></PaneWatchedContext.Provider></PaneCachedContext.Provider></div>
       </section>;
       }}</RosterPane>;
     })}
-    {alone === null && appLayout.arrange && layout?.splits.map((item) => {
+    {dividersShown && activeLayout?.splits.map((item) => {
       const vertical = item.direction === "right";
       const path = splitPath(item.id);
       if (path === null) return null;
-      const area = layout.area;
+      const area = activeLayout.area;
       const left = ((item.rect.x - area.x + (vertical ? item.rect.width * item.ratio : 0)) / Math.max(1, area.width)) * 100;
       const top = ((item.rect.y - area.y + (vertical ? 0 : item.rect.height * item.ratio)) / Math.max(1, area.height)) * 100;
       return <div key={item.id} role="separator" tabIndex={0} aria-label={t("Resize split")}
@@ -531,17 +742,27 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
         style={vertical ? { left: `${left}%`, top: `${top}%`, height: `${item.rect.height / area.height * 100}%` }
           : { left: `${left}%`, top: `${top}%`, width: `${item.rect.width / area.width * 100}%` }}
         onPointerDown={(event) => startDrag(event, item)} onPointerMove={(event) => moveDrag(event)} onPointerUp={(event) => moveDrag(event, true)}
-        onPointerCancel={cancelDrag} onLostPointerCapture={() => { if (drag.current && !drag.current.done) cancelDrag(); }}
+        onPointerCancel={(event) => { if (drag.current?.pointerId === event.pointerId) cancelDrag(); }}
+        onLostPointerCapture={(event) => { if (drag.current && drag.current.pointerId === event.pointerId && !drag.current.done) cancelDrag(); }}
         onKeyDown={(event) => {
           const step = event.key === (vertical ? "ArrowLeft" : "ArrowUp") ? -0.05 : event.key === (vertical ? "ArrowRight" : "ArrowDown") ? 0.05 : 0;
-          if (!step) return;
+          if (!step || drag.current !== null) return;
           event.preventDefault(); event.stopPropagation();
-          run(() => api.setSplitRatio(layout.tab_id, path, Math.max(0.1, Math.min(0.9, item.ratio + step))));
+          const nextRatio = Math.max(0.1, Math.min(0.9, item.ratio + step));
+          if (Math.abs(nextRatio - item.ratio) < 1e-4) return;
+          enqueueSplitWrite({
+            owner: ++dragSeq.current,
+            tabId: activeLayout.tab_id,
+            splitId: item.id,
+            path,
+            ratio: nextRatio,
+            topology,
+          });
         }} />;
     })}
-    {error && <div className="pane-canvas-error" role="alert">{error.message}{error.detail !== null && <><br /><code>{error.detail}</code></>}<button className="icon-button" aria-label={t("Dismiss")} onClick={() => setError(null)}><X /></button></div>}
+    {error && <div className="pane-canvas-error absolute z-[var(--z-modal)] top-[var(--space-2)] right-[var(--space-2)] max-w-[min(30rem,90%)] p-[var(--space-2)] bg-elevated text-status-blocked border-[length:var(--hairline)] border-solid border-border" role="alert">{error.message}{error.detail !== null && <><br /><code>{error.detail}</code></>}<Button variant="icon" className="[@media(pointer:coarse)]:min-w-[var(--touch-target)] [@media(pointer:coarse)]:min-h-[var(--touch-target)]" aria-label={t("Dismiss")} onClick={() => setError(null)}><X /></Button></div>}
     {menu && target && <RowMenu anchor={menu.anchor} point={menu.point} restoreFocusTo={menu.previousFocus} title={t("Pane actions for {name}", { name: displayPaneTitle(target) })}
-        header={<span className="pane-frame-menu-target">{displayPaneTitle(target)}</span>} items={items} onClose={closeMenu} />}
+        header={<span className={MENU_TARGET}>{displayPaneTitle(target)}</span>} items={items} onClose={closeMenu} />}
     {renaming && <RenameDialog title={`${t("Rename pane")} · ${displayPaneTitle(renaming)}`} field={t("Pane name")} initial={renameDrafts.current.get(`pane:${renaming.pane_id}`) ?? renaming.label ?? ""} placeholder={displayPaneTitle(renaming)} maxLength={80}
       onDraft={(value) => renameDrafts.current.set(`pane:${renaming.pane_id}`, value)}
       onClose={() => setRenaming(null)}
@@ -563,7 +784,7 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
         },
       }))} />}
     {bringing && <RowMenu anchor={bringing.anchor} point={bringing.point} title={t("Bring a pane right of {name}", { name: displayPaneTitle(bringing.target) })} align="start" onClose={() => setBringing(null)}
-      header={<span className="pane-frame-menu-target">{t("Bring a pane right of {name}", { name: displayPaneTitle(bringing.target) })}</span>}
+      header={<span className={MENU_TARGET}>{t("Bring a pane right of {name}", { name: displayPaneTitle(bringing.target) })}</span>}
       items={broughtFrom(bringing.target).map((item): RowMenuItem => ({
         id: `bring:${item.pane_id}`, label: displayPaneTitle(item), hint: placeOf(item, bringing.target), icon: Terminal,
         glyph: item.agent ? <AgentMark agent={item.agent} size={16} /> : undefined, run: () => bring(item, bringing.target),
@@ -585,31 +806,43 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
 function RenameDialog({ title, field, initial, placeholder, maxLength, required, onDraft, onClose, onCancel, onSave }: { title: string; field: string; initial: string; placeholder?: string; maxLength: number; required?: string; onDraft?: (value: string) => void; onClose: () => void; onCancel?: () => void; onSave: (label: string) => Promise<void> }) {
   const t = useT();
   const input = useRef<HTMLInputElement>(null);
-  const surface = useFocusTrap<HTMLDivElement>(true, { initialFocus: input });
   const [value, setValue] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<UserError | null>(null);
-  usePhoneSheetBack(() => { if (busy) return false; onClose(); });
-  useEffect(() => {
-    // an IME's Escape is the composition's, not the dialog's
-    const key = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
-      event.preventDefault(); event.stopPropagation(); if (!busy) onClose();
-    };
-    window.addEventListener("keydown", key, true);
-    return () => window.removeEventListener("keydown", key, true);
-  }, [busy, onClose]);
-  return createPortal(<div className="modal-scrim" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onClose(); }}>
-    <div ref={surface} className="modal" role="dialog" aria-modal="true" aria-label={title}>
-      <form className="pane-rename-form" onSubmit={(event) => {
-        event.preventDefault();
-        if (busy) return;
-        if (required !== undefined && value.trim() === "") { setError({ message: required, detail: null }); return; }
-        setBusy(true); void onSave(value.trim()).then(onClose, (reason) => { setError(userErrorMessage(reason)); setBusy(false); }); }}>
-        <header className="modal-header"><h2 className="modal-title">{title}</h2></header>
-        <div className="modal-body"><label className="field"><span className="field-label">{field}</span><input ref={input} className="input" value={value} placeholder={placeholder} disabled={busy} maxLength={maxLength} onFocus={(event) => event.currentTarget.select()} onChange={(event) => { setValue(event.target.value); onDraft?.(event.target.value); }} /></label>{error && <p role="alert">{error.message}{error.detail !== null && <><br /><code>{error.detail}</code></>}</p>}</div>
-        <footer className="modal-footer"><button type="button" className="btn" disabled={busy} onClick={onCancel ?? onClose}>{t("Cancel")}</button><button className="btn btn-primary" disabled={busy}>{t("Save")}</button></footer>
+  return (
+    <UiDialog open onClose={onClose} busy={busy} aria-label={title} initialFocus={input}>
+      <form
+        className="pane-rename-form flex min-h-0 flex-1 flex-col gap-[var(--space-3)]"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (busy) return;
+          if (required !== undefined && value.trim() === "") { setError({ message: required, detail: null }); return; }
+          setBusy(true);
+          void onSave(value.trim()).then(onClose, (reason) => { setError(userErrorMessage(reason)); setBusy(false); });
+        }}
+      >
+        <UiDialogHeader><UiDialogTitle>{title}</UiDialogTitle></UiDialogHeader>
+        <UiDialogBody>
+          <label className="field mb-0">
+            <span className="field-label">{field}</span>
+            <input
+              ref={input}
+              className="input [@media(pointer:coarse)]:h-[var(--touch-target)] [@media(pointer:coarse)]:min-h-[var(--touch-target)]"
+              value={value}
+              placeholder={placeholder}
+              disabled={busy}
+              maxLength={maxLength}
+              onFocus={(event) => event.currentTarget.select()}
+              onChange={(event) => { setValue(event.target.value); onDraft?.(event.target.value); }}
+            />
+          </label>
+          {error && <p role="alert">{error.message}{error.detail !== null && <><br /><code>{error.detail}</code></>}</p>}
+        </UiDialogBody>
+        <UiDialogFooter>
+          <Button className="[@media(pointer:coarse)]:min-h-[var(--touch-target)]" disabled={busy} onClick={onCancel ?? onClose}>{t("Cancel")}</Button>
+          <Button variant="primary" type="submit" className="[@media(pointer:coarse)]:min-h-[var(--touch-target)]" disabled={busy}>{t("Save")}</Button>
+        </UiDialogFooter>
       </form>
-    </div>
-  </div>, document.body);
+    </UiDialog>
+  );
 }

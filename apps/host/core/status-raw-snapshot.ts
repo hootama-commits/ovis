@@ -5,7 +5,7 @@
 import type { AgentStatus, HerdrPane, SessionSnapshot } from "../../../packages/protocol/protocol.ts";
 import type { AgentTaskStatus } from "../panes/agent-tasks.ts";
 import { changedHands } from "../panes/card-waits.ts";
-import { forgetAbsentClaudePanes, selectedClaudePane } from "../agents/claude/claude-selection.ts";
+import { claudeObservationEpoch, forgetAbsentClaudePanes, selectedClaudePane } from "../agents/claude/claude-selection.ts";
 import type { ClaudeSubagentStatus } from "../agents/claude/claude-subagent-status.ts";
 import type { ClaudeTurnEnds } from "../agents/claude/claude-turn-ends.ts";
 import type { CodexTurnEnds } from "../agents/codex/codex-turn-ends.ts";
@@ -32,10 +32,11 @@ export async function readRawSnapshot(hub: RawSnapshotHub, current = hub.lifetim
   const codexRead = hub.codex.beginRead();
   const promptCheckpoint = options.openCodeState?.checkpoint();
   const read = hub.opencodeAgents.beginRead();
+  const claudeEpoch = claudeObservationEpoch();
   const snapshot = remoteHc ? await sessionSnapshot() : await readOmoSnapshot(sessionSnapshot, hub.omo, current);
   if (hub.stopped || !current()) return snapshot;
   if (!remoteHc) {
-    if (titleRead > hub.titleApplied) forgetAbsentClaudePanes(snapshot.panes);
+    if (titleRead > hub.titleApplied) forgetAbsentClaudePanes(snapshot.panes, claudeEpoch);
     if (snapshot.panes.some(pane => pane.agent === "claude")) {
       snapshot.panes = await Promise.all(snapshot.panes.map(selectedClaudePane));
       if (hub.stopped || !current()) return snapshot;
@@ -150,9 +151,13 @@ export async function readRawSnapshot(hub: RawSnapshotHub, current = hub.lifetim
     void hub.opencodeAgents.refresh(named.panes, read);
     void hub.taskAgents.refresh(named.panes).catch(() => undefined);
   }
+  if (!remoteHc && !hub.stopped) {
+    const claudePanes = named.panes.filter((pane) => pane.agent === "claude" && agentNow.get(pane.pane_id) === "claude");
+    if (claudePanes.length > 0) await Promise.all(claudePanes.map((pane) => hub.claudeAgents.pollAsync(pane.pane_id)));
+    if (hub.stopped || !current()) return named;
+  }
   for (const pane of named.panes) {
     pane.agent_status = launchedAgents.settle(pane.pane_id, pane.agent_status);
-    if (!remoteHc && !hub.stopped && pane.agent === "claude" && agentNow.get(pane.pane_id) === "claude") hub.claudeAgents.poll(pane.pane_id);
     if (!remoteHc && agentRead.get(pane.pane_id) === read && pane.agent_status === "working" && restingClaude(pane.pane_id, pane.agent, "working") !== "working") restedOnTranscript.add(pane.pane_id);
   }
   options.openCodeState?.reconcile(named.panes, promptCheckpoint);

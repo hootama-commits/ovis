@@ -332,9 +332,23 @@ export function isTableSeparator(line: string): boolean {
   return columns.length >= 2 && columns.every((column) => /^:?-+:?$/.test(column.trim()));
 }
 
+function isEscaped(value: string, index: number, floor = 0): boolean {
+  let slash = index;
+  while (slash > floor && value[slash - 1] === "\\") slash -= 1;
+  return (index - slash) % 2 === 1;
+}
+
 function cells(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-  return trimmed.split("|").map((cell) => cell.trim());
+  const row = line.trim().replace(/^\|/, "");
+  const result: string[] = [];
+  let start = 0;
+  for (let pipe = row.indexOf("|"); pipe >= 0; pipe = row.indexOf("|", pipe + 1)) {
+    if (isEscaped(row, pipe, start)) continue;
+    result.push(row.slice(start, pipe));
+    start = pipe + 1;
+  }
+  if (start < row.length || result.length === 0) result.push(row.slice(start));
+  return result.map((cell) => cell.trim().replace(/\\\|/g, "|"));
 }
 function lineAt(lines: string[], index: number): string {
   return lines[index] ?? "";
@@ -342,6 +356,76 @@ function lineAt(lines: string[], index: number): string {
 function startsTable(lines: string[], index: number): boolean {
   return lineAt(lines, index).includes("|") && isTableSeparator(lineAt(lines, index + 1));
 }
+/** A cell's `<br>`, `<br/>` or `<br />` (any case). Adjacent spaces are trimmed in `breakLines` so long space runs stay linear. */
+const CELL_BREAK_TAG = /<br\s*\/?>/gi;
+
+/** `value` with each `<br>` (and horizontal spaces beside it) a newline, one an odd backslash run escapes (`\<br>`) left as written. */
+function breakLines(value: string): string {
+  if (!value.includes("<")) return value;
+  let out = "";
+  let cursor = 0;
+  CELL_BREAK_TAG.lastIndex = 0;
+  for (let match = CELL_BREAK_TAG.exec(value); match !== null; match = CELL_BREAK_TAG.exec(value)) {
+    const tagStart = match.index;
+    if (isEscaped(value, tagStart, cursor)) continue;
+    let cutStart = tagStart;
+    while (cutStart > cursor && (value[cutStart - 1] === " " || value[cutStart - 1] === "\t")) cutStart -= 1;
+    let cutEnd = tagStart + match[0].length;
+    while (cutEnd < value.length && (value[cutEnd] === " " || value[cutEnd] === "\t")) cutEnd += 1;
+    out += `${value.slice(cursor, cutStart)}\n`;
+    cursor = cutEnd;
+    CELL_BREAK_TAG.lastIndex = cutEnd;
+  }
+  return cursor === 0 ? value : out + value.slice(cursor);
+}
+
+/** Normalize `<br>` in an image's alt text (used when copying a table) while leaving code spans, math and escaped tags as written, including inside formatted alt text. */
+function breakImageAlt(alt: string, depth = 0): string {
+  if (!alt.includes("<")) return alt;
+  if (depth > MAX_INLINE_DEPTH) return breakLines(alt);
+  let out = "";
+  let offset = 0;
+  for (const match of inlineMarks(alt)) {
+    const token = match[0];
+    const index = match.index ?? 0;
+    if (index > offset) out += breakLines(alt.slice(offset, index));
+    if (token.startsWith("`") || token.startsWith("$") || token.startsWith("\\(")
+      || token.startsWith(":codex-file-citation{") || token.startsWith("file:///")
+      || token.startsWith("<") || /^(?:https?:|www\.)/i.test(token)) {
+      out += token;
+    } else if (token.startsWith("[")) {
+      const close = token.indexOf("]");
+      out += close > 0 ? `[${breakImageAlt(token.slice(1, close), depth + 1)}${token.slice(close)}` : breakLines(token);
+    } else if (token.startsWith("**") || token.startsWith("__") || token.startsWith("~~")) {
+      out += `${token.slice(0, 2)}${breakImageAlt(token.slice(2, -2), depth + 1)}${token.slice(-2)}`;
+    } else {
+      out += `${token[0]}${breakImageAlt(token.slice(1, -1), depth + 1)}${token.at(-1)}`;
+    }
+    offset = index + token.length;
+  }
+  return offset === 0 ? breakLines(alt) : out + breakLines(alt.slice(offset));
+}
+
+/**
+ * A table cell's `<br>` as the line break it is on GitHub: a row cannot hold a newline, so agents write one to stack
+ * values in a cell. Applied to the parsed cell, in its text only (bold, emphasis, strikethrough, a link's or a file's
+ * label), so the cell's own Markdown still reads; a code span and math keep it as written. The parse itself is left as
+ * it was: readers that match an answer against a screen (codex-screen-match.ts) see the cell as the agent wrote it.
+ */
+export function tableCellBreaks(nodes: readonly InlineNode[]): InlineNode[] {
+  return nodes.map((node): InlineNode => {
+    switch (node.type) {
+      case "text": {
+        const value = breakLines(node.value);
+        return value === node.value ? node : { ...node, value };
+      }
+      case "strong": case "em": case "del": case "link": case "file": return { ...node, children: tableCellBreaks(node.children) };
+      case "image": return { ...node, alt: breakImageAlt(node.alt), fallback: tableCellBreaks(node.fallback) };
+      case "code": case "math": return node;
+    }
+  });
+}
+
 function parseTable(lines: string[], start: number, within = 0): { block: MarkdownBlock; next: number } {
   const header = cells(lineAt(lines, start)).map((cell) => parseInline(cell));
   let index = start + 2;
@@ -354,8 +438,18 @@ function parseTable(lines: string[], start: number, within = 0): { block: Markdo
   return { block: { type: "table", header, rows }, next: index };
 }
 
+const ATX_HEADING = /^ {0,3}(#{1,6})(?=[ \t]|$)/;
 const FENCE_CLOSE = /^\s{0,3}(`{3,})\s*$/;
 const ITEM_FENCE_CLOSE = /^\s*(`{3,})\s*$/;
+
+function parseHeading(line: string): Extract<MarkdownBlock, { type: "heading" }> | null {
+  const heading = ATX_HEADING.exec(line);
+  if (heading === null) return null;
+  let end = line.length;
+  while (line[end - 1] === " " || line[end - 1] === "\t") end -= 1;
+  const text = line.slice(heading[0].length, end).replace(/[ \t]#+$/, "").trim();
+  return { type: "heading", level: heading[1]!.length as 1 | 2 | 3 | 4 | 5 | 6, content: parseInline(text) };
+}
 
 function closesFence(line: string, length: number, indented: boolean): boolean {
   const close = (indented ? ITEM_FENCE_CLOSE : FENCE_CLOSE).exec(line);
@@ -364,7 +458,7 @@ function closesFence(line: string, length: number, indented: boolean): boolean {
 
 function startsBlock(lines: string[], index: number, html = false, visualizations = false): boolean {
   const line = lines[index] ?? "";
-  return (visualizations && visualizationReference(line) !== null) || (html && startsHtml(line)) || /^\s*(?:\\\[|\$\$)/.test(line) || /^\s{0,3}```/.test(line) || /^#{1,6}\s+/.test(line) || /^\s*>/.test(line) || /^(?:\s*[-*_]){3,}\s*$/.test(line) || listLine.test(line)
+  return (visualizations && visualizationReference(line) !== null) || (html && startsHtml(line)) || /^\s*(?:\\\[|\$\$)/.test(line) || /^\s{0,3}```/.test(line) || ATX_HEADING.test(line) || /^\s*>/.test(line) || /^(?:\s*[-*_]){3,}\s*$/.test(line) || listLine.test(line)
     || startsTable(lines, index);
 }
 
@@ -375,7 +469,7 @@ function listItem(text: string): ListItem {
   return { content: parseInline(task[2] ?? ""), checked: task[1] !== " " };
 }
 
-function parseList(lines: string[], start: number, visualizations = false): { block: ListBlock; next: number } {
+function parseList(lines: string[], start: number, visualizations = false, depth = 0, html = false): { block: ListBlock; next: number } {
   const first = listLine.exec(lineAt(lines, start));
   if (first === null) return { block: { type: "list", ordered: false, items: [] }, next: start + 1 };
   const baseIndent = (first[1] ?? "").length;
@@ -383,6 +477,7 @@ function parseList(lines: string[], start: number, visualizations = false): { bl
   const number = ordered ? Number.parseInt(first[2] ?? "1", 10) : 1;
   const block: ListBlock = { type: "list", ordered, ...(ordered && number !== 1 ? { start: number } : {}), items: [] };
   const numbers: number[] = [];
+  let contentIndent = 0;
   let index = start;
   while (index < lines.length) {
     if (block.items.length > 0 && !listLine.test(lineAt(lines, index))) {
@@ -426,11 +521,31 @@ function parseList(lines: string[], start: number, visualizations = false): { bl
       }
       if (ahead < lines.length && sibling === null && indent >= baseIndent + 2 && !/^\s*```/.test(line)) {
         const item = block.items.at(-1)!;
+        if (indent < contentIndent && ATX_HEADING.test(line)) break;
+        const heading = indent >= contentIndent ? parseHeading(line.slice(contentIndent)) : null;
+        if (heading !== null) {
+          (item.blocks ??= []).push(heading);
+          index = ahead + 1;
+          continue;
+        }
         const last = item.blocks?.at(-1);
         if (last === undefined) {
           // added to, not copied: an item of thousands of lines copies itself at every one
           item.content.push({ type: "text", value: " " });
           for (const node of parseInline(line.trim())) item.content.push(node);
+        } else if (/^\s*>/.test(line) && last.type !== "table" && indent >= contentIndent) {
+          const quoted: string[] = [];
+          let at = ahead;
+          while (at < lines.length && (/^\s*/.exec(lineAt(lines, at))?.[0].length ?? 0) >= contentIndent && /^\s*>/.test(lineAt(lines, at))) {
+            quoted.push(lineAt(lines, at++).replace(/^\s*>\s?/, ""));
+          }
+          item.blocks!.push({
+            type: "blockquote",
+            blocks: depth < MAX_QUOTE_DEPTH ? parseMarkdown(quoted.join("\n"), depth + 1, html, visualizations)
+              : [{ type: "paragraph", lines: quoted.map((quotedLine) => parseInline(quotedLine)) }],
+          });
+          index = at;
+          continue;
         } else {
           if (startsBlock(lines, ahead, false, visualizations)) break;
           if (last.type === "paragraph" && ahead === index) last.lines.push(parseInline(line.trim()));
@@ -446,13 +561,15 @@ function parseList(lines: string[], start: number, visualizations = false): { bl
     if ((match[1] ?? "").length >= baseIndent + 2) {
       const parent = block.items.at(-1);
       if (parent === undefined) break;
-      const nested = parseList(lines, index, visualizations);
+      const nested = parseList(lines, index, visualizations, depth, html);
       (parent.blocks ??= []).push(nested.block);
       index = nested.next;
       continue;
     }
     if ((match[1] ?? "").length !== baseIndent || /\d/.test(match[2] ?? "") !== ordered) break;
-    block.items.push(listItem(match[3] ?? ""));
+    const content = match[3] ?? "";
+    contentIndent = match[0].length - content.length;
+    block.items.push(listItem(content));
     if (ordered) numbers.push(Number.parseInt(match[2] ?? "1", 10));
     index += 1;
   }
@@ -766,9 +883,9 @@ export function parseMarkdown(source: string, depth = 0, html = false, visualiza
       continue;
     }
 
-    const heading = /^(#{1,6})\s+(.+)$/s.exec(line);
+    const heading = parseHeading(line);
     if (heading !== null) {
-      blocks.push({ type: "heading", level: (heading[1] ?? "#").length as 1 | 2 | 3 | 4 | 5 | 6, content: parseInline(heading[2] ?? "") });
+      blocks.push(heading);
       index += 1;
       continue;
     }
@@ -789,7 +906,7 @@ export function parseMarkdown(source: string, depth = 0, html = false, visualiza
     }
 
     if (listLine.test(line)) {
-      const parsed = parseList(lines, index, visualizations);
+      const parsed = parseList(lines, index, visualizations, depth, html);
       blocks.push(parsed.block);
       index = parsed.next;
       continue;

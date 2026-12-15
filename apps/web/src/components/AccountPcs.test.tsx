@@ -131,7 +131,7 @@ describe("AccountSignIn", () => {
 describe("CheckPcsButton", () => {
   it("uses the ghost button primitive and marks aria-busy while checking", () => {
     const idle = render(createElement(CheckPcsButton, { status: new Map(), onCheck: () => {} }));
-    expect(idle).toContain('class="btn btn-ghost relay-shell-check-btn"');
+    expect(idle).toMatch(/class="[^"]*\bbtn\b[^"]*\bbtn-ghost\b[^"]*\brelay-shell-check-btn\b[^"]*"/);
     expect(idle).not.toContain("aria-busy");
 
     const checkingStatus = new Map<string, PcStatus>([["a".repeat(32), { kind: "checking" }]]);
@@ -167,9 +167,9 @@ describe("AccountPcList", () => {
       }),
     );
     expect(html).not.toContain("account-pc-dot");
-    expect(html).toContain('class="status-dot" data-state="ready" data-size="inline"');
-    expect(html).toContain('class="status-dot" data-state="needs-you" data-size="inline"');
-    expect(html).toContain('class="status-dot" data-state="offline" data-size="inline"');
+    expect(html).toMatch(/<svg class="status-dot(?:\s[^"]*)?" data-state="ready" data-size="inline"/);
+    expect(html).toMatch(/<svg class="status-dot(?:\s[^"]*)?" data-state="needs-you" data-size="inline"/);
+    expect(html).toMatch(/<svg class="status-dot(?:\s[^"]*)?" data-state="offline" data-size="inline"/);
   });
 });
 

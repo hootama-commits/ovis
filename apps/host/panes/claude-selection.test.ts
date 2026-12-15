@@ -10,7 +10,7 @@ import { claudeQueue } from "../core/claude-queue.fake.ts";
 import { parseInteractivePrompt, readPrompt, withHeldPermission } from "./prompt-read.ts";
 import { answerPrompt } from "./prompt-answer.ts";
 import { claudeTranscriptPath } from "../agents/claude/transcript-claude.ts";
-import { claudeGeneration, foregroundChoice, forgetAbsentClaudePanes, selectedClaudePane } from "../agents/claude/claude-selection.ts";
+import { claudeGeneration, claudeObservationEpoch, foregroundChoice, forgetAbsentClaudePanes, selectedClaudePane } from "../agents/claude/claude-selection.ts";
 
 const pane = "claude-selection";
 const original = crypto.randomUUID();
@@ -276,6 +276,35 @@ describe.skipIf(process.platform !== "linux")("foreground Claude selection", () 
     expect(response.status).toBe(change === "unchanged" ? 200 : 409);
   });
 
+  it.each(["unchanged", "new draft", "last read"])("confirms the held Claude 2.1.340 write-in before answering (%s)", async change => {
+    const panel = (name: string) => Bun.stripANSI(readFileSync(new URL(`../fixtures/claude-ask-2.1.340-one-${name}-120.ansi`, import.meta.url), "utf8"));
+    const { approvals, held, send } = launch();
+    const writes = await screenPermission(pane, { initial: panel("custom") });
+    const prompt = (await readPrompt(pane)).prompt;
+    if (prompt?.kind !== "question") throw new Error("Expected the Claude question");
+    const reply = send({
+      session_id: original, hook_event_name: "PermissionRequest", tool_name: "AskUserQuestion",
+      tool_input: { questions: [{ question: prompt.question, options: prompt.options.map(({ label }) => ({ label })) }] },
+    });
+    await held;
+    const card = withHeldPermission(pane, prompt, approvals);
+    if (!card?.id.includes(".")) throw new Error("Expected a hook-bound question");
+    const frame = await herdr.paneRead({ paneId: pane, source: "detection" });
+    const answer = approvals.answerQuestion.bind(approvals);
+    spyOn(approvals, "answerQuestion").mockImplementation((...args) => {
+      const read = spyOn(herdr, "paneRead");
+      if (change !== "unchanged") read.mockResolvedValue({ ...frame, text: panel("typed") });
+      if (change === "last read") read.mockResolvedValueOnce(frame);
+      return answer(...args);
+    });
+    const response = await answerPrompt({ signal: new AbortController().signal },
+      { pane_id: pane, prompt_id: card.id, option_index: 1 }, { approvals });
+    expect(response.status).toBe(change === "unchanged" ? 200 : 409);
+    expect(writes).toEqual([]);
+    if (change === "unchanged") expect(await reply).toContain("Skip them");
+    else expect(await reply).toBe("{}");
+  });
+
   it.each([false, true])("rechecks the screen before replying to the held request (changed: %s)", async changed => {
     const { approvals, held, ask } = launch();
     const reply = ask(original);
@@ -477,5 +506,60 @@ describe.skipIf(process.platform !== "linux")("foreground Claude selection", () 
     expect(JSON.parse(await answer ?? "null")).toEqual(switched ? {} : {
       hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } },
     });
+  });
+
+  it("does not let a snapshot begun before a new Claude read cancel that read, while still rejecting reads begun before the snapshot", async () => {
+    const raw = await herdr.agentGet(pane);
+    const staleSweep = claudeObservationEpoch();
+    const read = await pauseRead(pane);
+    const inflight = selectedClaudePane(raw);
+    await read.started;
+    // A snapshot captured before this pane became Claude arrives mid-read: it must not evict the newer observation.
+    forgetAbsentClaudePanes([], staleSweep);
+    read.release();
+    const selected = await inflight;
+    expect(selected.agent_session?.value).toBe(original);
+    const firstSelection = selected.agent_session?.selection;
+    expect(firstSelection).toBeDefined();
+
+    // A stale sweep from before the confirmed read also must not clear the confirmed generation.
+    forgetAbsentClaudePanes([], staleSweep);
+    expect(claudeGeneration(pane, original)).toBe(firstSelection);
+
+    // A read started before a newer sweep IS rejected when the pane disappears, while a read started after the sweep succeeds with a fresh generation.
+    const olderRead = await pauseRead(pane);
+    const older = selectedClaudePane(raw);
+    await olderRead.started;
+    const afterAbsent = claudeObservationEpoch();
+    const newerRead = await pauseRead(pane);
+    const newer = selectedClaudePane(raw);
+    await newerRead.started;
+    forgetAbsentClaudePanes([], afterAbsent);
+    expect(claudeGeneration(pane, original)).toBeUndefined();
+    olderRead.release();
+    await expect(older).rejects.toMatchObject({ code: "cancelled" });
+    newerRead.release();
+    const fresh = await newer;
+    expect(fresh.agent_session?.value).toBe(original);
+    expect(fresh.agent_session?.selection).toBeDefined();
+    expect(fresh.agent_session?.selection).not.toBe(firstSelection);
+
+    // Even if a pre-cutoff read completes before the sweep clears its choice, a read started after the cutoff still succeeds.
+    forgetAbsentClaudePanes([]);
+    const preRead = await pauseRead(pane);
+    const pre = selectedClaudePane(raw);
+    await preRead.started;
+    const cutoff = claudeObservationEpoch();
+    const postRead = await pauseRead(pane);
+    const post = selectedClaudePane(raw);
+    await postRead.started;
+    preRead.release();
+    expect((await pre).agent_session?.value).toBe(original);
+    forgetAbsentClaudePanes([], cutoff);
+    expect(claudeGeneration(pane, original)).toBeUndefined();
+    postRead.release();
+    const afterSweep = await post;
+    expect(afterSweep.agent_session?.value).toBe(original);
+    expect(afterSweep.agent_session?.selection).toBeDefined();
   });
 });

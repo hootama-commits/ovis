@@ -86,6 +86,45 @@ const AGY_RULE = /^\s*─{10,}\s*$/u;
 const AGY_PROMPT = /^\s*>(?:\s|$)/u;
 const AGY_CELL = /^\s*[✦●•■](?:\s|$)/u;
 
+/** Agy's row for a turn the person stopped, whitespace aside: a narrow pane wraps it over rows, at a space or not. */
+const AGY_STOP_ROW = "⎿Interrupted·WhatshouldAntigravityCLIdoinstead?";
+
+/**
+ * Whether Agy shows a turn the person stopped, at rest. From the bottom: the composer's status row at rest
+ * (`? for shortcuts`), its box (a rule, the prompt `>` and anything typed in it, a rule), and right above the box
+ * Agy's own stop row, `⎿  Interrupted · What should Antigravity CLI do instead?`, whole, or wrapped over the rows a
+ * narrow pane gives it. Stopped before any reply, or after a tool ran, Agy (1.5.24 to 1.5.30) writes no stop to its
+ * ledger or its database, so the screen alone tells the turn is over. Another row (a tool's `⎿  Interrupted system
+ * call`), a prompt sent after the stop (it draws below the row), or a screen whose bottom is no composer, is none.
+ * A custom `statusLine` stacked under Agy's own status row (`stack_with_default: true`) is one row that `customStatusRow`
+ * (dialogs/agy.ts isCustomAgyStatusRow) tells, passed over. One drawn in place of Agy's row tells no rest: none.
+ */
+export function agyInterruptedAtRest(screen: string, customStatusRow: (row: string) => boolean = () => false): boolean {
+  const lines = screen.split("\n");
+  let at = lines.length - 1;
+  const blanks = () => { while (at >= 0 && lines[at]!.trim() === "") at--; };
+  blanks();
+  // Agy's own row is never passed over as a custom one: under a resting row, a running one (`esc to cancel`) is newer
+  if (at >= 0 && !/^\s*(?:\? for shortcuts|esc to cancel)(?:\s|$)/u.test(lines[at]!) && customStatusRow(lines[at]!)) { at--; blanks(); }
+  if (at < 0 || !/^\s*\? for shortcuts(?:\s|$)/u.test(lines[at]!)) return false;
+  at--;
+  blanks();
+  if (at < 0 || !AGY_RULE.test(lines[at]!)) return false;
+  at--;
+  let prompt: string | null = null;
+  for (; at >= 0 && !AGY_RULE.test(lines[at]!); at--) if (lines[at]!.trim() !== "") prompt = lines[at]!;
+  if (at < 0 || prompt === null || !AGY_PROMPT.test(prompt)) return false;
+  at--;
+  blanks();
+  // its rows from the last up: the first of them is the one the `⎿` begins
+  const row: string[] = [];
+  for (; at >= 0 && lines[at]!.trim() !== "" && row.length < 4; at--) {
+    row.unshift(lines[at]!.trim());
+    if (row[0]!.startsWith("⎿")) break;
+  }
+  return row[0]?.startsWith("⎿") === true && row.join("").replace(/\s+/gu, "") === AGY_STOP_ROW;
+}
+
 /**
  * Whether an Agy screen is its start screen with nothing said in it yet: under the last session
  * header, its banner and optional startup warning, then the composer (`>` between two full-width
@@ -162,12 +201,18 @@ function gjcScreen(lines: string[]): Screen {
 const AGY_EFFORT = new RegExp(`^(?:${EFFORT}|extra-low)$`, "u");
 /** While background tasks run, Agy (1.5.24) ends the status row with `· N task(s) · /tasks` */
 export const AGY_TASKS_SUFFIX = / · \d+ tasks?\(s\) · \/tasks\s*$/u;
+/** Opt-in `usageIndicators` (`quota`, `reset`) append ` ▇ 82%`, ` ▇ 82%(3h)`, or ` resets 3h` to the status row */
+export const AGY_USAGE_SUFFIX = /(?: ·)?(?: [▁▂▃▄▅▆▇█] \d{1,3}%(?:\([^)\s]+\))?| resets [^\s·]+)\s*$/u;
+
+export function stripAgyFooterSuffixes(row: string): string {
+  return row.replace(AGY_TASKS_SUFFIX, "").replace(AGY_USAGE_SUFFIX, "").replace(AGY_TASKS_SUFFIX, "");
+}
 
 function agyScreen(lines: string[]): Screen {
   let end = lines.length - 1;
   while (end >= 0 && lines[end]!.trim() === "") end--;
   if (end < 0) return NOTHING;
-  const row = lines[end]!.replace(AGY_TASKS_SUFFIX, "");
+  const row = stripAgyFooterSuffixes(lines[end]!);
   const hinted = /^\s*(?:\? for shortcuts|esc to cancel)\s{2,}(\S(?:.*\S)?)\s*$/u.exec(row);
   const aligned = hinted ?? /^\s{2,}(\S(?:.*\S)?)\s*$/u.exec(row);
   if (!aligned) return NOTHING;

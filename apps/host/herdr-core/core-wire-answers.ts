@@ -10,13 +10,13 @@ import { foreignLayout, OVIS_LAYOUT_DOC, type PaneDirection } from "../../../pac
 import { AGENT_LABELS, isCmdProcess, isHermesInstalledLauncher, SHELL_AGENT_KINDS } from "../../../packages/hc/agent-identity.ts";
 import { AGENT_INPUT_DRAFT_MESSAGE } from "../../../packages/protocol/submit-outcome.ts";
 import { isRecord } from "../../../packages/hc/record.ts";
-import { agentInfoOf, agyPlanReview, coreHost, type FirstTurn, type SessionOf, type HcTerminal, hcKeyName, HERDR_PROTOCOL, keyBytes, LAYOUT_DOC, OTHER_WORKSPACE_ID, processInfoOf, runsCommandString, SPACE_LABEL, TAB_LABEL, WORKSPACE_NAME_LABEL } from "../../../packages/hc/snapshot.ts";
+import { agentInfoOf, agyPlanReview, coreHost, type FirstTurn, type SessionOf, type HcTerminal, hcKeyName, HERDR_PROTOCOL, keyBytes, LAYOUT_DOC, onOtherMachine, OTHER_WORKSPACE_ID, processInfoOf, runsCommandString, SPACE_LABEL, TAB_LABEL, WORKSPACE_NAME_LABEL } from "../../../packages/hc/snapshot.ts";
 import { restoreScreenSupported } from "./restore-screen.ts";
 import { AdapterError } from "../../../packages/hc/errors.ts";
 import { decided, type HandOff, handOverAs, handOverHeld, HerdrError, UNNAMED } from "../herdr/channel.ts";
 import { layoutCalls, LayoutStore, moveBesideEdit, newLayoutId, ownsLayout, ratioEdit, readCore, RESIZE_STEP, resizeEdit, swapEdit, zoomEdit } from "../../../packages/hc/layout-ops.ts";
 import { checkoutHolding, defaultCheckoutPath, factsOf, git, gitDirIdentity, labeledWorktree, realPath, type Checkout, type Repository, repositoryOf, type RepositoryReads, WORKTREE_LABEL, WorktreeError, worktreeFolder, worktreeLabel } from "../../../packages/hc/worktrees.ts";
-import type { PaneInfo, SessionSnapshot, WorkspaceWorktreeInfo } from "../../../packages/protocol/runtime-api.ts";
+import type { PaneInfo, PaneProcessInfo, SessionSnapshot, WorkspaceWorktreeInfo } from "../../../packages/protocol/runtime-api.ts";
 import type { WorktreeInfo } from "../../../packages/hc/worktree-info.ts";
 import type { HerdrWorkspaceWorktree } from "../../../packages/protocol/protocol.ts";
 import { lostAtHc, AGENT_COMMANDS, AGENT_START_MS, alternateScreenAt, CHECKOUT_FACTS_MS, CHECKOUT_FACTS_WAIT_MS, CONSOLE_HOSTS, cwdOf, DRAFT_HOLD_MS, envOf, herdrCode, moveLabel, namesAgent, PAINT_CLEAR, PAINT_MS, PAINT_START, paintedScreen, paneIdOf, type PanePlaces, REMOTE_CHECKOUT_FACTS_MS, shellName, startLine, startShellOf, windowsProgram } from "./core-wire-parts.ts";
@@ -24,6 +24,14 @@ import type { AdapterOptions } from "./core-wire.ts";
 
 interface Request { method: string; params: Record<string, unknown>; handOff?: HandOff | undefined; beforeWrite?: (() => void) | undefined }
 type Reply = { result: unknown } | { error: { code: string; message: string } };
+
+// Codex 0.177.4's commands other than the chat TUI, resume and fork.
+const NON_INTERACTIVE_CODEX = new Set(["agents", "exec", "e", "review", "login", "logout", "mcp", "plugin", "app-server", "remote-control",
+  "completion", "update", "doctor", "sandbox", "debug", "queue", "archive", "delete", "migrate-rollouts", "migrate-nfs-db", "unarchive",
+  "exec-server", "features", "help", "-h", "--help", "-V", "--version", "mcp-server", "apply", "a", "cloud", "proto", "responses-api-proxy", "stdio-to-uds", "generate-ts"]);
+
+const CODEX_VALUE_FLAGS = new Set(["-c", "--config", "--enable", "--disable", "--env", "-i", "--image", "-m", "--model",
+  "--local-provider", "-p", "--profile", "-s", "--sandbox", "-C", "--cd", "--add-dir", "-a", "--ask-for-approval", "--remote-auth-token-env"]);
 
 export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurns: (live: ReadonlySet<string>) => void, options: AdapterOptions, layoutChanged: () => void, places: PanePlaces, sessionOf?: SessionOf): (request: Request) => Promise<Reply> {
   const platform = options.platform ?? process.platform;
@@ -35,13 +43,25 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
   function withJob(t: HcTerminal): HcTerminal {
     if (!needsJob(t)) return t;
     const foreground = linuxForegroundJob(t.pid!);
-    return foreground ? { ...t, foreground } : t;
+    if (!foreground) return t;
+    // With hc run -- codex the terminal's own program leads the job. A shell with stale Codex status is not a TUI.
+    if (foreground.pid === t.pid) {
+      const [program = "", ...args] = foreground.argv;
+      if (!/^codex(?:-(?:x86_64|aarch64)-[a-z0-9_-]+)?$/.test(basename(program))) return t;
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i]!;
+        if (arg === "--") break;
+        if (CODEX_VALUE_FLAGS.has(arg)) { i++; continue; }
+        if (arg === "--remote" || arg.startsWith("--remote=") || NON_INTERACTIVE_CODEX.has(arg)) return t;
+      }
+    }
+    return { ...t, foreground };
   }
   /** Where a shell starts in place of `folder`: hc refuses a folder since removed (a deleted worktree) with `spawn_failed`, so this PC's home instead; another machine's folders are not on this disk, so they go as they are. */
   const startFolder = (folder: string | undefined): string | undefined => options.otherMachine ? folder : (folder && existsSync(folder) ? folder : homedir());
 
-  const terminal = async (address: string, missing = "pane_not_found"): Promise<HcTerminal> => {
-    const found = await hc.call("terminal.get", { terminal: address }).catch((error: unknown) => {
+  const terminal = async (address: string, missing = "pane_not_found", cancel?: AbortSignal) => {
+    const found = await hc.call("terminal.get", { terminal: address }, undefined, cancel).catch((error: unknown) => {
       throw error instanceof HcError ? new AdapterError(herdrCode(error, missing), error.message) : error;
     });
     if (found.state !== "live") throw new AdapterError(missing, `terminal ${address} has finished`);
@@ -110,7 +130,7 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
    * herdr's snapshot of the core, whether Ovis keeps its layout (ownsLayout), from one read of the
    * app's document, and the git folder identity behind each workspace's facts that git gave.
    */
-  type ReadResult = { shown: SessionSnapshot; own: boolean; gitIds: Map<string, string | null>; started: Map<string, string> };
+  type ReadResult = { shown: SessionSnapshot; own: boolean; gitIds: Map<string, string | null>; started: Map<string, string>; processInfos?: Record<string, PaneProcessInfo> };
   const readOnce = async (): Promise<ReadResult> => {
     const began = Date.now();
     const stamp = places.begin();
@@ -121,6 +141,11 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
         return options.codexSession && terminals.some(needsJob) ? terminals.map(withJob) : terminals;
       },
     });
+    const processInfos: Record<string, PaneProcessInfo> | undefined = options.otherMachine ? undefined : Object.fromEntries(
+      listed
+        .filter((entry) => entry.state === "live" && !onOtherMachine(entry.address) && !needsJob(entry) && !runsCommandString(entry.foreground))
+        .map((entry) => [entry.address, processInfoOf(entry, null)] as const),
+    );
     const gitIds = new Map<string, string | null>();
     const started = new Map(listed.map((terminal) => [terminal.address, terminal.cwd]));
     const homes = new Map<string, string>();
@@ -162,7 +187,7 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       workspace.worktree = drawn;
     }));
     places.keep(stamp, shown.panes);
-    return { shown, own, gitIds, started };
+    return { shown, own, gitIds, started, ...(processInfos ? { processInfos } : {}) };
   };
   /**
    * Calls at once share a read of the core, but never one begun before they asked: a snapshot asked for after
@@ -354,6 +379,29 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       .map((entry) => entry.argv.slice(0, 2).flatMap((word) => word.toLowerCase().split(/[\\/]/)));
   };
 
+  /** A remote Linux hc can omit the foreground for Codex 0.176+. Read only the native process's argv[0]:
+   * Linux also gives a shell script named codex the command name "codex". */
+  const remoteCodexJob = async (shell: number, run: (argv: string[]) => Promise<string | null>) => {
+    if (!Number.isSafeInteger(shell) || shell <= 1) return null;
+    const listing = await run(["/usr/bin/ps", "--sid", String(shell), "-o", "pid=,ppid=,pgid=,sid=,tpgid=,tty=,comm="]);
+    if (!listing) return null;
+    const rows = listing.trim().split("\n").map((line) => {
+      const [pid, parent, group, session, front, tty, ...command] = line.trim().split(/\s+/);
+      return { pid: Number(pid), parent: Number(parent), group: Number(group), session: Number(session), front: Number(front), tty, name: command.join(" ") };
+    });
+    const owner = rows.find((row) => row.pid === shell && row.session === shell);
+    if (!owner?.tty || owner.tty === "?" || !Number.isSafeInteger(owner.front) || owner.front <= 1 || owner.front === shell) return null;
+    const job = rows.filter((row) => row.session === shell && row.tty === owner.tty && row.group === owner.front && row.front === owner.front);
+    const leader = job.find((row) => row.pid === owner.front);
+    if (!leader) return null;
+    const codex = (name: string) => /^codex(?:-(?:x86_64|aarch64)-[a-z0-9_-]+)?$/u.test(name);
+    const native = job.find((row) => codex(row.name) && (row === leader || (leader.name === "node" && row.parent === leader.pid)));
+    if (!native || !Number.isSafeInteger(native.pid) || native.pid <= 1) return null;
+    const first = await run(["/usr/bin/head", "-z", "-n", "1", `/proc/${native.pid}/cmdline`]);
+    if (!first || first.indexOf("\0") !== first.length - 1 || !codex(basename(first.slice(0, -1)))) return null;
+    return leader;
+  };
+
   /** The repository a workspace works in: the checkout its facts name, or its first pane's folder. */
   const inRepository = async (workspaceId: string): Promise<{ shown: SessionSnapshot; repository: Repository }> => {
     // a checkout opens as a workspace Ovis places: refused where the Herdr app arranges the core, as ping says
@@ -444,7 +492,8 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       return { version: hello.version, protocol: HERDR_PROTOCOL, capabilities: { direct_terminal_attach: true, runtime: "herdr-core", layout: { rename: own, split: arrange, move: own, arrange, worktrees: own && !options.otherMachine }, ...(restoreScreen ? { restore_screen: true } : {}) } };
     },
     async "session.snapshot"() {
-      return { snapshot: await snapshot() };
+      const { shown, processInfos } = await read();
+      return processInfos ? { snapshot: shown, process_infos: processInfos } : { snapshot: shown };
     },
     async "pane.get"(params) {
       return { pane: await paneOf(paneIdOf(params)) };
@@ -457,7 +506,7 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
     async "pane.process_info"(params) {
       const paneId = paneIdOf(params);
       // another machine's pids name nothing here: a reader must not take one of this PC's processes for it, nor fetch terminal.get over SSH only to discard it
-      if (options.otherMachine) return { type: "pane_process_info", process_info: { pane_id: paneId, shell_pid: null, foreground_process_group_id: null, foreground_processes: [] } };
+      if (options.otherMachine) return { type: "pane_process_info", process_info: { pane_id: paneId, other_machine: true, shell_pid: null, foreground_process_group_id: null, foreground_processes: [] } };
       const found = withJob(await terminal(paneId));
       // a template's program runs below the shell hc names in front: read the rest of that job (#4052)
       const job = runsCommandString(found.foreground) ? await jobProcessesBelow(found.foreground.pid) : null;
@@ -554,10 +603,40 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       // command-not-found handler runs in front too, and then the shell is back
       const deadline = Date.now() + AGENT_START_MS;
       const runName = basename(run);
+      const remoteCodex = options.otherMachine && kind === "codex";
+      const failed = () => new AdapterError("agent_start_failed", `${kind} did not come up in pane ${paneId}`);
+      // A shorter hc transport timeout can drop every attach. Cancel just this read and do not wait for the cancellation reply.
+      const beforeDeadline = async <T>(read: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw failed();
+        const cancel = new AbortController();
+        const late = Promise.withResolvers<never>();
+        const timer = setTimeout(() => { late.reject(failed()); cancel.abort(); }, remaining);
+        try {
+          const value = await Promise.race([read(cancel.signal), late.promise]);
+          if (Date.now() >= deadline) throw failed();
+          return value;
+        } finally { clearTimeout(timer); }
+      };
+      const poll = () => remoteCodex ? beforeDeadline((signal) => terminal(paneId, "agent_start_failed", signal)) : terminal(paneId);
       let left = false;
       for (;;) {
         // a table that could not be read answers neither way
-        const record = withJob(await terminal(paneId));
+        const sampled = await poll();
+        const record = withJob(sampled);
+        if (remoteCodex && !record.foreground && record.pid != null && (!record.status?.app || record.status.app === "codex")) {
+          const job = await remoteCodexJob(record.pid, async (argv) => {
+            const ran = await beforeDeadline((signal) => hc.call("machine.exec", { argv, timeout: 1 }, undefined, signal).catch(() => null));
+            return ran?.code === 0 && !ran.timed_out && !ran.truncated ? Buffer.from(ran.stdout, "base64").toString("utf8") : null;
+          });
+          if (job) {
+            const now = await poll();
+            if (now.address !== sampled.address || now.pid !== sampled.pid || now.created_ms !== sampled.created_ms || now.identity !== sampled.identity
+              || (now.status?.app && now.status.app !== "codex")
+              || (now.foreground && (now.foreground.pid !== job.pid || now.foreground.name !== job.name))) throw failed();
+            return { type: "agent_started", pane_id: paneId };
+          }
+        }
         const programs = await running(record, Math.max(500, deadline - Date.now()));
         if (programs?.length) {
           const installedHermes = kind === "hermes" && platform !== "win32" && isHermesInstalledLauncher(record.foreground?.argv ?? []);
@@ -573,8 +652,9 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
           left ||= platform === "win32" || [front?.name ?? "", ...(front?.argv ?? [])].some((word) => word === run
             || word.split(/[\\/\s:]/).some((part) => part === runName || part.toLowerCase() === command || part.toLowerCase().startsWith(`${command}.`)));
         } else if (programs && left) throw new AdapterError("agent_start_failed", `${kind} did not start in pane ${paneId}`);
-        if (Date.now() > deadline) throw new AdapterError("agent_start_failed", `${kind} did not come up in pane ${paneId}`);
-        await Bun.sleep(100);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw failed();
+        await Bun.sleep(Math.min(100, remaining));
       }
     },
     async "pane.send_text"(params, hand, beforeWrite) {

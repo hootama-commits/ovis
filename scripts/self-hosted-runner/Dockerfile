@@ -57,6 +57,20 @@ RUN curl -fsSL -o /tmp/herdr \
  && install -m 0755 /tmp/herdr /usr/local/bin/herdr \
  && rm /tmp/herdr
 
+# Pre-baked checksum-pinned herdr-core archives for ci.yml's herdr-core-live job so self-hosted runs
+# skip actions/cache network restores (ci.yml still verifies sha256sum on every run).
+RUN mkdir -p /opt/hc-archives \
+ && for entry in \
+      "0.1.17:82ec44043f6894bfdb716b979b87cda43fd7fa46b0104e7b7bd93e64d1a9b877" \
+      "0.1.18:5b2f97cb4b2a9d7a6b2cc5942628203ed9fbb7cc0c2b4b09ad8a6f5648e246b7" \
+      "0.1.23:c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d"; do \
+      v="${entry%%:*}"; sha="${entry#*:}"; \
+      curl -fsSL --retry 3 "https://releases.herdr.dev/core/${v}/herdr-core-linux-x86_64.tar.gz" -o "/opt/hc-archives/${v}.tar.gz" \
+      && echo "${sha}  /opt/hc-archives/${v}.tar.gz" | sha256sum -c - \
+      || exit 1; \
+    done \
+ && chmod -R a+rX /opt/hc-archives
+
 RUN useradd --create-home --uid 1001 --shell /bin/bash runner \
  && mkdir -p /home/runner/actions-runner \
  && curl -fsSL -o /tmp/runner.tar.gz \
@@ -105,6 +119,15 @@ RUN apt-get update \
  && chmod -R a+rX /opt/rustup /opt/cargo \
  && rustc --version && cargo --version && cargo fmt --version && cargo clippy --version \
  && rustup target list --installed | grep -qx x86_64-unknown-linux-musl
+
+# Pre-baked checksum-pinned static ffmpeg archive for scripts/ci-ffmpeg.sh so self-hosted
+# browser-other shards skip 40 MB GitHub downloads (ci-ffmpeg.sh still verifies sha256sum every run).
+RUN mkdir -p /opt/ffmpeg-static/b6.1.1 \
+ && curl -fsSL --retry 3 \
+      "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-linux-x64.gz" \
+      -o /opt/ffmpeg-static/b6.1.1/ffmpeg.gz \
+ && echo "bfe8a8fc511530457b528c48d77b5737527b504a3797a9bc4866aeca69c2dffa  /opt/ffmpeg-static/b6.1.1/ffmpeg.gz" | sha256sum -c - \
+ && chmod -R a+rX /opt/ffmpeg-static
 
 # Jobs check out under /w: check.ts puts herdr's socket under the workspace's .ci/, and a unix
 # socket path is limited to about 100 bytes (the default _work under actions-runner is too long).

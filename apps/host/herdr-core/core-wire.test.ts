@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, jest, setSystemTime, spyOn } from "bun:test";
 import { Database } from "bun:sqlite";
+import * as fs from "node:fs";
 import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,10 +23,14 @@ import { opencodeRootSessions, opencodeSessionOnScreen, opencodeSessionsTitled }
 import { sessionBinding } from "../../../packages/protocol/live-session.ts";
 import { OPENCODE_LAST_SEEN_SOURCE } from "../../../packages/protocol/opencode-session.ts";
 import { DRAFT_HOLD_MS, paintedScreen } from "./core-wire-parts.ts";
+import { handlePromptRequest } from "../panes/prompt.ts";
 import { inputLedger, ovisWriter, typingOf, inputController } from "../terminal/input-ledger.ts";
 import { typingLeases } from "../terminal/typing-lease.ts";
 import type { LeaseServerFrame } from "../../../packages/protocol/typing-lease.ts";
 import { testGitEnv } from "../../../scripts/test-git.ts";
+import { connectionData, type Client } from "../core/connections.ts";
+import { createPendingDelivery, FIRST_MESSAGE_OWNER } from "../core/pending.ts";
+import { omoPanes } from "../agents/omo/omo.ts";
 
 type Handler = (params: Record<string, unknown>) => unknown;
 
@@ -2111,6 +2116,36 @@ describe("herdr-core adapter, agents", () => {
     expect(cores[0]!.typed).toEqual([]);
   });
 
+  it.each([
+    { argv: ["codex", "explain this code"], found: true },
+    { argv: ["/usr/bin/codex", "resume", "--last"], found: true },
+    { argv: ["codex", "--", "review"], found: true },
+    { argv: ["codex", "--remote", "unix:///another/store"], found: false },
+    { argv: ["codex", "--remote=unix:///another/store"], found: false },
+    { argv: ["codex", "--", "--remote"], found: true },
+    { argv: ["codex", "-C", "review"], found: true },
+    { argv: ["codex", "--cd", "review", "exec", "task"], found: false },
+    { argv: ["codex", "--profile", "review", "resume", "--last"], found: true },
+    { argv: ["codex", "review"], found: false },
+    { argv: ["bash"], found: false },
+    { argv: ["codex", "app-server", "--listen", "unix:///tmp/test"], found: false },
+    { argv: ["codex", "-m", "gpt-5", "exec", "task"], found: false },
+  ])("checks the foreground of a terminal hc started directly with $argv", async ({ argv: command, found }) => {
+    const argv = [...command];
+    const pid = 1258422;
+    const { socket } = await posix([terminal("t1", { pid, argv, status: { app: "codex", state: "done" } })]);
+    const original = fs.readFileSync;
+    const read = spyOn(fs, "readFileSync").mockImplementation(((...args: Parameters<typeof original>) => {
+      if (args[0] === `/proc/${pid}/stat`) return `${pid} (${argv[0]}) S 1256246 ${pid} ${pid} 34840 ${pid} ${"0 ".repeat(13)}123 0`;
+      if (args[0] === `/proc/${pid}/cmdline`) return argv.join("\0") + "\0";
+      return original(...args);
+    }) as typeof original);
+    try {
+      const info = await paneProcessInfo("t1", socket);
+      expect(info?.foreground_processes?.map(row => [row.pid, row.argv])).toEqual(found ? [[pid, argv]] : []);
+    } finally { read.mockRestore(); }
+  });
+
   // hc 0.1.21 runs a template's `command:` as `sh -c "<line>"`: dash stays in front and the agent is its child (#4052)
   it.skipIf(process.platform !== "linux" && process.platform !== "darwin")("names the program a template's shell runs below it, and nothing below any other program in front", async () => {
     const line = "cat; true";
@@ -2948,6 +2983,151 @@ describe("another machine of the core, as its own PC (#2497)", () => {
     expect(cores[0]!.calls.filter((call) => call.method === "doc.get").map((call) => call.params["on"])).toEqual(["lab-id", "lab-id"]);
   });
 
+  const remoteShell = terminal("lab/t1", { pid: 41, argv: ["/bin/bash"], foreground: { pid: 41, name: "bash" } });
+  const nativeJob = "43 41 43 41 43 pts/2 codex";
+  const startBudgetMs = 10_000;
+  const listing = (rows: string) => ` 41 1 41 41 43 pts/2 bash\n ${rows}\n`;
+  const ran = (text: string) => ({ code: 0, timed_out: false, truncated: false, stdout: Buffer.from(text).toString("base64"), stderr: "" });
+
+  for (const [job, rows, app, nativePid, change] of [
+    ["native Codex", nativeJob, "codex", 43],
+    ["Codex below npm before a status report", "43 41 43 41 43 pts/2 node\n44 43 43 41 43 pts/2 codex-x86_64-un", null, 44],
+    ["another program with stale Codex status", "43 41 43 41 43 pts/2 vim", "codex", null],
+    ["Codex in the background", "43 41 43 41 43 pts/2 node\n44 43 44 41 43 pts/2 codex", "codex", null],
+    ["a different terminal", "43 41 43 41 43 pts/3 codex", "codex", null],
+    ["a different session", "43 41 43 51 43 pts/2 codex", "codex", null],
+    ["a conflicting status report", nativeJob, "claude", null],
+    ["a cut-off process listing", nativeJob, "codex", null, "truncated"],
+    ["a shell script named codex", nativeJob, null, null, "shim"],
+    ["bash back in front with stale status", nativeJob, "codex", null, "bash"],
+    ["a new terminal process", nativeJob, "codex", null, "replaced"],
+    ["a late process listing", nativeJob, "codex", null, "late"],
+  ] as const) it(`checks the remote shell when hc omits the foreground (#6566): ${job}`, async () => {
+    let probed = false;
+    let reads = 0;
+    const { socket, cores } = await setup([remoteShell], {
+      "terminal.get": () => {
+        if (!cores[0]!.typed.length) return remoteShell;
+        const hidden = { ...remoteShell, foreground: null, status: app && { app, state: "idle" } };
+        if (++reads > 1 && app === "claude") setSystemTime(new Date(Date.now() + startBudgetMs));
+        if (probed && change === "bash") return { ...remoteShell, status: hidden.status };
+        if (probed && change === "replaced") return { ...hidden, pid: 51 };
+        return hidden;
+      },
+      "machine.exec": ({ argv }) => {
+        if (Array.isArray(argv) && argv[0] === "/usr/bin/head") return ran(change === "shim" ? "/bin/sh\0" : "/opt/bin/codex\0");
+        if (probed || change === "late") setSystemTime(new Date(Date.now() + startBudgetMs + 1));
+        probed = true;
+        return { ...ran(listing(rows)), truncated: change === "truncated" };
+      },
+    }, undefined, "lab", { platform: "darwin" });
+    cleanups.push(() => { setSystemTime(); });
+    const start = agentStart({ name: "codex-1", kind: "codex", paneId: "t1" }, socket);
+    if (nativePid !== null) {
+      expect(await start).toMatchObject({ type: "agent_started", pane_id: "t1" });
+      expect(cores[0]!.calls.filter((call) => call.method === "machine.exec").map((call) => call.params)).toEqual([
+        { on: "lab-id", argv: ["/usr/bin/ps", "--sid", "41", "-o", "pid=,ppid=,pgid=,sid=,tpgid=,tty=,comm="], timeout: 1 },
+        { on: "lab-id", argv: ["/usr/bin/head", "-z", "-n", "1", `/proc/${nativePid}/cmdline`], timeout: 1 },
+      ]);
+    } else await expect(start).rejects.toMatchObject({ code: "agent_start_failed" });
+    expect(cores[0]!.typed.map((write) => write.text).join("")).toBe("\u0015'codex'\r");
+  });
+
+  for (const action of ["steer", "resend", "steer without a requester"] as const) it(`holds the first message when Codex exits and hc still reports idle without a foreground (#6566) · ${action}`, async () => {
+    const stale = { ...remoteShell, foreground: null, status: { app: "codex", state: "idle" } };
+    let exited = false;
+    const { socket, cores } = await setup([remoteShell], {
+      "terminal.get": () => cores[0]!.typed.length ? stale : remoteShell,
+      "terminal.list": () => ({ terminals: [stale], hidden_finished: 0 }),
+      "terminal.read": () => ({ text: "bash-5.2$ ", complete: true }),
+      "machine.exec": ({ argv }) => {
+        if (!Array.isArray(argv)) throw new Error("expected a program");
+        if (argv[0] === "/usr/bin/ps") return ran(exited ? "41 1 41 41 41 pts/2 bash\n" : listing(nativeJob));
+        if (argv[0] !== "/usr/bin/head" || exited) return { ...ran(""), code: 1 };
+        exited = true;
+        return ran("/opt/bin/codex\0");
+      },
+    }, undefined, "lab", { platform: "linux" });
+    const previous = process.env["HERDR_SOCKET"];
+    process.env["HERDR_SOCKET"] = socket;
+    cleanups.push(() => { if (previous === undefined) delete process.env["HERDR_SOCKET"]; else process.env["HERDR_SOCKET"] = previous; });
+    const frames: unknown[] = [];
+    const submitted: string[] = [];
+    const page: Client = { data: connectionData({ deviceId: undefined, readOnly: false }), readyState: 1, getBufferedAmount: () => 0, send: (data) => { frames.push(JSON.parse(data)); return 1; }, close() {} };
+    let tail: Promise<unknown> = Promise.resolve();
+    const serialize = <T,>(_pane: string, task: () => T | Promise<T>) => {
+      const next = tail.then(task);
+      tail = next;
+      return next;
+    };
+    const delivery = createPendingDelivery({
+      options: {}, clients: new Set([page]), attachments: new Map(), serialize, lastTyped: new Map(),
+      sight: () => ({ origin: null, pty: null, claim: null, write: () => { throw new Error("unexpected direct write"); },
+        facts: () => ({ attached: true, origin: true, sameAttachment: true, samePty: true, sameClaim: true, claimed: true, member: true,
+          ready: true, held: false, currentHeld: false, mirror: false, cols: 100 }) }),
+      submitText: async (_pane, text) => { submitted.push(text); }, authorizeSocket: () => {},
+      clientSnapshot: () => sessionSnapshot(socket), omo: { sessionOf: () => null },
+      SUBMIT_DEADLINE_MS: 45_000, SUBMIT_DELAY_MS: 0, TYPED_SETTLE_MS: 0,
+    });
+    const ask = delivery.askFirstMessage(action === "steer without a requester" ? null : page.data.connectionId);
+    ask.at("t1");
+    expect(await agentStart({ name: "codex-1", kind: "codex", paneId: "t1" }, socket)).toMatchObject({ type: "agent_started" });
+    expect(exited).toBe(true);
+    const first = await delivery.queueFirstMessage("t1", "first words", "codex", ask);
+    await serialize("t1", () => {});
+    page.data.attached.set("t1", { keepSize: false });
+    delivery.pending.status("t1", "idle");
+    delivery.drainPending("t1");
+    await serialize("t1", () => {});
+    expect(cores[0]!.typed.map((write) => write.text).join("")).toBe("\u0015'codex'\r");
+    expect(first).toMatchObject({ state: "held", error: { code: action === "steer without a requester" ? "first_message_unattended" : "first_message_unverified" } });
+    if (action === "resend") {
+      await delivery.pendingFrames.submit(page, { type: "submit", id: 10, pane_id: "t1", text: first.text, payload: first.text, delivery: "immediate", resend_id: first.id });
+    } else {
+      await delivery.pendingFrames["pending-action"](page, { type: "pending-action", id: 10, pane_id: "t1", pending_id: first.id, action: "steer" });
+    }
+    expect(cores[0]!.typed.map((write) => write.text).join("")).toBe("\u0015'codex'\r");
+    expect(submitted).toEqual([]);
+    expect(frames).toContainEqual(expect.objectContaining({ type: action === "resend" ? "submit-result" : "pending-result", id: 10, ok: false, code: "first_message_unverified" }));
+    expect(cores[0]!.automatic).toEqual([]);
+    expect(cores[0]!.calls.filter(({ method }) => method === "terminal.keys")).toEqual([]);
+    expect(delivery.pending.list(FIRST_MESSAGE_OWNER, "t1")).toMatchObject([{ id: first.id, text: "first words", state: "held" }]);
+    await delivery.pendingFrames["pending-action"](page, { type: "pending-action", id: 1, pane_id: "t1", pending_id: first.id, action: "discard", ...(action === "resend" ? {} : { withdrawal_only: true }) });
+    expect(delivery.pending.outcome(FIRST_MESSAGE_OWNER, "t1", first.id)).toBe("discarded");
+    if (action === "steer") {
+      await delivery.pendingFrames.submit(page, { type: "submit", id: 11, pane_id: "t1", text: first.text, payload: first.text, delivery: "immediate" });
+      expect(submitted).toEqual([first.text]);
+    }
+  });
+
+  it("stops waiting for remote Codex at the start deadline without dropping hc (#6566)", async () => {
+    const arrived = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<unknown>();
+    const { socket, cores } = await setup([remoteShell], {
+      "terminal.get": () => {
+        if (!cores[0]!.typed.length) return remoteShell;
+        jest.advanceTimersByTime(startBudgetMs - 500);
+        return { ...remoteShell, foreground: null };
+      },
+      "machine.exec": () => { arrived.resolve(); return reply.promise; },
+    }, undefined, "lab");
+    jest.useFakeTimers();
+    try {
+      const start = agentStart({ name: "codex-1", kind: "codex", paneId: "t1", timeoutMs: 30_000 }, socket).catch((error: unknown) => error);
+      await arrived.promise;
+      const core = cores[0]!;
+      const probe = core.calls.find((call) => call.method === "machine.exec")!;
+      jest.advanceTimersByTime(500);
+      const cancelled = core.calls.filter((call) => call.method === "$/cancelRequest");
+      reply.resolve(ran(listing(nativeJob)));
+      expect(await start).toMatchObject({ code: "agent_start_failed" });
+      expect(cancelled.map((call) => call.params)).toEqual([{ id: probe.id }]);
+      expect(core.killed).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it("nests a linked worktree's workspace under its repository by git run on that machine, not on this disk", async () => {
     const asked: string[][] = [];
     const answer = (stdout: string) => ({ code: 0, timed_out: false, stdout: Buffer.from(stdout).toString("base64"), stderr: "" });
@@ -3039,6 +3219,19 @@ describe("another machine of the core, as its own PC (#2497)", () => {
     expect(started["on"]).toBe("lab-id");
   });
 
+  it("rechecks a card after looking up the machine for a named key", async () => {
+    let current = true;
+    const { socket, cores } = await setup(listed(), {
+      "machine.list": () => {
+        current = false;
+        return { machines: [{ name: "lab", id: "lab-id", host: "lab", state: "connected", target: "lab", version: "0.1.17" }] };
+      },
+    }, undefined, "lab");
+    const key = paneSendKeys("t1", ["down"], socket, () => true, async () => current, true, inputLedger.handOff("t1", ovisWriter("card")));
+    await expect(key).rejects.toMatchObject({ code: "cancelled" });
+    expect(cores.flatMap(core => core.calls).some(call => call.method === "terminal.keys")).toBe(false);
+  });
+
   it("reaches no other machine that took its name after a rename", async () => {
     // lab was renamed, and vps took the name lab: its id is not lab's
     const { socket, cores } = await setup(listed(), { "machine.list": () => ({ machines: [{ name: "lab", id: "vps-id", host: "vps", state: "connected", target: "vps", version: "0.1.17" }] }) }, undefined, "lab");
@@ -3050,7 +3243,7 @@ describe("another machine of the core, as its own PC (#2497)", () => {
 
   it("tells no process of that machine, and opens no checkout here", async () => {
     const { socket, cores } = await setup(listed(), {}, undefined, "lab");
-    expect(await paneProcessInfo("t1", socket)).toEqual({ pane_id: "t1", shell_pid: null, foreground_process_group_id: null, foreground_processes: [] });
+    expect(await paneProcessInfo("t1", socket)).toEqual({ pane_id: "t1", other_machine: true, shell_pid: null, foreground_process_group_id: null, foreground_processes: [] });
     expect(cores).toEqual([]);
     expect((await ping(socket)).layout?.worktrees).toBe(false);
     expect(cores[0]!.calls.filter((call) => call.method === "terminal.get")).toEqual([]);
@@ -3459,6 +3652,68 @@ describe("herdr-core adapter, the typing lease's write gate", () => {
     });
   }
 
+  it.skipIf(process.platform !== "linux")("does not submit a Codex draft when the queue collapses during terminal.attach", async () => {
+    const home = mkdtempSync(join(tmpdir(), "ovis-hc-queue-"));
+    const id = "01a0c7a1-56d9-7e20-9f08-f7a2d973bc01";
+    mkdirSync(join(home, "sessions"));
+    const file = join(home, "sessions", `rollout-${id}.jsonl`);
+    const questions = [{ title: "Which split?", options: ["train", "test"] }];
+    writeFileSync(file, [
+      { type: "session_meta", payload: { id, cwd: home, source: "cli" } },
+      { type: "response_item", payload: { type: "function_call", name: "request_user_input_async", call_id: "split", arguments: JSON.stringify({ questions }) } },
+    ].map(row => JSON.stringify(row)).join("\n") + "\n");
+    const fd = openSync(file, "r");
+    cleanups.push(() => { closeSync(fd); rmSync(home, { recursive: true, force: true }); });
+    const record = terminal("t1", { cwd: home, status: { app: "codex", state: "working" },
+      foreground: { pid: process.pid, name: "codex", argv: ["codex"], cwd: home } });
+    const collapsed = "• Queued follow-up inputs\n  ? 1 question · 8s\n    alt+↑ to answer\n› Ask Codex to do anything\n";
+    let text = collapsed;
+    let replaced = false;
+    const { cores } = await served([record], {
+      "terminal.read": () => ({ text, complete: true, how: "screen" }),
+      "terminal.keys": ({ keys }) => {
+        expect(keys).toEqual(["alt+up"]);
+        text = "• Queued follow-up inputs\n  Which split?\n  › 1. train\n    2. test\n    3. Other\n  enter submit   ctrl+] skip   alt+↓ main prompt\n";
+        return { turn: 1 };
+      },
+      "terminal.attach": () => {
+        text = collapsed.replace("Ask Codex to do anything", "unfinished personal draft");
+        replaced = true;
+        return { channel: cores.at(-1)!.channel(), terminal: record };
+      },
+    });
+    const url = new URL("http://localhost/api/pane/prompt?pane_id=t1");
+    const read = await handlePromptRequest(new Request(url), url, { codexHome: home });
+    const { prompt } = await read!.json() as { prompt: { question: string; id: string } };
+    expect(prompt?.question).toBe("Which split?");
+    const post = new URL("/api/pane/prompt/answer", url);
+    const body = JSON.stringify({ pane_id: "t1", prompt_id: prompt.id, option_index: 0 });
+    const reply = await handlePromptRequest(new Request(post, { method: "POST", body }), post, { codexHome: home });
+    expect(replaced).toBe(true);
+    expect(reply?.status).toBe(409);
+    expect(cores.flatMap(core => [...core.typed, ...core.automatic])).toEqual([]);
+  });
+
+  it.each(["enter", "text"])("drops a card's %s if hc opens the attach after the target changed", async kind => {
+    const attaching = Promise.withResolvers<void>();
+    const opened = Promise.withResolvers<void>();
+    const { cores } = await served([terminal("t1")], {
+      "terminal.attach": () => { attaching.resolve(); return opened.promise.then(() => ({ channel: cores.at(-1)!.channel(), terminal: terminal("t1") })); },
+    });
+    let thread = "a";
+    const options = { automatic: true, guard: () => true, confirm: async () => thread === "a" };
+    const writer = ovisWriter("card");
+    const before = inputLedger.mark("t1");
+    const sent = kind === "enter" ? inputController.sendKeys(writer, "t1", ["enter"], options)
+      : inputController.sendText(writer, "t1", "answer", options);
+    await attaching.promise;
+    thread = "b";
+    opened.resolve();
+    await expect(sent).rejects.toMatchObject({ code: "cancelled" });
+    expect(cores.flatMap(core => core.typed)).toEqual([]);
+    expect(inputLedger.mark("t1")).toBe(before);
+  });
+
   it("writes nothing when a card changes during terminal.attach", async () => {
     let current = true;
     const { cores } = await served([terminal("t1")], {
@@ -3586,5 +3841,39 @@ describe("herdr-core adapter, the typing lease's write gate", () => {
     ask("holder", (frame) => { if (frame.type === "lease-revoke") revokes++; });
     await paneSendText("t1", "own", socket, undefined, undefined, undefined, inputLedger.handOff("t1", typingOf("holder")));
     expect([cores[0]!.typed.map((write) => write.text), revokes]).toEqual([["own"], 0]);
+  });
+});
+
+describe("omoPanes process facts from terminal.list", () => {
+  it("reuses terminal.list foreground facts without calling terminal.get, and only asks terminal.get for sh -c jobs", async () => {
+    const home = mkdtempSync(join(tmpdir(), "ovis-omo-list-"));
+    const prevSocket = process.env["HERDR_SOCKET"];
+    try {
+      const listed = [
+        terminal("t1", { pid: 1001, cwd: home, foreground: { pid: 1001, name: "bash", argv: ["/bin/bash"], cwd: home } }),
+        terminal("t2", { pid: 1002, cwd: home, foreground: { pid: 1003, name: "node", argv: ["node", "/opt/omo-ai/bin/omo"], cwd: home } }),
+        terminal("t3", { pid: 1004, cwd: home, foreground: { pid: 1005, name: "sh", argv: ["/bin/sh", "-c", "sleep 1"], cwd: home } }),
+      ];
+      const { socket, cores } = await setup(listed, { "doc.get": () => ({ value: null, version: 1 }) });
+      process.env["HERDR_SOCKET"] = socket;
+      const snapshot = await sessionSnapshot(socket);
+      expect("process_infos" in snapshot).toBe(false);
+      for (const pane of snapshot.panes) expect("process_info" in pane).toBe(false);
+      const found = await omoPanes(snapshot.panes, home);
+      expect(found.has("t2")).toBe(true);
+      expect(found.has("t1")).toBe(false);
+      // t1 and t2 are answered directly from terminal.list; only t3 (`sh -c`) needs terminal.get + job inspection.
+      const gets = cores[0]!.calls.filter((call) => call.method === "terminal.get").map((call) => call.params["terminal"]);
+      expect(gets).toEqual(["t3"]);
+      // A pane cloned outside sessionSnapshot falls back to pane.process_info -> terminal.get.
+      const cloned = snapshot.panes.map((pane) => pane.pane_id === "t2" ? { ...pane } : pane);
+      expect((await omoPanes(cloned, home)).has("t2")).toBe(true);
+      const getsAfterClone = cores[0]!.calls.filter((call) => call.method === "terminal.get").map((call) => call.params["terminal"]);
+      expect(getsAfterClone).toEqual(["t3", "t2", "t3"]);
+    } finally {
+      if (prevSocket === undefined) delete process.env["HERDR_SOCKET"];
+      else process.env["HERDR_SOCKET"] = prevSocket;
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

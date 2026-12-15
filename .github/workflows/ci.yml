@@ -80,6 +80,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - id: route
         name: Choose the Linux runner
@@ -266,16 +267,49 @@ jobs:
         run: |
           Write-Host "::error::Draft PR: the Windows install tests did not run. Mark the PR ready for review to run them."
           exit 1
-      - run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-install.test.ps1
+      - name: Run Windows PowerShell and Bun checks in parallel
         if: needs.changes.outputs.draft != 'true'
-      - run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/preflight.ps1
-        if: needs.changes.outputs.draft != 'true'
-      - run: bun install --frozen-lockfile
-        if: needs.changes.outputs.draft != 'true'
-      - run: bun run build
-        if: needs.changes.outputs.draft != 'true'
-      - run: bun test ./scripts/windows-plugin.test.ts ./scripts/plugin-stop-forms.test.ts ./scripts/plugin-stop-identity.test.ts ./apps/cli/plugin-runtime.test.ts ./scripts/phone-setup.test.ts ./apps/host/services/machines/windows-native.test.ts ./apps/host/agents/omp/omp-images.test.ts ./apps/host/agents/claude/claude-command-history.test.ts ./apps/host/herdr-core/runtime.test.ts ./apps/host/herdr-core/core-lock.test.ts
-        if: needs.changes.outputs.draft != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wd = (Get-Location).Path
+          $statusFile = Join-Path $env:RUNNER_TEMP "win-ps-exit.txt"
+          Remove-Item -Force -ErrorAction SilentlyContinue $statusFile
+          $psJob = Start-Job -ScriptBlock {
+            param($dir, $outFile)
+            Set-Location $dir
+            $code = 0
+            & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-install.test.ps1 2>&1
+            if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+            if ($code -eq 0) {
+              & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/preflight.ps1 2>&1
+              if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+            }
+            Set-Content -Path $outFile -Value "$code" -NoNewline
+          } -ArgumentList $wd, $statusFile
+          $bunExit = 0
+          try {
+            & bun install --frozen-lockfile
+            if ($LASTEXITCODE -ne 0) { $bunExit = $LASTEXITCODE }
+            if ($bunExit -eq 0) {
+              & bun run build
+              if ($LASTEXITCODE -ne 0) { $bunExit = $LASTEXITCODE }
+            }
+            if ($bunExit -eq 0) {
+              & bun ./scripts/ci-parallel-test.ts --workers 4 ./scripts/windows-plugin.test.ts ./scripts/plugin-stop-forms.test.ts ./scripts/plugin-stop-identity.test.ts ./apps/cli/plugin-runtime.test.ts ./scripts/phone-setup.test.ts ./apps/host/services/machines/windows-native.test.ts ./apps/host/agents/omp/omp-images.test.ts ./apps/host/agents/claude/claude-command-history.test.ts ./apps/host/herdr-core/runtime.test.ts ./apps/host/herdr-core/core-lock.test.ts
+              if ($LASTEXITCODE -ne 0) { $bunExit = $LASTEXITCODE }
+            }
+          } finally {
+            Wait-Job $psJob | Out-Null
+            Write-Host "=== Windows PowerShell checks (windows-install.test.ps1 + preflight.ps1) ==="
+            Receive-Job $psJob -ErrorAction Continue
+            $jobOk = ($psJob.State -eq 'Completed')
+            Remove-Job $psJob -Force
+            $raw = if (Test-Path $statusFile) { (Get-Content -Raw $statusFile).Trim() } else { "1" }
+            $psExit = if ($jobOk -and $raw -eq "0") { 0 } else { if ($raw -match '^[1-9]\d*$') { [int]$raw } else { 1 } }
+          }
+          if ($bunExit -ne 0) { exit $bunExit }
+          if ($psExit -ne 0) { exit $psExit }
       # This pull request's install.ps1 run on this runner as a user runs it, its plugin installed from the pull request's
       # head (scripts/windows-install-e2e.ps1): with herdr stopped (one an earlier step left is stopped first) it must
       # leave herdr and Ovis running, set to start at sign-in; -NoService takes the sign-in start away; -Account of another
@@ -313,7 +347,7 @@ jobs:
           exit 0
       - run: bun install --frozen-lockfile
         if: needs.changes.outputs.draft != 'true'
-      - run: bun test ./apps/host/agents/claude/claude-store.test.ts ./apps/host/platform/process-start.test.ts ./apps/host/platform/darwin-process.test.ts ./apps/host/herdr-host/herdr-discovery.test.ts ./apps/host/remote-entry.test.ts ./apps/host/agents/grok/grok.test.ts ./apps/host/agents/omp/omp-images.test.ts ./scripts/install-herdr-core.test.ts ./scripts/install-herdr-service.test.ts
+      - run: bun ./scripts/ci-parallel-test.ts --workers 4 ./apps/host/agents/claude/claude-store.test.ts ./apps/host/platform/process-start.test.ts ./apps/host/platform/darwin-process.test.ts ./apps/host/herdr-host/herdr-discovery.test.ts ./apps/host/remote-entry.test.ts ./apps/host/agents/grok/grok.test.ts ./apps/host/agents/omp/omp-images.test.ts ./scripts/install-herdr-core.test.ts ./scripts/install-herdr-service.test.ts
         if: needs.changes.outputs.draft != 'true'
       # The Mac runner's job-started.sh (scripts/self-hosted-runner/README.md "Mac runner") under macOS's bash and
       # jq: the job it allows, alone. Its refusals may kill and run only isolated, never on this host: in the Linux
@@ -438,7 +472,7 @@ jobs:
           echo "Draft PR detected, skipping the herdr-core live contract"
           exit 0
       - name: Cache hc
-        if: needs.changes.outputs.draft != 'true' && !inputs.hosted_only
+        if: needs.changes.outputs.draft != 'true' && runner.environment != 'self-hosted' && !inputs.hosted_only
         id: hc-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -449,7 +483,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/hc-archives"
-          curl -fsSL --retry 3 "https://releases.herdr.dev/core/$HC_VERSION/herdr-core-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/hc-archives/$HC_VERSION.tar.gz"
+          if [ -r "/opt/hc-archives/$HC_VERSION.tar.gz" ]; then
+            cp "/opt/hc-archives/$HC_VERSION.tar.gz" "$RUNNER_TEMP/hc-archives/$HC_VERSION.tar.gz"
+          else
+            curl -fsSL --retry 3 "https://releases.herdr.dev/core/$HC_VERSION/herdr-core-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/hc-archives/$HC_VERSION.tar.gz"
+          fi
       - name: Verify and unpack hc
         if: needs.changes.outputs.draft != 'true'
         run: |
@@ -461,51 +499,95 @@ jobs:
         if: needs.changes.outputs.draft != 'true'
       - name: hc client against a real hc
         if: needs.changes.outputs.draft != 'true'
+        env:
+          HC_LIVE_WORKERS: ${{ runner.environment == 'self-hosted' && '6' || '2' }}
         run: |
           set -euo pipefail
-          # one file per line: a new live test file is added by adding its line. Every test file that reads
+          # one file per line, longest first: a new live test file is added by adding its line. Every test file that reads
           # OVIS_TEST_HC_BIN is named in this job, or it skips in CI without a word (the hc-live-files guard test)
           files=(
-            ./apps/cli/plugin-tui.contract.test.ts
-            ./apps/tui/entry.contract.test.ts
-            ./apps/host/herdr-core/live.test.ts
-            ./packages/hc/socket-transport.live.test.ts
+            ./apps/tui/testing/with-core-signals.live.test.ts
+            ./apps/tui/testing/with-core-live.contract.test.ts
+            ./apps/desktop/linux/before-remove.live.test.ts
             ./packages/hc/core.fake.live.test.ts
-            ./apps/host/agents/resume-report.live.test.ts
-            ./apps/host/herdr-core/terminal-env.contract.test.ts
-            ./apps/host/herdr-core/attach-session.contract.test.ts
-            ./apps/host/herdr-core/core-lock.live.test.ts
-            ./apps/host/herdr-core/runtime-owner.contract.test.ts
-            ./apps/desktop/src/children.contract.test.ts
-            ./apps/tui/testing/with-core.contract.test.ts
-            ./apps/tui/core/link.live.test.ts
-            ./apps/tui/core/pane.live.test.ts
-            ./apps/tui/core/layout.live.test.ts
-            ./apps/tui/display.live.test.ts
             ./apps/tui/loop.live.test.ts
             ./apps/tui/fidelity.live.test.ts
+            ./apps/tui/entry.contract.test.ts
+            ./apps/cli/plugin-tui.contract.test.ts
+            ./apps/host/herdr-core/core-lock.live.test.ts
+            ./apps/host/herdr-core/attach-session.contract.test.ts
+            ./apps/desktop/src/coreSession.live.test.ts
+            ./apps/host/herdr-core/live.test.ts
+            ./apps/host/agents/resume-report.live.test.ts
+            ./apps/host/herdr-core/terminal-env.contract.test.ts
             ./apps/tui/coexist.live.test.ts
             ./apps/tui/view/mouse.live.test.ts
-            ./apps/desktop/linux/before-remove.live.test.ts
-            ./apps/desktop/src/coreSession.live.test.ts
+            ./apps/host/herdr-core/runtime-owner.contract.test.ts
+            ./apps/desktop/src/children.contract.test.ts
+            ./apps/tui/core/pane.live.test.ts
+            ./apps/tui/display.live.test.ts
+            ./packages/hc/socket-transport.live.test.ts
+            ./apps/tui/core/link.live.test.ts
+            ./apps/tui/core/layout.live.test.ts
           )
           # these read herdr's session as well: the test herdr's own isolated session (the test-herdr preload), never the browser scripts'
           herdr_files=(
             ./apps/host/services/machines/runtime-move-service.contract.test.ts
           )
-          # a failed file is named at the end, and every file still runs and tells its time
-          failed=()
           export OVIS_TEST_HC_BIN="$RUNNER_TEMP/hc/$HC_VERSION/herdr-core"
           "$OVIS_TEST_HC_BIN" --version | grep -Fx "hc $HC_VERSION"
-          for file in "${files[@]}"; do
-            started=$SECONDS
-            bun test "$file" || failed+=("hc $HC_VERSION $file")
-            echo "hc $HC_VERSION $file: $((SECONDS - started)) s"
-          done
+          # Run files in parallel (each spawns its own isolated hc socket/folder) and herdr_files concurrently on its
+          # isolated herdr session; every file still runs, prints its log & time, and failed files are named at the end.
+          logs="$RUNNER_TEMP/hc-logs-$HC_VERSION"
+          rm -rf "$logs" && mkdir -p "$logs"
+          run_one() {
+            local idx="$1" mode="$2" file="$3" started=$SECONDS status=0
+            if [ "$mode" = herdr ]; then
+              HERDR_TEST_MODE=integration HERDR_TEST_SESSION=ovis-hc-live bun test "$file" >"$logs/$idx.log" 2>&1 || status=$?
+            else
+              bun test "$file" >"$logs/$idx.log" 2>&1 || status=$?
+            fi
+            printf '%s %s %s\n' "$status" "$((SECONDS - started))" "$file" >"$logs/$idx.meta"
+          }
+          idx=0
+          worker_pids=()
           for file in "${herdr_files[@]}"; do
-            started=$SECONDS
-            HERDR_TEST_MODE=integration HERDR_TEST_SESSION=ovis-hc-live bun test "$file" || failed+=("hc $HC_VERSION $file")
-            echo "hc $HC_VERSION $file: $((SECONDS - started)) s"
+            run_one "$idx" herdr "$file" &
+            idx=$((idx + 1))
+          done
+          for file in "${files[@]}"; do
+            while [ "${#worker_pids[@]}" -ge "$HC_LIVE_WORKERS" ]; do
+              done_pid=""
+              wait -n -p done_pid "${worker_pids[@]}" || true
+              next_pids=()
+              for pid in "${worker_pids[@]}"; do
+                if [ -n "${done_pid:-}" ]; then
+                  [ "$pid" = "$done_pid" ] || next_pids+=("$pid")
+                elif kill -0 "$pid" 2>/dev/null; then
+                  next_pids+=("$pid")
+                fi
+              done
+              worker_pids=("${next_pids[@]}")
+            done
+            run_one "$idx" plain "$file" &
+            worker_pids+=("$!")
+            idx=$((idx + 1))
+          done
+          wait || true
+          failed=()
+          for (( i = 0; i < idx; i++ )); do
+            if [ -r "$logs/$i.meta" ]; then
+              read -r status elapsed file <"$logs/$i.meta"
+            else
+              status=1 elapsed=0 file="slot-$i (missing meta)"
+            fi
+            if [ "$status" != 0 ]; then
+              echo "::group::FAILED hc $HC_VERSION $file (${elapsed}s)"
+              [ -r "$logs/$i.log" ] && cat "$logs/$i.log"
+              echo "::endgroup::"
+              failed+=("hc $HC_VERSION $file")
+            fi
+            echo "hc $HC_VERSION $file: ${elapsed} s"
           done
           if [ "${#failed[@]}" -gt 0 ]; then printf 'failed: %s\n' "${failed[@]}"; exit 1; fi
   fast:
@@ -569,10 +651,12 @@ jobs:
       - id: upgrade-fixtures
         name: Fetch the pinned upgrade fixtures
         run: |
-          git fetch --no-tags --depth=1 origin refs/tags/v0.5.6:refs/tags/v0.5.6 refs/tags/v0.5.7:refs/tags/v0.5.7 refs/tags/v0.5.4:refs/tags/v0.5.4 refs/tags/v0.5.9:refs/tags/v0.5.9
           # scripts/tag-tree.ts RELAY_COMPAT_TAGS: packages/mux/relay-channel.compat-tags.test.ts runs here; v0.5.10 and
           # v0.5.16 hold the two generations of the repair checker scripts/pty-sidecar.test.ts runs
-          git fetch --no-tags --depth=1 origin refs/tags/v0.5.16:refs/tags/v0.5.16 refs/tags/v0.5.0:refs/tags/v0.5.0 refs/tags/v0.5.10:refs/tags/v0.5.10
+          refs=(refs/tags/v0.5.6:refs/tags/v0.5.6 refs/tags/v0.5.7:refs/tags/v0.5.7 refs/tags/v0.5.4:refs/tags/v0.5.4 refs/tags/v0.5.9:refs/tags/v0.5.9 refs/tags/v0.5.16:refs/tags/v0.5.16 refs/tags/v0.5.0:refs/tags/v0.5.0 refs/tags/v0.5.10:refs/tags/v0.5.10)
+          if [ ! -d /cache/git/repo.git ] || ! git fetch --no-tags --depth=1 /cache/git/repo.git "${refs[@]}"; then
+            git fetch --no-tags --depth=1 origin "${refs[@]}"
+          fi
           git cat-file -e 'c482ad601132ebb80c0013f9d9063d474eac96c1^{commit}'
           git cat-file -e 'acab7685663bebc0ce2e93c75b4e3c4048d9f0bb^{commit}'
       - name: Pinned actionlint
@@ -649,9 +733,11 @@ jobs:
       - name: Fetch the pinned upgrade fixtures
         if: needs.changes.outputs.draft != 'true'
         run: |
-          git fetch --no-tags --depth=1 origin refs/tags/v0.5.6:refs/tags/v0.5.6 refs/tags/v0.5.7:refs/tags/v0.5.7
           # scripts/tag-tree.ts RELAY_COMPAT_TAGS: apps/host/relay/compat-tags.contract.test.ts runs here
-          git fetch --no-tags --depth=1 origin refs/tags/v0.5.16:refs/tags/v0.5.16 refs/tags/v0.5.0:refs/tags/v0.5.0 refs/tags/v0.5.10:refs/tags/v0.5.10
+          refs=(refs/tags/v0.5.6:refs/tags/v0.5.6 refs/tags/v0.5.7:refs/tags/v0.5.7 refs/tags/v0.5.16:refs/tags/v0.5.16 refs/tags/v0.5.0:refs/tags/v0.5.0 refs/tags/v0.5.10:refs/tags/v0.5.10)
+          if [ ! -d /cache/git/repo.git ] || ! git fetch --no-tags --depth=1 /cache/git/repo.git "${refs[@]}"; then
+            git fetch --no-tags --depth=1 origin "${refs[@]}"
+          fi
           git cat-file -e 'c482ad601132ebb80c0013f9d9063d474eac96c1^{commit}'
           git cat-file -e 'acab7685663bebc0ce2e93c75b4e3c4048d9f0bb^{commit}'
       - name: Install tmux for hosted integration tests
@@ -720,9 +806,14 @@ jobs:
       - name: Browser regression (UI suites)
         if: needs.changes.outputs.draft != 'true'
         env:
-          BROWSER_SCRIPTS: scripts/ui-regression.ts,scripts/ui-terminal-regression.ts,scripts/ui-ime-regression.ts,scripts/ui-access-regression.ts,scripts/ui-contexts-settings-regression.ts,scripts/ui-contexts-terminal-regression.ts,scripts/ui-contexts-layout-regression.ts
+          # the three parts of ui-regression's desktop flow, one a worker where a host runs three scripts at once; its
+          # terminal, IME and access parts run with the other scripts
+          BROWSER_SCRIPTS: scripts/ui-regression.ts,scripts/ui-queue-regression.ts,scripts/ui-uploads-regression.ts
           BROWSER_WORKERS: 2
-        run: bun run check run --build -- bun scripts/ci-browser-parallel.ts
+          # the lane builds the client its scripts serve, for them alone: no quality 11 on the entry chunk, half a build's
+          # time (scripts/compressed-assets.ts)
+          OVIS_BUILD_COMPRESSION: fast
+        run: bun run check run -- bun scripts/ci-browser-parallel.ts
       - name: Preserve browser logs and evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -749,10 +840,15 @@ jobs:
     # longest single script (sidebar-filter-demo, about 7 minutes). The cloud VM runners (label
     # ovis-vm, 4 vCPUs each, scripts/self-hosted-runner/vm-runner.sh) are hosted-sized: six jobs
     # there, so no shard waits past the longest script for long.
+    # The Linux runners' common pool (label ovis-linux) takes twenty-four: its hosts run three to five scripts
+    # at once, and the scripts are about 105 minutes of browser time in all, the long ones as parts of 30 to
+    # 50 s each (scripts/script-parts.ts). Sixteen jobs took 91 to 154 s each where five ran at once (run
+    # 49382867140: about 25 s around the lane, 10 to 20 s of builds, then the scripts), and a job is to end
+    # inside two minutes. A job's scripts need the same build (scripts/ci-browser-parallel.ts's partScripts).
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(contains(needs.changes.outputs.linux, 'ovis-vm') && '[1,2,3,4,5,6]' || contains(needs.changes.outputs.linux, 'ovis-linux') && '[1,2,3,4,5,6]' || contains(needs.changes.outputs.linux, 'self-hosted') && '[1,2,3]' || '[1,2,3,4]') }}
+        shard: ${{ fromJSON(contains(needs.changes.outputs.linux, 'ovis-vm') && '[1,2,3,4,5,6]' || contains(needs.changes.outputs.linux, 'ovis-linux') && '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24]' || contains(needs.changes.outputs.linux, 'self-hosted') && '[1,2,3]' || '[1,2,3,4]') }}
     # a wait for a slot counts against it
     timeout-minutes: 50
     env:
@@ -792,6 +888,7 @@ jobs:
         if: needs.changes.outputs.draft != 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          FFMPEG_PREBAKED: /opt/ffmpeg-static/b6.1.1/ffmpeg.gz
         run: bash scripts/ci-ffmpeg.sh --pinned
       - name: Verify pinned ffmpeg for the relay media run
         if: needs.changes.outputs.draft != 'true'
@@ -803,7 +900,7 @@ jobs:
         if: needs.changes.outputs.draft != 'true'
         env:
           BROWSER_BUILD_SHELL: '1'
-          BROWSER_EXCLUDE: scripts/ui-regression.ts,scripts/ui-terminal-regression.ts,scripts/ui-ime-regression.ts,scripts/ui-access-regression.ts,scripts/ui-contexts-settings-regression.ts,scripts/ui-contexts-terminal-regression.ts,scripts/ui-contexts-layout-regression.ts
+          BROWSER_EXCLUDE: scripts/ui-regression.ts,scripts/ui-queue-regression.ts,scripts/ui-uploads-regression.ts
           BROWSER_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           # a hosted runner (4 CPUs) starved at three: all workers went silent together for 14 to 29 s and every failure
           # fell inside those windows (run 48573212176); self-hosted runners keep their own count (CHECK_HOST_BROWSER_WORKERS)
@@ -812,7 +909,10 @@ jobs:
           # static demo alone and load no file of the server are left out (scripts/ci-browser-parallel.ts); in ci.yml's
           # own runs only, so no workflow that calls it from a pull request leaves any out
           BROWSER_LIVE_ONLY: ${{ github.workflow == 'CI' && needs.changes.outputs.browser == 'live' }}
-        run: bun run check run --build -- bun scripts/ci-browser-parallel.ts
+          # the lane builds the client, the demo and the hosted shell side by side, each only when one of its scripts
+          # reads it and for them alone: no quality 11 on the entry chunk (scripts/compressed-assets.ts)
+          OVIS_BUILD_COMPRESSION: fast
+        run: bun run check run -- bun scripts/ci-browser-parallel.ts
       # About 2,000 screenshots of a green run cost ~50 s to upload on the job that ends a run last,
       # so they go up only when the job failed; the report and every script's log always do.
       - name: Preserve browser logs

@@ -3,7 +3,7 @@ import { ANSI_RE, type OmoAsk, PI_MODEL_HINT_RE, PROMPT_LINE_RE, type ParsedProm
 import { registry } from "./registry.ts";
 import { CODEX_ASK_HINT_RE, CODEX_ASYNC_ASK_HINT_RE, CODEX_CONTINUE_HINT_RE } from "./codex.ts";
 import { OMO_FOOTER_LINES, OMO_HINT_LINES, OMO_NOT_FOOTER_RE, OMO_OPTIONS_HINT_RE, OMO_PENDING_HINT_RE, OMO_REVIEW_HINT_RE, OMO_TYPING_HINT_RE, omoModelListWaits } from "./omo.ts";
-import { CLAUDE_ASK_HINT_RE, CLAUDE_CONFIRM_HINT_RE, CLAUDE_EFFORT_HINT_RE, claudeModelListWaits, withoutClaudeSidePanel, withoutClaudeTasks } from "./claude.ts";
+import { CLAUDE_ASK_HINT_RE, CLAUDE_ASK_KEYS_RE, CLAUDE_CONFIRM_HINT_RE, CLAUDE_EFFORT_HINT_RE, claudeModelListWaits, withoutClaudeSidePanel, withoutClaudeTasks } from "./claude.ts";
 import { OMP_CLIPPED_SINGLE_HINT_RE, OMP_MULTI_CLIPPED_HINT_RE, OMP_MULTI_HINT_RE, OMP_REVIEW_HINT_RE, OMP_SINGLE_CLIPPED_HINT_RE, OMP_SINGLE_HINT_RE, ompApprovalPanelShown } from "./omp.ts";
 import { HERMES_HINT_RE } from "./hermes.ts";
 import { AGY_APPROVAL_HINT_RE, AGY_ASK_HINT_RE, parseAgyTrust } from "./agy.ts";
@@ -88,8 +88,8 @@ function omoFooterIsActive(lines: string[]): boolean {
 export function promptTailIsActive(prompt: ParsedPrompt, screen: string): boolean {
   const cleanLines = screen.replace(ANSI_RE, "").split(/\r?\n/).map(cleanLine);
   const visible = cleanLines.filter((line) => line && !isDivider(line));
-  // Claude's review has no hint of its own: its last row ends the panel, the session's rule and task list come after it
-  const shown = prompt.responder === "claude-submit" ? withoutClaudeTasks(visible, (lines, end) => CLAUDE_SUBMIT_TAIL_RE.test(lines[end - 1] ?? ""))
+  // Claude Code 2.1.340 draws a hint below the review. Older panels end at the last answer row.
+  const shown = prompt.responder === "claude-submit" ? withoutClaudeTasks(visible, (lines, end) => CLAUDE_SUBMIT_TAIL_RE.test(lines[end - 1] ?? "") || CLAUDE_ASK_KEYS_RE.test(lines[end - 1] ?? ""))
     : prompt.responder.startsWith("claude-") ? withoutClaudeTasks(visible)
     : prompt.responder === "omp-question" || prompt.responder === "omp-submit" ? withoutOmpStatusRow(visible, cleanLines) : visible;
   const last = shown.at(-1) ?? "";
@@ -117,8 +117,8 @@ export function promptTailIsActive(prompt: ParsedPrompt, screen: string): boolea
   if (prompt.responder === "codex-menu") return ends(CODEX_CONTINUE_HINT_RE);
   if (prompt.responder === "codex-question") return ends(CODEX_ASK_HINT_RE);
   if (prompt.responder === "codex-async-question") return cleanLines.slice(-4).some((line) => CODEX_ASYNC_ASK_HINT_RE.test(line)) || ends(CODEX_ASYNC_ASK_HINT_RE);
-  if (prompt.responder === "claude-question") return ends(CLAUDE_ASK_HINT_RE);
-  if (prompt.responder === "claude-submit") return CLAUDE_SUBMIT_TAIL_RE.test(last);
+  if (prompt.responder === "claude-question") return ends(CLAUDE_ASK_HINT_RE) || ends(CLAUDE_ASK_KEYS_RE);
+  if (prompt.responder === "claude-submit") return CLAUDE_SUBMIT_TAIL_RE.test(last) || (CLAUDE_ASK_KEYS_RE.test(last) && CLAUDE_SUBMIT_TAIL_RE.test(shown.at(-2) ?? ""));
   // Codex's folder trust prompt ends "enter continue · esc back" or, from 0.163, "· esc quit".
   // Only those two: its update prompt ends "· esc skip" and must not read as an approval.
   if (prompt.responder === "codex-approval") return ends(/press enter to confirm|esc to cancel|enter continue\s*·\s*esc (?:back|quit)$|^(?:[›>❯]\s*)?\d+\.\s+(?:No|Reject|Cancel|Deny)\b/i);
@@ -229,21 +229,39 @@ const PI_STATS_LINE_RE = /^(?:↑[\d.]+[kKmMbB]? ↓[\d.]+[kKmMbB]?|(?:\$\d+\.\d
 /** pi's first footer line, the pane's folder: `~/app (main)`, `/tmp/app`, `C:\work\app`. */
 const PI_FOLDER_LINE_RE = /^(?:~(?:[\\/]|\s|$)|\/|[A-Za-z]:[\\/])/u;
 
-/**
- * An extension's `ctx.ui.setStatus` adds a third footer line under the stats line: pi joins every
- * status into that one line and truncates it to the pane's width, so it never wraps (pi 1.4.0's
- * footer). pi mounts its footer last, so while it runs nothing else can follow the stats line, and a
- * single line there is taken for that status, but only under pi's whole footer (its folder line, then
- * its stats line). A prompt there, or more output than that one line, still buries the hint. A screen
- * pi left behind when it ended looks the same with one line of the shell's under it, so a card answers
- * only while pi still holds the pane's input (piOwnsInput in prompt-answer-keys.ts).
- */
+const PI_COMPACT_METER_RE = / • [\d.]+[kKmMbB]?\/[\d.]+[kKmMbB]? \([\d.]+%\)/u;
+const OMO_THROUGHPUT = /^TPS \d+(?:\.\d+)? tok\/s\. Cache hit (\d+(?:\.\d+)?)%, \d+(?:\.\d+)?s$/u;
+const OMO_TEAM = /^team:[\w-]+:omo-[\w-]*$/u;
+
+function piRefStatus(row: string, label: "worktree: " | "branch: "): boolean {
+  if (!row.startsWith(label)) return false;
+  const name = row.slice(label.length);
+  return name !== "HEAD" && name.split("/").every(part =>
+    /^\w[\w.-]*$/u.test(part) && !part.includes("..") && !part.endsWith(".") && !part.endsWith(".lock"));
+}
+
+// Pi joins its extension statuses into one free-form line. For multi-line footers, only the
+// complete OmO pair or the ordered worktree, usage, branch and context rows extend the dialog.
+function piStatusRows(rows: string[]): boolean {
+  if (rows.length === 1) return !PROMPT_LINE_RE.test(rows[0]!);
+  const throughput = OMO_THROUGHPUT.exec(rows[0]!);
+  if (throughput) return rows.length === 2 && Number(throughput[1]) <= 100 && OMO_TEAM.test(rows[1]!);
+  return piRefStatus(rows[0]!, "worktree: ") && /^usage: (?:\d{1,2}(?:\.\d+)?|100(?:\.0+)?)%$/u.test(rows[1]!)
+    && (rows.length < 3 || piRefStatus(rows[2]!, "branch: "))
+    && (rows.length < 4 || /^context: (?:\d{1,2}(?:\.\d+)?|100(?:\.0+)?)%$/u.test(rows[3]!));
+}
+
 function piFooterLines(shown: string[]): number {
-  // Windows names no foreground process to tell a live pi from the shell under its last screen: no status line there
+  // Windows names no foreground process to tell a live pi from the shell under its last screen.
   if (process.platform === "win32") return PI_FOOTER_LINES;
-  const status = shown.at(-1) ?? "";
-  const footer = PI_FOLDER_LINE_RE.test(shown.at(-3) ?? "") && PI_STATS_LINE_RE.test(shown.at(-2) ?? "");
-  return footer && !PROMPT_LINE_RE.test(status) ? PI_FOOTER_LINES + 1 : PI_FOOTER_LINES;
+  for (let count = 1; count <= 4 && count < shown.length; count++) {
+    const meter = shown.at(-count - 1)!;
+    const compact = PI_FOLDER_LINE_RE.test(meter) && PI_COMPACT_METER_RE.test(meter);
+    if (!compact && !(PI_FOLDER_LINE_RE.test(shown.at(-count - 2) ?? "") && PI_STATS_LINE_RE.test(meter))) continue;
+    if (!piStatusRows(shown.slice(-count))) break;
+    return (compact ? 1 : PI_FOOTER_LINES) + count;
+  }
+  return PI_FOOTER_LINES;
 }
 
 /**

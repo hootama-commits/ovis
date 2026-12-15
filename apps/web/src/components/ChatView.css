@@ -1142,6 +1142,12 @@ ol.markdown-list {
   text-align: left;
 }
 
+/* a chat cell's <br> is a newline in its text (packages/protocol/markdown.ts tableCellBreaks); Preview tables stay single-line */
+.markdown[data-cell-breaks] th,
+.markdown[data-cell-breaks] td {
+  white-space: pre-line;
+}
+
 .markdown th {
   background: var(--bg-elevated);
   color: var(--text-strong);
