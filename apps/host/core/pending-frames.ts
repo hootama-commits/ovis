@@ -17,6 +17,7 @@ import { submitNotTyped } from "../../../packages/protocol/submit-outcome.ts";
 import { submittedPi } from "./pi-target.ts";
 import type { PendingRequestBook } from "../panes/pending-requests.ts";
 import { codexConsumedReplay } from "../agents/codex/codex-consumed.ts";
+import { opencodeSessionOnScreen } from "../agents/opencode/opencode.ts";
 import { selectionCurrent } from "../panes/selection-current.ts";
 import { claudeGeneration, localClaude } from "../agents/claude/claude-selection.ts";
 import { sessionBinding } from "../../../packages/protocol/live-session.ts";
@@ -83,6 +84,13 @@ export type PendingFramesContext = {
 };
 
 export function createPendingFrames({ messageWriter, captureTarget, options, clients, attachments, serialize, laneBusy, authorizeSocket, submitText, queueHeld, cardWaiting, SUBMIT_DEADLINE_MS, commands, PI_RESUME_LIMIT, pending, hasGrant, elapsed, resumeKey, PI_RESUME_MS, completed, submitting, requestBook, requestFingerprint, pendingLease, pendingContext, pinPiSession, omoUnpinnedFault, typedWhileOmpStarted, dispatchPendingText, authorizePending, replayPendingOutcome, draftConfirmations, drainPending, askFirstMessage, pendingRequests, ompWaits, ompStarts, linesTyped, currentIdentity, behindCodexTurn, pushResumed, prunePi, withdrawn, piTyped, discardPiReceipt, bindLaunched, dispatchPending, takenWithPane, FIRST_MESSAGE_OWNER, isClient, agentRuns, TYPED_WHILE_WAITING, LAUNCH_GONE }: PendingFramesContext) {
+  function matchesTarget({ pane, identity }: Pick<PendingContextRead, "pane" | "identity">, target: string | undefined): boolean {
+    const openCode = identity.agent === "opencode";
+    if (target === undefined) return !openCode;
+    const selected = openCode ? opencodeSessionOnScreen(pane) !== null : identity.codexSelection != null || identity.claudeSelection !== undefined;
+    return selected && sessionBinding(pane, options.currentLifetime?.()) === target && selectionCurrent(pane);
+  }
+
   const pendingFrames = {
     async submit(client: Client, message: Frame<"submit">): Promise<void> {
       let claim: { key: string; hash: string } | undefined;
@@ -256,12 +264,12 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
               if (agent === "codex" && message.pending_target === undefined && context.identity.codexSelection !== undefined) {
                 throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
               }
-              if (message.pending_target !== undefined && ((context.identity.codexSelection == null && context.identity.claudeSelection === undefined)
-                || sessionBinding(context.pane, options.currentLifetime?.()) !== message.pending_target || !selectionCurrent(context.pane))) {
+              if (!matchesTarget(context, message.pending_target)) {
                 throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
               }
             };
             requireTarget();
+            if (message.pending_target !== undefined) context.identity.pendingTarget = message.pending_target;
             if (submittedClaude !== undefined && context.identity.agent !== "claude") throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
             if (localClaude(context.identity.agent)) {
               context.identity = { ...context.identity, claudeSelection: submittedClaude,
@@ -308,7 +316,6 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
             // auto-type it into a turn resumed by answering the card (verified by verify-turn-gate).
             const holdRow = message.delivery === "hold" || (cardBlocked && !context.working);
             requireTarget();
-            if (message.pending_target !== undefined) context.identity.pendingTarget = message.pending_target;
             const item = pending.enqueue(client, message.pane_id, message.id, text, lease!, context.identity, holdRow, agentOnly, initialHold);
             if (message.pending_target !== undefined) item.message.pending_target = message.pending_target;
             // the lease was last checked before the awaits above (pinPiSession, a send put off): a page that left the pane
@@ -412,8 +419,7 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
             if (originalAgy !== current?.identity.agySelection
               || (localClaude(current?.identity.agent) && message.pending_target === undefined)
               || (stored !== undefined && stored !== message.pending_target)
-              || (message.pending_target !== undefined && (!current || (current.identity.codexSelection == null && current.identity.claudeSelection === undefined)
-                || sessionBinding(current.pane, options.currentLifetime?.()) !== message.pending_target || !selectionCurrent(current.pane)))) {
+              || !current || !matchesTarget(current, message.pending_target)) {
               throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
             }
           }
@@ -429,7 +435,8 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
             const cold = await pinPiSession(submitted, current.identity, current.recognized, current.processes);
             if (waitsForOmp()) return queueForOmp();
             if (cold) throw new HerdrError(cold.code, cold.message);
-            if (current.identity.agent === "pi") {
+            if (current.identity.agent === "pi" || (current.identity.agent === "opencode" && message.resend_id !== undefined)) {
+              current.identity.pendingTarget = message.pending_target;
               if (message.expected_target !== undefined || message.clear_draft !== undefined || message.send_anyway) {
                 throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
               }
