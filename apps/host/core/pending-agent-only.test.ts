@@ -19,7 +19,7 @@ afterEach(() => mock.restore());
 const COLLAPSED = "• WAITING\n• Queued follow-up inputs\n  ? 2 questions · 8s\n    alt+↑ to answer\n› Ask Codex to do anything\n  gpt-6.1 default · /workspace\n";
 type Frame = { type: string; [key: string]: unknown };
 
-function delivery(foreground: { pid: number; name: string; argv0?: string; argv?: string[] }, status: string, afterPaste?: string, agent = "codex") {
+function delivery(foreground: { pid: number; name: string; argv0?: string; argv?: string[] }, status: string, afterPaste?: string, agent = "codex", currentLifetime: () => string | undefined = () => "test") {
   const writes: string[] = [], frames: Frame[] = [], submitted: string[] = [];
   let screen = "› Ask Codex to do anything\n";
   const front = { now: foreground, next: [] as typeof foreground[] };
@@ -45,7 +45,7 @@ function delivery(foreground: { pid: number; name: string; argv0?: string; argv?
   let tail: Promise<unknown> = Promise.resolve();
   const serialize = <T,>(_pane: string, run: () => T | Promise<T>): Promise<T> => { const next = tail.catch(() => {}).then(run); tail = next; return next; };
   const pending = createPendingDelivery({
-    options: { submitDelayMs: 0, currentLifetime: () => "test" }, clients: new Set([owner]), attachments: new Map(), sight: (() => ({ facts: () => facts, write: () => {} })), serialize,
+    options: { submitDelayMs: 0, currentLifetime }, clients: new Set([owner]), attachments: new Map(), sight: (() => ({ facts: () => facts, write: () => {} })), serialize,
     lastTyped: new Map(), submitText: async (_pane: string, text: string) => { submitted.push(text); hooks.submitText?.(); }, authorizeSocket: () => {},
     clientSnapshot: async () => ({ panes: [{ ...pane }] }), omo: { sessionOf: () => null }, SUBMIT_DEADLINE_MS: 1000, SUBMIT_DELAY_MS: 0, TYPED_SETTLE_MS: 0,
   } as unknown as Parameters<typeof createPendingDelivery>[0]);
@@ -211,14 +211,14 @@ it.each([
   if (!key) expect(d.result("submit-result", 1)).toMatchObject({ ok: true, pending: { state: "queued" } });
 });
 
-function openCodeDelivery() {
-  const d = delivery({ pid: 41001, name: "opencode", argv: ["opencode", "--standalone"] }, "working", undefined, "opencode");
+function openCodeDelivery(currentLifetime?: () => string | undefined) {
+  const d = delivery({ pid: 41001, name: "opencode", argv: ["opencode", "--standalone"] }, "working", undefined, "opencode", currentLifetime);
   const show = (value: string | null, source = "herdr:opencode") =>
     Object.assign(d.pane, { agent_session: value ? { agent: "opencode", kind: "id", source, value } : null });
   const target = sessionBinding(show("ses_A"), "test")!;
   const screen = readFileSync(join(import.meta.dir, "../fixtures/opencode-session-2.2.2.txt"), "utf8");
   d.screen(screen);
-  spyOn(herdr, "agentGet").mockResolvedValue(d.pane);
+  spyOn(herdr, "agentGet").mockImplementation(async () => ({ ...d.pane }));
   spyOn(herdr, "paneGet").mockImplementation(async () => ({ ...d.pane }));
   return { ...d, show, target, idle: () => { d.screen(screen.replace("esc interrupt", "")); d.setStatus("idle"); } };
 }
@@ -231,6 +231,82 @@ it.each(["current", "last seen", "missing", "changed", "no target"])("only queue
   await d.submit(1, "queue", "follow up", { queue_agent: "opencode", pending_target: scenario === "no target" ? undefined : d.target });
   expect(d.writes).toEqual(scenario === "current" ? [nativePaste, "ctrl+x,Enter"] : []);
   if (scenario !== "current") expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "pending_target_changed" });
+});
+
+it("does not wait for the legacy OpenCode target lookup in other agents", async () => {
+  const d = delivery({ pid: 41001, name: "gjc" }, "working", undefined, "gjc");
+  const lookup = Promise.withResolvers<Awaited<ReturnType<typeof herdr.agentGet>>>();
+  const asks = spyOn(herdr, "agentGet").mockReturnValue(lookup.promise);
+  const pane = spyOn(herdr, "paneGet").mockResolvedValue(d.pane);
+  try {
+    await d.submit(1, "queue", "follow up", { agent_only: undefined });
+    expect(d.result("submit-result", 1)).toMatchObject({ ok: true, pending: { state: "queued" } });
+    expect(asks).toHaveBeenCalledTimes(1);
+    expect(pane).not.toHaveBeenCalled();
+  } finally { lookup.resolve(d.pane); }
+});
+
+it.each(["current", "last seen", "missing", "changed", "changed during admission"])("binds an older pane queue to OpenCode at arrival (%s)", async scenario => {
+  const d = openCodeDelivery();
+  if (scenario === "last seen") d.show("ses_A", OPENCODE_LAST_SEEN_SOURCE);
+  if (scenario === "missing") d.show(null);
+  const submitted = d.submit(1, "queue", "follow up", { agent_only: undefined });
+  if (scenario === "changed during admission") d.show("ses_B");
+  await submitted;
+  if (scenario === "current" || scenario === "changed") {
+    expect(d.result("submit-result", 1)).toMatchObject({ ok: true, pending: { state: "queued", pending_target: d.target } });
+  } else {
+    expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "pending_target_changed" });
+    expect(d.writes).toEqual([]);
+    return;
+  }
+  if (scenario === "changed") d.show("ses_B");
+  d.idle();
+  await d.settled();
+  expect(d.writes).toEqual(scenario === "current" ? [nativePaste, "Enter"] : []);
+});
+
+it("refuses a legacy OpenCode queue when another agent takes over the same pane during admission", async () => {
+  const d = delivery({ pid: 41001, name: "gjc" }, "working", undefined, "gjc");
+  spyOn(herdr, "agentGet").mockResolvedValue({
+    ...d.pane, agent: "opencode", agent_session: { agent: "opencode", kind: "id", source: "herdr:opencode", value: "ses_A" },
+  });
+  await d.submit(1, "queue", "for OpenCode", { agent_only: undefined });
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "pending_target_changed" });
+  expect(d.writes).toEqual([]);
+});
+
+it("holds an older queue if the arrival read identifies OpenCode after admission to another agent", async () => {
+  const d = delivery({ pid: 41001, name: "gjc" }, "working", undefined, "gjc");
+  const lookup = Promise.withResolvers<Awaited<ReturnType<typeof herdr.agentGet>>>();
+  spyOn(herdr, "agentGet").mockReturnValue(lookup.promise);
+  await d.submit(1, "queue", "for OpenCode", { agent_only: undefined });
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: true, pending: { state: "queued" } });
+  lookup.resolve({ ...d.pane, agent: "opencode" });
+  d.setStatus("idle");
+  await d.settled();
+  expect(d.writes).toEqual([]);
+  expect(queueOf(d.frames)).toMatchObject([{ state: "held", error: { code: "pending_target_changed" } }]);
+});
+
+it("refuses a legacy OpenCode queue when the runtime identity is absent or changes", async () => {
+  let lifetime: string | undefined;
+  const d = openCodeDelivery(() => lifetime);
+  await d.submit(1, "queue", "unproven");
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "pending_target_changed" });
+  lifetime = "original";
+  const submitted = d.submit(2, "queue", "changed");
+  lifetime = "replacement";
+  await submitted;
+  expect(d.result("submit-result", 2)).toMatchObject({ ok: false, code: "pending_target_changed" });
+  expect(d.writes).toEqual([]);
+});
+
+it("accepts a bound OpenCode skill without forcing agent-only paste", async () => {
+  const d = openCodeDelivery();
+  await d.submit(1, "hold", "@effect apply it", { agent_only: undefined, pending_target: d.target });
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: true, pending: { state: "held", pending_target: d.target } });
+  expect(queueOf(d.frames)[0]).not.toHaveProperty("agent_only");
 });
 
 it.each(["current", "last seen", "missing", "changed"])("rechecks the OpenCode conversation when Ovis drains a follow-up (%s)", async scenario => {

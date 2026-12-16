@@ -163,7 +163,7 @@ export function useComposerSends(deps: ComposerSendsDeps) {
           expectedTarget = codexTarget;
         }
       }
-      const selection = selected ? { expectedTarget, current } : undefined;
+      const selection = selected ? { expectedTarget, current, openCode: agent === "opencode" } : undefined;
       const result = submitComposerMessage(text, delivery, delivery === "immediate" ? clearDraft : undefined, sendAnyway, undefined, undefined, agentOnly, hold, command, selection);
       return result === null ? false : result.then((answer) => {
         // Neither a dropped connection nor a cleared old draft proves this message was typed.
@@ -283,7 +283,7 @@ export function useComposerSends(deps: ComposerSendsDeps) {
           const sentAt = Date.now(), sentAfter = waitingBaseline(waitingKey(machineId, pane));
           const target = message.pending_target;
           const result = submitComposerMessage(message.text, "immediate", undefined, false, id, message.resendGeneration ?? 0, message.agent_only === true,
-            false, undefined, target === undefined ? undefined : { expectedTarget: target, current: () => currentComposerTarget(pane, machineId) === target });
+            false, undefined, target === undefined ? undefined : { expectedTarget: target, openCode: agent === "opencode", current: () => currentComposerTarget(pane, machineId) === target });
           if (!result) {
             pendingMessages.fail(owner, id, { code: "not_transmitted", message: "the connection dropped before this message was sent" }, false);
             return;

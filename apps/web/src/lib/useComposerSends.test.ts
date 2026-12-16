@@ -653,6 +653,7 @@ it("binds OpenCode follow-ups to the session shown when Send was pressed", async
   const make = (openCodeTarget: string | null) => sends(pane, { ok: true }, [], {
     agent: "opencode", agentStatus: "working", openCodeTarget, settings: { autoSendQueued: true },
     submitComposerMessage: (_text, delivery, _clear, _anyway, _id, _generation, _agentOnly, _hold, _command, selection) => {
+      expect(selection?.openCode).toBe(true);
       calls.push([delivery, selection?.expectedTarget]);
       return Promise.resolve({ ok: true });
     },
@@ -660,12 +661,13 @@ it("binds OpenCode follow-ups to the session shown when Send was pressed", async
   try {
     const working = make(target);
     await working.composerSend("next");
+    await working.composerSend("@effect apply it");
     await working.composerSend("hold", undefined, false, false, false, true);
     observe("ses_B");
     await working.composerSend("stale");
     observePaneSessions([{ id: "local", snapshot: { panes: [] } }]);
     expect(await make(null).composerSend("unverified")).toContain("terminal");
-    expect(calls).toEqual([[{ queueAgent: "opencode" }, target], ["hold", target]]);
+    expect(calls).toEqual([[{ queueAgent: "opencode" }, target], ["queue", target], ["hold", target]]);
   } finally { observePaneSessions([{ id: "local", snapshot: { panes: [] } }]); }
 });
 
