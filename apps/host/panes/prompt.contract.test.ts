@@ -163,9 +163,9 @@ async function choicesBeforeBarrier(target: Menu): Promise<string[]> {
   throw new Error(`Pane ${target.pane} did not acknowledge the input barrier`);
 }
 
-async function card(target: Menu): Promise<{ id: string; kind: string; title: string; question: string; body: string | null; fallback?: true; options: { label: string }[] }> {
+async function card(target: Menu, origin = base()): Promise<{ id: string; kind: string; title: string; question: string; body: string | null; fallback?: true; options: { label: string }[] }> {
   for (let i = 0; i < 100; i++) {
-    const { prompt } = await (await fetch(`${base()}/api/pane/prompt?pane_id=${encodeURIComponent(target.pane)}`)).json() as { prompt: any };
+    const { prompt } = await (await fetch(`${origin}/api/pane/prompt?pane_id=${encodeURIComponent(target.pane)}`)).json() as { prompt: any };
     if (prompt) return prompt;
     await Bun.sleep(50);
   }
@@ -269,7 +269,8 @@ describe("answer buttons on a question's alert (#2916)", () => {
         await device.waitFor(question, "the question's alert", 1_000).catch(() => undefined);
       }
       const payload = alert()!.payload;
-      const shown = await card(asked);
+      // a card's id is bound to the run of the server that hands it out: the alert's is the alerting server's
+      const shown = await card(asked, `http://127.0.0.1:${alerting.port}`);
       expect(payload.prompt_id).toBe(shown.id);
       expect(shown.kind).toBe("approval");
       expect(payload.actions).toEqual([{ option_index: 0, label: "Yes" }, { option_index: 1, label: "No" }]);
