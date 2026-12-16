@@ -72,8 +72,7 @@ between releases do not reach them. Remote-PC runtime bundles are versioned sepa
 - Added `ovis sdk` (`list`, `describe`, `call`) and `ovis mcp` (stdio and loopback-only HTTP with
   Bearer auth and Origin checks) commands in `apps/cli`, backed by `OVIS_SDK_SURFACE` with
   fail-closed `--read-only` filtering, monotonic option parsing, origin-bound credentials and
-  bounded input. Host file reads (`files.read`, `files.stat`, `files.diff`) are not tools yet; they
-  wait for a grant enforced on the machine that opens the file.
+  bounded input.
   ([#6481](https://github.com/ovis-sh/ovis/pull/6481))
 - Wired `apps/web/src/lib/fap/` to `@ovis/sdk` for local `/ws/fap` link creation and cancellable
   support probing.
@@ -274,8 +273,9 @@ between releases do not reach them. Remote-PC runtime bundles are versioned sepa
 - A browser signed in or paired before the herdr-web-ui rename (old cookie) is signed out, and
   signs in or pairs again.
   ([#5759](https://github.com/ovis-sh/ovis/pull/5759))
-- Agents calling other agents: Ovis FAP, the `ovis agent` command, the agent tools an agent got at
-  launch, the ACP keeper that ran the agents they called, and **Settings → Agent calls**. Agents you
+- The old agent-to-agent calling feature, including the `ovis agent` command, the tools an agent
+  got at launch, the ACP keeper and **Settings → Agent calls**. The new `/ws/fap` interface
+  supports background threads through the SDK and the `agents.*` tools. Agents you
   start yourself keep their chat, live replies, cards, model picker and Stop as before. A called agent
   an earlier version left running in its own pane is ended when Ovis next starts, and Ovis removes the
   `acp` and `agent-tools` folders it kept in its state folder. `/api/fap`, `/api/agent-tools/always`,
@@ -530,12 +530,10 @@ between releases do not reach them. Remote-PC runtime bundles are versioned sepa
   view was paused, while the program asks for every key as a code (kitty's report-all-keys mode), or for a key Ovis
   does not type itself, the key still waits behind your typing as before.
   ([#6315](https://github.com/ovis-sh/ovis/pull/6315))
-- Ovis no longer stops when the herdr-core it found on this PC, or the one you chose in Settings,
-  cannot be found, started or reached at startup: it serves herdr TUI for that run (its terminals
-  show when herdr is running; Ovis does not start herdr), its log names the error, and Settings > Runtime says Ovis could not start herdr-core. Any other start
-  error still stops Ovis, a state folder that is a link, another account's or held by another Ovis
-  above all, and so does every error with OVIS_RUNTIME=herdr-core (the desktop app). A herdr-core
-  that starts without its core ever answering is not covered yet; a later fix handles it.
+- If Ovis cannot find or start a saved or automatically selected herdr-core, it falls back to
+  the herdr TUI for that run. Settings → Runtime explains why. Ovis can show an existing herdr
+  session but does not start herdr. A state folder error or an explicit `OVIS_RUNTIME=herdr-core`
+  setting still stops startup.
   ([#6272](https://github.com/ovis-sh/ovis/pull/6272))
 - A herdr-core whose `hc` answers `--version` but whose core never answers at startup no longer
   keeps serving a dead herdr-core: startup now fails as a core start failure, so a found or saved
