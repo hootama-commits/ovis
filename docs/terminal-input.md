@@ -28,8 +28,9 @@ Before pasting or pressing Enter, the host checks access, the target agent, and 
 If OpenCode no longer confirms the original session, the host holds the queued message.
 A session that OpenCode last reported can supply Chat history, but it cannot authorize delivery.
 Use **Terminal** to check which conversation is open.
-Older clients and SDK calls to `terminals.get(paneId).send` with `queue` or `hold` omit the session
-binding. The host refuses those OpenCode follow-ups with `pending_target_changed`.
+For ordinary queue and hold requests from older clients or the SDK, the host checks which
+OpenCode session is visible when the request arrives. It keeps that session as the target.
+A native queue request or a saved copy must supply its original target.
 
 An automatic follow-up that Ovis already accepted can still go through after the browser disconnects
 or the phone locks. The host must be able to monitor access and verify the original target.
