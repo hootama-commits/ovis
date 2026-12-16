@@ -34,7 +34,7 @@
   "apps/host/account/snapshot-ports.ts": 1,
   "apps/host/agents/agy/agy.ts": 2,
   "apps/host/agents/claude/claude-command-history.test.ts": 2,
-  "apps/host/agents/claude/claude-input.ts": 6,
+  "apps/host/agents/claude/claude-input.ts": 5,
   "apps/host/agents/claude/claude-store.test.ts": 2,
   "apps/host/agents/claude/claude-subagents.test.ts": 3,
   "apps/host/agents/claude/claude-subagents.ts": 1,
