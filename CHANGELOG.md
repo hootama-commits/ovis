@@ -306,6 +306,29 @@ between releases do not reach them. Remote-PC runtime bundles are versioned sepa
   ([#5766](https://github.com/ovis-sh/ovis/pull/5766))
 
 ### Fixed
+- The herdr plugin now checks the Ovis state folder before changing its saved port. If the folder
+  is a link, belongs to another user or is held by another Ovis serving herdr-core, the plugin
+  leaves the saved port alone and explains why it cannot start.
+  ([#6872](https://github.com/ovis-sh/ovis/pull/6872))
+- A PC connected through **Add to this PC** loses access when you remove the receiving PC
+  from the account, even if you rolled that PC back to Ovis 0.5.16 first.
+  ([#6877](https://github.com/ovis-sh/ovis/pull/6877))
+- When you remove the Linux desktop app's `.deb` package, the uninstaller checks the connected
+  herdr-core server before asking it to stop. If another session takes over the socket, its
+  terminals keep running. Without Python 3, the uninstaller gives you manual steps instead.
+  ([#6875](https://github.com/ovis-sh/ovis/pull/6875))
+- On macOS, Ovis now checks the folders and links leading to the herdr-core lock, including
+  their access lists. It refuses to start if another account could redirect the lock and let
+  two Ovis servers manage the same core.
+  ([#6876](https://github.com/ovis-sh/ovis/pull/6876))
+- If the state folder moves while Ovis starts, Ovis refuses to start in the replacement folder.
+  ([#6880](https://github.com/ovis-sh/ovis/pull/6880))
+- Chat keeps an OpenCode follow-up on hold if it can no longer confirm which conversation is open.
+  The warning about the last session stays visible until Chat loads the new conversation.
+  ([#6879](https://github.com/ovis-sh/ovis/pull/6879))
+- On herdr-core, Terminal now warns when the connection disappears before the core confirms
+  typing or named keys. Check the terminal before entering the text again.
+  ([#6878](https://github.com/ovis-sh/ovis/pull/6878))
 - When you move a PC to another account, Ovis now limits the delay requested by the account
   service to 60 seconds. A large `Retry-After` value could stall the move for hours or cause
   immediate retries. (by @lostxiaoq)
