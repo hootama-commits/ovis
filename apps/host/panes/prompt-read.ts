@@ -850,8 +850,24 @@ export function promptChanged(): Response {
   return jsonResponse({ error: { code: "prompt_changed", message: "The interactive prompt changed; reopen it and try again." } }, 409);
 }
 
+/**
+ * A card's id as this server hands it out: bound to the server's run (its boot id). A card read from the screen is
+ * named by the screen alone, so after a restart the same screen would name the same card; bound, an answer to a card
+ * read before the restart is refused (cardIdIn) and the card is read again.
+ */
+export const cardIdOut = (id: string, lifetime: string | undefined): string => lifetime ? `${id}~${lifetime}` : id;
+
+/** The card id an answer names, as this run reads it: null for a card another run of the server handed out. */
+export function cardIdIn(id: string, lifetime: string | undefined): string | null {
+  if (!lifetime) return id;
+  const run = `~${lifetime}`;
+  return id.endsWith(run) ? id.slice(0, -run.length) : null;
+}
+
 export interface PromptRequestOptions {
   serialize?: <T>(paneId: string, task: () => Promise<T>) => Promise<T>;
+  /** this server's run (its boot id), which the card ids it hands out are bound to (cardIdOut) */
+  lifetime?: string | undefined;
   codexHome?: string | undefined;
   claudeTranscript?: ((paneId: string) => string | null) | undefined;
   /** the requester can only watch: it gets the screen's card, never the plan file's text or path */

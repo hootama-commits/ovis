@@ -56,7 +56,7 @@ import type { PendingInputs } from "../panes/pending-input.ts";
 import type { PreferenceStore } from "../services/preferences.ts";
 import { onChatSubmitted } from "../panes/command-sends.ts";
 import { forgetPromptAsking, type OmpLookups, promptWaitEnded } from "../panes/prompt-askings.ts";
-import { currentPrompt, onPromptAnswering, waitingCard } from "../panes/prompt-read.ts";
+import { cardIdOut, currentPrompt, onPromptAnswering, waitingCard } from "../panes/prompt-read.ts";
 import { OpenCodePromptState } from "../agents/opencode/opencode-prompt.ts";
 import { createPushService, defaultStateDir } from "../services/notify/push.ts";
 import type { AlertTiming } from "../services/notify/push-payload.ts";
@@ -150,6 +150,8 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     // a device paired to watch gets the alert, never its answer buttons
     canAnswer: (id) => id === null || (id === undefined ? !devices.gated : devices.canDrive(id)),
     lookupPrompt: (paneId, signal) => currentPrompt(paneId, { codexHome: options.codexHome, openCodeStateDir: options.openCodeStateDir, openCodeState: options.openCodeState, signal }),
+    // the order sequence's epoch is the server's boot id (apps/host/index.ts), which the prompt route binds cards to
+    cardId: (id) => cardIdOut(id, options.orderSequence?.epoch),
     inUse: () => present.size > 0,
     muted: (machineId, paneId) => paneAlertsMuted(preferences.get().muted_panes, machineId, paneId),
     localLifetime: () => lifetime.capture(),

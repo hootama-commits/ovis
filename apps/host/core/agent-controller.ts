@@ -45,7 +45,7 @@ type Composer = Parameters<typeof createSubmitText>[0];
 type Pending = Parameters<typeof createPendingDelivery>[0];
 type Delivery = Omit<Pending, "options" | "submitText" | "captureLifetime" | "clientSnapshot">
   & Omit<Composer, "options" | "currentLifetime"> & { deliverySnapshot: Pending["clientSnapshot"] };
-type Interaction = Required<Pick<PromptRequestOptions, "approvals" | "openCodeState">> & {
+type Interaction = Required<Pick<PromptRequestOptions, "approvals" | "openCodeState">> & Pick<PromptRequestOptions, "lifetime"> & {
   serialize: PaneLane;
   readOnly: boolean;
   claudeTranscript: (paneId: string) => string | null;

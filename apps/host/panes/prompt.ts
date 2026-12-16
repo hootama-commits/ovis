@@ -1,4 +1,4 @@
-import type { PanePromptResponse, PromptAnswer } from "../../../packages/protocol/protocol.ts";
+import type { InteractivePrompt, PanePromptResponse, PromptAnswer } from "../../../packages/protocol/protocol.ts";
 import { paneRead, paneScrollInfo } from "../herdr/client.ts";
 import { badRequest, jsonResponse, setRequestRoute } from "../platform/http.ts";
 import { errorResponse } from "../herdr/worded-errors.ts";
@@ -7,7 +7,7 @@ import { ANSI_RE, parsedByPublicPrompt } from "../dialogs/shared.ts";
 import { SUGGESTION_READ_MS, claudeInputDraft, claudeRestoredDraft, viewportShowsLive } from "../agents/claude/claude-input.ts";
 import { agentDriver } from "../agents/agent-driver.ts";
 import { chatSent, commandOutcomes, lastChatSubmitted } from "./command-sends.ts";
-import { currentPrompt, promptChanged, type PromptRequestOptions, readPrompt, withHeldPermission, withPlanFile } from "./prompt-read.ts";
+import { cardIdIn, cardIdOut, currentPrompt, promptChanged, type PromptRequestOptions, readPrompt, withHeldPermission, withPlanFile } from "./prompt-read.ts";
 import { answerPrompt } from "./prompt-answer.ts";
 
 /**
@@ -32,13 +32,14 @@ async function restoredOnLiveScreen(paneId: string, viewport: string): Promise<s
 export async function handlePromptRequest(request: Request, url: URL, options: PromptRequestOptions = {}): Promise<Response | null> {
   if (url.pathname !== "/api/pane/prompt" && url.pathname !== "/api/pane/prompt/answer") return null;
   setRequestRoute(url.pathname);
+  const handedOut = (prompt: InteractivePrompt | null): InteractivePrompt | null => prompt && { ...prompt, id: cardIdOut(prompt.id, options.lifetime) };
   try {
     if (url.pathname === "/api/pane/prompt") {
       if (request.method !== "GET") return badRequest("method_not_allowed", "GET is required.");
       const paneId = url.searchParams.get("pane_id")?.trim();
       if (!paneId) return badRequest("missing_pane_id", "pane_id is required.");
       const cmd = cmdPending(options.approvals, paneId);
-      if (cmd) return jsonResponse({ prompt: cmdCard(cmd), suggestion: null, restored: null } satisfies PanePromptResponse);
+      if (cmd) return jsonResponse({ prompt: handedOut(cmdCard(cmd)), suggestion: null, restored: null } satisfies PanePromptResponse);
       const readSendId = chatSent.get(paneId)?.commands.at(-1)?.id;
       const read = await readPrompt(paneId, options.codexHome, options.openCodeStateDir, options.openCodeState, request.signal);
       if (read.stale) return promptChanged();
@@ -71,7 +72,7 @@ export async function handlePromptRequest(request: Request, url: URL, options: P
         : await paneScrollInfo(paneId, undefined, SUGGESTION_READ_MS).then((scroll) => (scroll?.offset_from_bottom ?? 0) > 0 ? null : found, () => null);
       const outcomes = await commandOutcomes(paneId, read.pane, read.prompt, read.screen, readSendId, options.codexHome, read.snapshot);
       return jsonResponse({
-        prompt: withHeldPermission(paneId, prompt, options.approvals),
+        prompt: handedOut(withHeldPermission(paneId, prompt, options.approvals)),
         suggestion,
         restored: box === null || agent !== "claude" ? null : await restoredOnLiveScreen(paneId, box).catch(() => null),
         ...(outcomes.length ? { outcomes: watching ? outcomes.map(({ preview: _preview, result_text: _resultText, ...outcome }) => outcome) : outcomes } : {}),
@@ -88,7 +89,9 @@ export async function handlePromptRequest(request: Request, url: URL, options: P
     if (!body || typeof body !== "object") return badRequest("invalid_answer", "The answer body is required.");
     if (typeof body.pane_id !== "string" || !body.pane_id.trim()) return badRequest("missing_pane_id", "pane_id is required.");
     if (typeof body.prompt_id !== "string" || !body.prompt_id) return badRequest("invalid_answer", "prompt_id is required.");
-    return await answerPrompt(request, body, options);
+    const promptId = cardIdIn(body.prompt_id, options.lifetime);
+    if (promptId === null) return promptChanged();
+    return await answerPrompt(request, { ...body, prompt_id: promptId }, options);
   } catch (error) {
     return errorResponse(error);
   }

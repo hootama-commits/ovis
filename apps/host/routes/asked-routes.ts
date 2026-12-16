@@ -123,7 +123,7 @@ export async function askedRoutes(route: RouteRequest): Promise<RouteAnswer> {
   }
 
   const interaction = agents.interaction({
-    serialize, readOnly, openCodeState, approvals,
+    serialize, readOnly, openCodeState, approvals, lifetime: ctx.services.bootId,
     claudeTranscript: paneId => claudeAgents.sessionOf(paneId)?.path ?? null,
     ...(options.telemetry ? { onAnswering: (paneId: string) => options.telemetry!.answering(paneId) } : {}),
   });

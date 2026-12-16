@@ -405,7 +405,7 @@ export function createPushService(options: PushServiceOptions): PushService {
       const prompt = read?.prompt ?? null;
       const actions = promptActions(prompt, read?.screen);
       const body = prompt && actions ? promptSummary(prompt) : null;
-      return prompt && actions && body !== null ? { promptId: prompt.id, body, actions } : null;
+      return prompt && actions && body !== null ? { promptId: options.cardId?.(prompt.id) ?? prompt.id, body, actions } : null;
     } catch {
       return null;
     }
