@@ -175,6 +175,28 @@ describe("MCP security primitives & arg validation", () => {
     expect(roExit).toBe(0);
     expect(seenClientOpts?.fapMode).toBe("read");
   });
+
+  it("asks the command's own Ovis only where neither --url nor OVIS_URL names a host", async () => {
+    const urls: string[] = [];
+    let asked = 0;
+    async function* emptyStdin(): AsyncGenerator<string> {}
+    const run = (argv: string[], ownHost: () => Promise<string | null>, env: Record<string, string> = {}) => runMcpCommand(argv, {
+      env,
+      stdin: emptyStdin(),
+      ownHost,
+      createClient: (opts) => {
+        urls.push(opts.url);
+        return makeFakeClient(() => Response.json({}));
+      },
+    });
+    // a settings file that cannot be read
+    const unreadable = async (): Promise<string | null> => { asked += 1; throw new Error("EACCES: permission denied"); };
+    expect(await run(["--url", "http://127.0.0.1:4190"], unreadable)).toBe(0);
+    expect(await run([], unreadable, { OVIS_URL: "http://127.0.0.1:4191" })).toBe(0);
+    expect(asked).toBe(0);
+    expect(await run([], async () => "http://127.0.0.1:4192")).toBe(0);
+    expect(urls).toEqual(["http://127.0.0.1:4190", "http://127.0.0.1:4191", "http://127.0.0.1:4192"]);
+  });
 });
 
 describe("MCP JSON-RPC 2.0 handler & surface filtering", () => {
