@@ -10,6 +10,7 @@ import { learnFromConversation } from "../lib/tabLabels.ts";
 import { statusEdgeRead } from "../lib/status.ts";
 import { forgetWaitingBaseline, waitingKey } from "../lib/sentWaiting.ts";
 import { paneStorageId } from "../../../../packages/protocol/machines.ts";
+import { PREVIEW_REPLAY_MS } from "../../../../packages/protocol/conversation.ts";
 import { readChatPosition, rememberChatPosition } from "../lib/chatScrollMemory.ts";
 import type { ConversationTurn } from "../../../../packages/protocol/protocol.ts";
 import { userFailure } from "../lib/userError.ts";
@@ -38,8 +39,14 @@ export function useConversationReads({
   useEffect(() => {
     const seen = seenSession.current;
     seenSession.current = { pane: paneId, session: agentSession };
-    if (seen.pane === paneId && seen.session !== agentSession) { setPrompt(null); setPromptPollKey((key) => key + 1); }
-    if (seen.pane === paneId && seen.session !== agentSession) setPollKey((key) => key + 1);
+    if (seen.pane === paneId && seen.session !== agentSession) {
+      if (liveStreamRef.current?.preview !== undefined) {
+        burnUnclaimedSyntheticSlot();
+        liveStreamRef.current = null;
+        setLiveStream(null);
+      }
+      setPrompt(null); setPromptPollKey((key) => key + 1); setPollKey((key) => key + 1);
+    }
   }, [paneId, agentSession]);
 
   useEffect(() => {
@@ -160,6 +167,7 @@ export function useConversationReads({
               || renderedState.current?.activity === "thinking" || renderedState.current?.activity === "working";
             const reconciled = reconcileLiveStreamOverlay(liveStreamRef.current, {
               historyId: history.current,
+              conversation,
               turns: conversation.turns,
               liveStatus: liveNow,
             });
@@ -191,7 +199,7 @@ export function useConversationReads({
         }
         showAnswerDetails(conversation);
         let next: ChatState;
-        if (conversation.source !== "scrollback") next = conversationState(conversation);
+        if (conversation.source !== "scrollback") next = conversationState(conversation, agentSession);
         else if (agent !== null) next = { source: "scrollback", turns: [], messages: [], truncated: false, hint: conversation.hint, unavailable: conversation.unavailable };
         else {
           // The reader has rejected this history. Hide it before the separate terminal
@@ -227,7 +235,7 @@ export function useConversationReads({
       setStale(false);
       conversationRefresh.stop();
     };
-  }, [paneId, pagePrompts, fetchPaneConversation, fetchPaneTranscript, conversationRefresh, visible, agent]);
+  }, [paneId, pagePrompts, fetchPaneConversation, fetchPaneTranscript, conversationRefresh, visible, agent, agent === "opencode" ? agentSession : null]);
 
   // Terminal peek keeps the transcript mounted for the return to Chat, but covers its cards.
   useEffect(() => {
@@ -265,10 +273,12 @@ export function useConversationReads({
       setLiveStream(null);
       return;
     }
+    let previewExpiry: number | undefined;
     onConversationDelta((frame) => {
       const currentTurns = renderedState.current?.turns ?? [];
       let next = applyConversationDelta(liveStreamRef.current, frame, {
         historyId: history.current,
+        conversation: lastAnswer.current,
         turnCount: currentTurns.length,
         lastTurn: currentTurns.at(-1),
       });
@@ -284,14 +294,26 @@ export function useConversationReads({
         });
       }
       if (next === null || frame.resync === true) burnUnclaimedSyntheticSlot();
-      if (next !== liveStreamRef.current && frame.reset !== true) conversationRefresh.noteDelta();
+      if (next !== liveStreamRef.current && frame.reset !== true && !frame.claude_preview && !frame.codex_preview) conversationRefresh.noteDelta();
       liveStreamRef.current = next;
       setLiveStream(next);
+      const preview = next?.preview && frame[next.preview.field];
+      if (preview && next?.preview?.bytes === preview.transcript_bytes && next.historyId === preview.history_id) {
+        window.clearTimeout(previewExpiry);
+        previewExpiry = window.setTimeout(() => {
+          if (liveStreamRef.current !== next) return;
+          burnUnclaimedSyntheticSlot();
+          liveStreamRef.current = null;
+          setLiveStream(null);
+          if (frame.codex_preview) conversationRefresh.invalidate();
+        }, 3 * PREVIEW_REPLAY_MS);
+      }
       if ((frame.reset === true && (frame.final === true || frame.resync === true)) || needsLiveStreamSync(currentTurns, next)) {
         conversationRefresh.invalidate();
       }
     });
     return () => {
+      window.clearTimeout(previewExpiry);
       onConversationDelta(null);
       burnUnclaimedSyntheticSlot();
       liveStreamRef.current = null;
@@ -308,7 +330,9 @@ export function useConversationReads({
 
   useEffect(() => {
     if ((state.source !== "scrollback" && !screenRead && !stale) || !visible || onTerminalOutput === undefined) return;
-    onTerminalOutput(() => conversationRefresh.invalidate());
+    onTerminalOutput(() => {
+      if (liveStreamRef.current?.preview?.field !== "codex_preview") conversationRefresh.invalidate();
+    });
     return () => onTerminalOutput(null);
   }, [state.source, screenRead, stale, visible, onTerminalOutput, conversationRefresh]);
 

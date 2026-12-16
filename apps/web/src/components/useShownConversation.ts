@@ -63,6 +63,7 @@ export function useShownConversation({
         || activity === "thinking" || activity === "working";
       const reconciled = reconcileLiveStreamOverlay(liveStreamRef.current, {
         historyId: history.current,
+        conversation,
         turns,
         liveStatus: liveNow,
       });
@@ -102,7 +103,7 @@ export function useShownConversation({
     if (cached !== undefined && cached.source !== "scrollback" && loadedChatTimeline() !== null) {
       history.current = cached.history_id; setHistoryId(cached.history_id);
       showAnswerDetails(cached);
-      showAnswer(cached, conversationState(cached), [], true);
+      showAnswer(cached, conversationState(cached, agentSession), [], true);
     }
   }, [paneId, machineId]);
   return { dropOlder, showAnswerDetails, showAnswer };

@@ -1,7 +1,10 @@
 import type { ConversationMetadata, ConversationTurn } from "../../../packages/protocol/protocol.ts";
-import { forgetAllCodexState, forgetCodexStateFor } from "../agents/codex/codex.ts";
+import { awaitingClaudeReply, awaitingCodexReply } from "../../../packages/protocol/conversation.ts";
+import { forgetAllCodexState, forgetCodexStateFor, rolloutThread } from "../agents/codex/codex.ts";
+import { codexPreviewTurn } from "../agents/codex/codex-transcript-parser.ts";
 import { forgetOmpBlobTypes } from "../agents/common/codex-images.ts";
 import { forgetClaudeSessionFile, forgetClaudeSessions } from "../agents/claude/claude-store.ts";
+import { claudeGeneration } from "../agents/claude/claude-generation.ts";
 import { forgetGjcPane, forgetGjcState } from "../agents/gjc/gjc-runtime.ts";
 import { forgetWindowsHeldFile } from "../platform/windows-held-file.ts";
 import { forgetOpencodeRead, forgetOpencodeState } from "../agents/opencode/opencode.ts";
@@ -45,7 +48,26 @@ export function remember<T>(map: Map<string, T>, key: string, value: T, limit: n
  * this, everything a pane ever read stays for the life of the process.
  */
 interface DevinPaneRead { sessionId: string; cwd: string; dbPath?: string | undefined }
-interface PaneReads { paths: Set<string>; sessions: Set<string>; devin: Map<string, DevinPaneRead> }
+export interface ClaudePreviewTarget {
+  path: string;
+  file: string;
+  selection: string;
+  history_id: string;
+  transcript_bytes: number;
+}
+export interface CodexPreviewTarget {
+  path: string;
+  file: string;
+  home: string;
+  terminal: string;
+  socket: string;
+  threadId: string;
+  turnId: string;
+  prompt: string;
+  history_id: string;
+  transcript_bytes: number;
+}
+interface PaneReads { paths: Set<string>; sessions: Set<string>; devin: Map<string, DevinPaneRead>; preview?: ClaudePreviewTarget; codex?: CodexPreviewTarget }
 const paneReads = new Map<string, PaneReads>();
 export const PANE_READS_MAX = 128;
 
@@ -61,6 +83,54 @@ export function rememberPaneSession(paneId: string, session: string): void {
   const reads = paneReads.get(paneId) ?? emptyPaneReads();
   reads.sessions.add(session);
   remember(paneReads, paneId, reads, PANE_READS_MAX);
+}
+
+export function rememberClaudePreviewTarget(paneId: string, session: string, path: string, answer: RecognizedConversation): void {
+  const reads = paneReads.get(paneId);
+  if (!reads || answer.transcript_bytes === undefined) return;
+  const revision = transcriptRevisions.get(path);
+  const selection = claudeGeneration(paneId, session);
+  if (!revision || revision.size !== answer.transcript_bytes || !selection || !awaitingClaudeReply(answer.turns.at(-1))) {
+    delete reads.preview;
+    return;
+  }
+  const file = `${revision.identity}:${revision.size}:${revision.changed}`;
+  if (reads.preview?.file === file && reads.preview.selection === selection && reads.preview.history_id === answer.history_id && reads.preview.path === path) return;
+  reads.preview = { path, file, selection, history_id: answer.history_id, transcript_bytes: revision.size };
+}
+
+export function claudePreviewTarget(paneId: string, path: string, file: string): ClaudePreviewTarget | undefined {
+  const target = paneReads.get(paneId)?.preview;
+  return target?.path === path && target.file === file && target.selection === claudeGeneration(paneId) ? target : undefined;
+}
+
+export function rememberCodexPreviewTarget(paneId: string, terminal: string, socket: string, home: string, path: string, answer: RecognizedConversation): void {
+  const reads = paneReads.get(paneId);
+  if (!reads || answer.transcript_bytes === undefined) return;
+  const last = answer.turns.at(-1);
+  const turnId = codexPreviewTurn(last);
+  const threadId = rolloutThread(path);
+  const revision = transcriptRevisions.get(path);
+  if (!turnId || !threadId || !revision || revision.size !== answer.transcript_bytes || !awaitingCodexReply(last)) {
+    delete reads.codex;
+    return;
+  }
+  const file = `${revision.identity}:${revision.size}:${revision.changed}`;
+  const held = reads.codex;
+  if (held?.file === file && held.turnId === turnId && held.socket === socket && held.terminal === terminal &&
+    held.home === home && held.path === path && held.history_id === answer.history_id) return;
+  const part = last?.role === "user" && last.parts.length === 1 ? last.parts[0] : undefined;
+  const prompt = part?.kind === "text" && part.text.length <= 8192 ? part.text : "";
+  reads.codex = { path, home, file, terminal, socket, threadId, turnId, prompt, history_id: answer.history_id, transcript_bytes: revision.size };
+}
+
+export function codexPreviewTarget(paneId: string): CodexPreviewTarget | undefined {
+  return paneReads.get(paneId)?.codex;
+}
+
+export function forgetCodexPreviewTarget(paneId: string, target: CodexPreviewTarget): void {
+  const reads = paneReads.get(paneId);
+  if (reads?.codex === target) delete reads.codex;
 }
 
 export function rememberPaneDevin(paneId: string, sessionId: string, cwd: string, dbPath?: string): void {
