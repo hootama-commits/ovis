@@ -165,7 +165,7 @@ export type ClientMessage =
    * `pending_target` (feature "pending-target") binds a queued or held agent-only message and its saved resend to the
    * conversation selected when the user pressed Send. The queue checks it before acceptance and delivery.
    * `queue_agent` requests native delivery of an agent-only follow-up. The host verifies the named
-   * foreground agent and chooses its queue keys. Claude and session-bound Codex also require `pending_target`.
+   * foreground agent and chooses its queue keys. Claude, OpenCode and session-bound Codex require `pending_target`.
    * Older hosts ignore the hint and keep the message in the ordinary Ovis queue.
    * `command_key`: UUID of a draft send, kept across manual retries until edited or acknowledged.
    * The WebSocket upgrade's optional `receipt_resume_id` identifies the browser even before attach.
