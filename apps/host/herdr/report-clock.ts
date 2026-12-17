@@ -26,10 +26,14 @@ type Dropped = { readonly askedAt: number; readonly answeredAt: number };
  */
 type Pane = { reads: ReportRead[]; dropped?: Dropped; followers: Set<Follower>; lastAt: number; terminals?: Terminals };
 /**
- * The terminals herdr's reads of a pane ID named, each with when the latest read naming it was asked (a few, the latest;
- * `partial`: older ones were let go, so who was there before them is not known).
+ * The terminals herdr's reads of a pane ID named, each with when the latest read naming it was asked and, as one answer
+ * names every pane at one ask, the report clock as it was told (so no two are ever ordered the same). A few, the latest;
+ * `partial`: older ones were let go, or an answer that could not be told for certain was counted here, so who was in the
+ * pane ID is not known.
  */
-type Terminals = { readonly named: ReadonlyMap<string, number>; readonly partial: boolean };
+type Named = { readonly askedAt: number; readonly seq: number };
+type Terminals = { readonly named: ReadonlyMap<string, Named>; readonly partial: boolean };
+const later = (a: Named, b: Named): boolean => a.askedAt > b.askedAt || (a.askedAt === b.askedAt && a.seq > b.seq);
 const KEPT_TERMINALS = 8;
 const panes = new Map<string, Pane>();
 /** Panes herdr showed gone, kept a while for sends already under way that pin them later; the oldest go first. */
@@ -108,21 +112,21 @@ function moved(paneId: string, after: number, flight: Flight | undefined): { rea
  */
 function stayedFrom(terminals: Terminals | undefined, askedAt: number): string | undefined {
   if (!terminals || terminals.partial) return undefined;
-  let before: [string, number] | undefined;
+  let before: [string, Named] | undefined;
   const after = new Set<string>();
   for (const [id, at] of terminals.named) {
-    if (at > askedAt) after.add(id);
-    else if (!before || at > before[1]) before = [id, at];
+    if (at.askedAt > askedAt) after.add(id);
+    else if (!before || later(at, before[1])) before = [id, at];
   }
   if (!before) return undefined;
   return after.size === 0 || (after.size === 1 && after.has(before[0])) ? before[0] : undefined;
 }
 
 function named(terminals: Terminals | undefined, id: string, askedAt: number): Terminals {
-  const all = new Map(terminals?.named ?? []);
-  all.set(id, Math.max(all.get(id) ?? askedAt, askedAt));
+  const all = new Map(terminals?.named ?? []), now = { askedAt, seq: reportClock() }, was = all.get(id);
+  all.set(id, was && later(was, now) ? was : now);
   if (all.size <= KEPT_TERMINALS) return { named: all, partial: terminals?.partial ?? false };
-  const latest = [...all].sort((a, b) => b[1] - a[1]).slice(0, KEPT_TERMINALS);
+  const latest = [...all].sort((a, b) => (later(a[1], b[1]) ? -1 : 1)).slice(0, KEPT_TERMINALS);
   return { named: new Map(latest), partial: true };
 }
 
@@ -143,11 +147,16 @@ export function releaseMoves(flight: Flight): void {
   flight.moves.length = 0;
 }
 
-function told(paneId: string, read: ReportRead, terminal: string | undefined): void {
-  // an answer to a read asked before herdr told the pane ended is of that pane: it rebuilds no log
-  if ((closed.get(paneId) ?? -Infinity) > read.startedAt) return;
+/**
+ * `asked`: the read asked for this pane ID (an answer to it asked before herdr told the pane ended is of that pane, and rebuilds
+ * no log); else it is of a pane that moved here since, whatever ended here before. `certain`: who the answer is about is
+ * known, so its terminal is this pane ID's; one that is not marks the ID's names unknown.
+ */
+function told(paneId: string, read: ReportRead, terminal: string | undefined, asked: boolean, certain: boolean): void {
+  if (asked && (closed.get(paneId) ?? -Infinity) > read.startedAt) return;
   const pane = paneOf(paneId);
-  if (terminal) pane.terminals = named(pane.terminals, terminal, read.startedAt);
+  if (!certain) pane.terminals = { named: pane.terminals?.named ?? new Map(), partial: true };
+  else if (terminal) pane.terminals = named(pane.terminals, terminal, read.startedAt);
   pane.lastAt = Math.max(pane.lastAt, read.endedAt);
   keep(pane, read);
   // a read asked before a follower's send arrived is not judged for it, live as in replay
@@ -163,11 +172,11 @@ function told(paneId: string, read: ReportRead, terminal: string | undefined): v
 export function tellReport(paneId: string, read: ReportRead, terminal?: string | null, flight?: Flight): void {
   const id = typeof terminal === "string" && terminal !== "" ? terminal : undefined;
   const hop = moved(paneId, read.startedAt, flight);
-  if (!hop.first) return told(paneId, read, id);
+  if (!hop.first) return told(paneId, read, id, true, true);
   const leaver = stayedFrom(hop.first.terminals, read.startedAt);
   const certain = id !== undefined && leaver !== undefined;
-  if (!certain || id === leaver) told(hop.pane, read, id);
-  if (!certain || id !== leaver) told(paneId, read, id);
+  if (!certain || id === leaver) told(hop.pane, read, id, false, certain);
+  if (!certain || id !== leaver) told(paneId, read, id, true, certain);
 }
 
 /**
@@ -239,7 +248,8 @@ export function moveReports(from: string, to: string): void {
   for (const read of merged) keep(target, read);
   // a snapshot asked before the move, that cannot show the new ID yet, does not end it
   target.lastAt = Math.max(target.lastAt, live?.lastAt ?? 0, made.at);
-  for (const [terminal, askedAt] of source.terminals?.named ?? []) target.terminals = named(target.terminals, terminal, askedAt);
+  // the pane ID holds the pane that moved in: the names its own reads gave, never a former occupant's
+  if (source.terminals) target.terminals = source.terminals; else delete target.terminals;
 }
 
 /**

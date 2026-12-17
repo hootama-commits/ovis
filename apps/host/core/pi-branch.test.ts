@@ -26,6 +26,7 @@ import { createPendingDelivery, FIRST_MESSAGE_OWNER } from "./pending.ts";
 import { createSubmitText } from "./composer.ts";
 import { SessionManager } from "./session-manager.ts";
 import { piTarget } from "./pi-target.ts";
+import { forgetReports } from "../herdr/report-clock.ts";
 import { submitNotTyped } from "../../../packages/protocol/submit-outcome.ts";
 
 const unix = it.skipIf(process.platform === "win32");
@@ -3344,6 +3345,112 @@ unix.each(r8Situations.flatMap(situation => (["steer", "saved"] as const).flatMa
     await retry;
     await serialize("q", () => {});
     expect(writes).toEqual(problem === "silent" || problem === "restored" ? ["paste:A", "Enter:A"] : []);
+  },
+);
+
+// --- review r9 of #6972: a destination's close, and a former occupant's name, never decide a mover's late answer ---
+
+/** A held message at p whose Send now's lookup asks herdr for \`asked\`, held until \`answer\` releases it with \`old\`. */
+async function lateLookup(action: "steer" | "saved", asked: string) {
+  const resolve = pi.piTranscriptPath;
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  const report = f.pane.agent_session!;
+  f.pane.agent_session = null;
+  const writes: string[] = [];
+  const { delivery, owner, serialize, block, frames, page } = writer(writes, f.snapshot);
+  cleanup.push(piWrites(f, writes));
+  await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" });
+  const row = delivery.pending.list(owner, "p")[0]!;
+  const who = action === "saved" ? page(crypto.randomUUID()) : owner;
+  const send = (pane_id: string, id: number) => action === "saved"
+    ? delivery.pendingFrames.submit(who, { ...firstFrame, pane_id, id, delivery: "immediate", resend_id: row.id, resend_generation: id - 2 })
+    : delivery.pendingFrames["pending-action"](who, { type: "pending-action", id, pane_id, action: "steer", pending_id: row.id });
+  const asks = Promise.withResolvers<void>(), release = Promise.withResolvers<HerdrPane>();
+  f.lookup.mockImplementationOnce((id, dir, opts) => resolve(id, dir, opts));
+  spyOn(client, "agentGet").mockImplementationOnce(async pane_id => {
+    expect(pane_id).toBe(asked);
+    asks.resolve();
+    return await release.promise as never;
+  });
+  spyOn(client, "paneProcessInfo").mockImplementation(async pane_id => {
+    if (pane_id === asked) throw new client.HerdrError("pane_not_found", "gone");
+    return { pane_id, shell_pid: 41000, foreground_processes: [...f.front] };
+  });
+  const moveTo = (from: string, to: string) => {
+    f.pane.pane_id = to;
+    delivery.movePendingPane(from, to);
+    for (const client_ of new Set([who, owner])) {
+      const info = client_.data.attached.get(from);
+      client_.data.attached.delete(from);
+      if (info) client_.data.attached.set(to, info);
+    }
+  };
+  return { f, report, writes, frames, serialize, block, send, asks: asks.promise, release, moveTo, delivery };
+}
+
+/** Releases the late answer (\`late\`: before the retry, or during it) and expects the retry to type nothing. */
+async function lateThenRetry(h: Awaited<ReturnType<typeof lateLookup>>, attempt: Promise<unknown>, from: string, at: string, problem: string) {
+  const old = { ...h.f.pane, pane_id: from, terminal_id: "p", agent_session: problem.startsWith("late sighting") ? h.report : { ...h.report, value: h.f.path + ".other" } } as HerdrPane;
+  if (problem.startsWith("late sighting")) h.release.resolve(old);
+  await attempt;
+  await h.serialize(from, () => {});
+  expect(h.writes).toEqual([]);
+  if (problem.startsWith("late conflict")) h.f.pane.agent_session = h.report;
+  const lane = Promise.withResolvers<void>();
+  h.block(lane.promise);
+  const retry = h.send(at, 3);
+  await Promise.resolve();
+  expect(await h.f.lookup.mock.results[2]?.value).toMatchObject({ selection: { leaf: "A" } });
+  if (problem.startsWith("late conflict")) h.release.resolve(old);
+  lane.resolve();
+  await retry;
+  await h.serialize(at, () => {});
+  expect(h.writes).toEqual([]);
+}
+
+// herdr closes pane q while the Send now's lookup of p is out, then moves p to q (directly, or by way of x): the late answer
+// is the mover's, and q's close says nothing about it
+unix.each((["move p to q", "move p via x to q", "show a replacement at p first"] as const).flatMap(how => (["steer", "saved"] as const).flatMap(action =>
+  (["late sighting then missing report", "late conflict during retry"] as const).map(problem => [how, action, problem] as const))))(
+  "Pi Send now keeps a late answer of its pane moved into a pane ID herdr closed meanwhile (%s, %s, %s)", async (how, action, problem) => {
+    const h = await lateLookup(action, "p");
+    await answered(async () => ({ panes: [{ ...h.f.pane }, { ...h.f.pane, pane_id: "q", terminal_id: "tq", agent: "claude", agent_session: null }] }) as unknown as SessionSnapshot);
+    const lane = Promise.withResolvers<void>();
+    h.block(lane.promise);
+    const attempt = h.send("p", 2);
+    await h.asks;
+    forgetReports("q");
+    if (how === "show a replacement at p first") await answered(async () => ({ panes: [{ ...h.f.pane, terminal_id: "other", agent_session: null }] }) as unknown as SessionSnapshot);
+    if (how === "move p via x to q") { h.moveTo("p", "x"); h.moveTo("x", "q"); } else h.moveTo("p", "q");
+    lane.resolve();
+    await lateThenRetry(h, attempt, "p", "q", problem);
+  },
+);
+
+// a roster asked before the moves answers once q's former occupant (never read before) moved to x; then Pi moves p to q and,
+// during its Send now's lookup of q, on to r: that roster's name for q is the former occupant's and decides nothing for Pi
+unix.each((["p first", "q first"] as const).flatMap(order => (["steer", "saved"] as const).flatMap(action =>
+  (["late sighting then missing report", "late conflict during retry"] as const).map(problem => [order, action, problem] as const))))(
+  "Pi Send now keeps a late answer of its pane moved on while a roster naming the former occupant came late (%s, %s, %s)", async (order, action, problem) => {
+    const h = await lateLookup(action, "q");
+    const rosterAnswer = Promise.withResolvers<void>();
+    const panes = () => {
+      const shown = [{ ...h.f.pane, pane_id: "p", terminal_id: "p" }, { ...h.f.pane, pane_id: "q", terminal_id: "tq", agent: "claude", agent_session: null }];
+      return order === "q first" ? shown.reverse() : shown;
+    };
+    const late = answered(async () => { await rosterAnswer.promise; return { panes: panes() } as unknown as SessionSnapshot; });
+    h.delivery.movePendingPane("q", "x");
+    rosterAnswer.resolve();
+    await late;
+    h.moveTo("p", "q");
+    const lane = Promise.withResolvers<void>();
+    h.block(lane.promise);
+    const attempt = h.send("q", 2);
+    await h.asks;
+    h.moveTo("q", "r");
+    lane.resolve();
+    await lateThenRetry(h, attempt, "q", "r", problem);
   },
 );
 
