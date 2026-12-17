@@ -153,32 +153,13 @@ it("keeps herdr's moves only in what is in flight across them, and none once tha
   expect(flight.moves).toHaveLength(0);
 });
 
-it("tells an answer asked before herdr moved its pane by the terminal it names (p -> q, then r -> p)", () => {
-  const original = crypto.randomUUID(), away = crypto.randomUUID();
-  const resident = send();
-  resident.pin();
-  tellReport(resident.pane, read(report()), "terminal-r");
-  tellReport(original, read(null), "terminal-p");
-  // a snapshot asked now, answered after both moves
-  const asked = reportClock(), flight = holdMoves(asked);
-  moveReports(original, away);
-  moveReports(resident.pane, original);
-  // what it says of the original ID names the first terminal: the moved pane's, at its new ID, never the resident's
-  tellReport(original, read({ ...report(), value: "/elsewhere" }, asked), "terminal-p", flight);
-  expect(piPinLost(resident.identity)).toBe(false);
-  // naming the resident's own terminal, it is the resident's
-  tellReport(original, read(null, asked), "terminal-r", flight);
-  expect(piPinLost(resident.identity)).toBe(true);
-  releaseMoves(flight);
-});
-
 it("rebuilds no log from an answer to a read asked before herdr told the pane closed", () => {
   const before = reportLogsKept();
   for (let pane = 0; pane < 1500; pane++) {
     const id = crypto.randomUUID(), asked = reportClock();
     tellReport(id, read(null));
     forgetReports(id);
-    tellReport(id, read(report(), asked), "t-" + id);
+    tellReport(id, read(report(), asked));
   }
   expect(reportLogsKept()).toBe(before);
 });

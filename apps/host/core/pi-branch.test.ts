@@ -3063,14 +3063,15 @@ unix.each(["reuse 62", "reuse 62, changed path", "reuse 62, stable", "reuse 62, 
       },
     });
     await h.finish(variant, stable, async () => { late.resolve(); await lateAnswer; });
-    expect(h.writes).toEqual(stable ? ["paste:A", "Enter:A"] : []);
+    // an answer asked before the move counts for both IDs (Known limits): the occupant's report shown late holds it too
+    expect(h.writes).toEqual(stable && !variant.startsWith("late reused,") ? ["paste:A", "Enter:A"] : []);
   },
 );
 
 // herdr shows p's new occupant, which moves to r, and a third pane moving back and forth many times; or a snapshot asked
 // before the move answers after it with the new occupant naming another file
 unix.each(["62, lost", "63, lost", "64, lost", "63, changed path", "63, unchanged", "63, branch B", "late", "early", "late, silent", "late, no reuse"] as const)(
-  "Pi resend after its pane moved and its old ID was reused is judged on its own pane's reads (%s)", async mode => {
+  "Pi resend after its pane moved and its old ID was reused (%s)", async mode => {
     const others: HerdrPane[] = [];
     const count = Number.parseInt(mode, 10), lateMode = Number.isNaN(count);
     const delay = Promise.withResolvers<void>();
@@ -3110,7 +3111,8 @@ unix.each(["62, lost", "63, lost", "64, lost", "63, changed path", "63, unchange
     });
     await h.finish(mode.endsWith("changed path") ? "changed path" : mode.endsWith("branch B") ? "branch B" : "", !mode.endsWith("lost") && !mode.endsWith("changed path") && !mode.endsWith("branch B"),
       async () => { delay.resolve(); await late; });
-    expect(h.writes).toEqual(lateMode || mode.endsWith("unchanged") ? ["paste:A", "Enter:A"] : []);
+    // an answer asked before the move counts for both IDs (Known limits): one shown late after the move holds it too
+    expect(h.writes).toEqual(mode === "early" || mode.endsWith("no reuse") || mode.endsWith("unchanged") ? ["paste:A", "Enter:A"] : []);
   },
 );
 
@@ -3178,9 +3180,8 @@ unix.each(["62", "63", "64", "63, changed path", "63, stable", "63, branch B", "
 
 // --- review r7 of #6972 (Codex replay own.ts): a late answer is told by the terminal it describes ---
 
-// A send's lookup asks herdr for pane p; herdr moves the pane p -> q before answering, with the moved terminal's report. That
-// answer is the moved pane's, wherever it went: a retry at q without the report is held. An answer naming another terminal (a
-// new occupant of p) never touches it.
+// A send's lookup asks herdr for pane p; herdr moves the pane p -> q before answering. That answer may be the moved pane's or
+// a new occupant's of p, so it counts for both: a retry at q without the report, or with another, is held.
 unix.each(["steer", "saved", "steer, roster", "saved, roster", "steer, early", "steer, silent", "steer, restored", "steer, branch B", "steer, conflict",
   "saved, conflict", "steer, new occupant", "saved, new occupant"] as const)("Pi Send now after an answer for the pane's old ID came late (%s)", async mode => {
   const resolve = pi.piTranscriptPath;
@@ -3247,7 +3248,8 @@ unix.each(["steer", "saved", "steer, roster", "saved, roster", "steer, early", "
   retryLane.resolve();
   await retry;
   await serialize("q", () => {});
-  expect(writes).toEqual(/silent|restored|new occupant/.test(mode) ? ["paste:A", "Enter:A"] : []);
+  // a late answer of the old ID counts for both IDs (Known limits), also one naming a new occupant's terminal
+  expect(writes).toEqual(/silent|restored/.test(mode) ? ["paste:A", "Enter:A"] : []);
 });
 
 // --- review r8 of #6972 (Codex replays own8.ts and the confirmation variants): a late answer that cannot be told for
@@ -3476,44 +3478,100 @@ unix.each((["steer", "saved"] as const).flatMap(action =>
   },
 );
 
+type MovedSetup = { p: Record<string, unknown>; q: Record<string, unknown>; atQ: Record<string, unknown>; nextP: Record<string, unknown>;
+  show: (...shown: object[]) => Promise<unknown>; shot: (shown: object[]) => SessionSnapshot; move: (to: string) => void; close: (id: string) => void;
+  delivery: ReturnType<typeof writer>["delivery"] };
+const movedProblems = ["late sighting then missing report", "late conflict during retry", "always silent", "report restored", "branch B"] as const;
+/**
+ * Codex's round-10 and -11 replay: a held message at p, the panes herdr shows and moves (\`prepare\`), then a Send now whose
+ * lookup of the pane's ID now is answered late while Pi moves on to r, and a retry there.
+ */
+async function replayMovedRetry(prepare: (setup: MovedSetup) => Promise<void>, action: "Send now" | "saved copy", problem: typeof movedProblems[number]) {
+  for (const id of ["p", "q", "x", "r"]) forgetReports(id);
+  const resolve = pi.piTranscriptPath;
+  const f = await fixture();
+  const report = f.pane.agent_session!;
+  f.pane.agent_session = null;
+  f.pane.agent_status = "idle";
+  const p: Record<string, unknown> = { ...f.pane }, q: Record<string, unknown> = { ...p, pane_id: "q", terminal_id: "tq", agent: "claude" };
+  const atQ = { ...p, pane_id: "q" };
+  const nextP: Record<string, unknown> = { ...q, pane_id: "p", terminal_id: "replacement" };
+  const shot = (shown: object[]) => ({ panes: shown.map(pane => ({ ...pane })), agents: shown.map(pane => ({ ...pane })) }) as unknown as SessionSnapshot;
+  const show = (...shown: object[]) => answered(async () => shot(shown));
+  const writes: string[] = [];
+  const { delivery, owner, serialize, block, frames, page } = writer(writes, f.snapshot);
+  cleanup.push(piWrites(f, writes));
+  await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" });
+  const row = delivery.pending.list(owner, "p")[0]!;
+  expect(row.state).toBe("held");
+  const saved = action === "saved copy", who = saved ? page(crypto.randomUUID()) : owner;
+  const send = (pane_id: string, id: number) => saved
+    ? delivery.pendingFrames.submit(who, { ...firstFrame, pane_id, id, delivery: "immediate", resend_id: row.id, resend_generation: id - 2 })
+    : delivery.pendingFrames["pending-action"](who, { type: "pending-action", pane_id, id, action: "steer", pending_id: row.id });
+  const move = (to: string) => {
+    const from = f.pane.pane_id;
+    f.pane.pane_id = to;
+    delivery.movePendingPane(from, to);
+    for (const client_ of new Set([owner, who])) {
+      const attached = client_.data.attached.get(from);
+      client_.data.attached.delete(from);
+      if (attached) client_.data.attached.set(to, attached);
+    }
+  };
+  const close = (id: string) => { delivery.pending.forget(id); forgetReports(id); };
+  await prepare({ p, q, atQ, nextP, show, shot, move, close, delivery });
+  const asked = f.pane.pane_id, conflict = problem === "late conflict during retry";
+  const old = { ...f.pane, agent_session: problem === "always silent" ? null : conflict ? { ...report, value: f.path + ".other" } : report };
+  const gate = Promise.withResolvers<void>(), started = Promise.withResolvers<string>(), reply = Promise.withResolvers<void>();
+  block(gate.promise);
+  f.lookup.mockImplementationOnce((id, dir, opts) => resolve(id, dir, opts));
+  const get = spyOn(client, "agentGet").mockImplementationOnce(async id => {
+    started.resolve(id);
+    await reply.promise;
+    return old as never;
+  });
+  spyOn(client, "paneProcessInfo").mockImplementation(async pane_id => {
+    if (pane_id === asked) throw new client.HerdrError("pane_not_found", "gone");
+    return { pane_id, shell_pid: 41000, foreground_processes: [...f.front] };
+  });
+  const attempt = send(asked, 2);
+  expect(await started.promise).toBe(asked);
+  move("r");
+  const answer = async () => {
+    reply.resolve();
+    expect(await f.lookup.mock.results[1]?.value).toBeNull();
+    expect(get).toHaveBeenCalledTimes(1);
+  };
+  if (!conflict) await answer();
+  gate.resolve();
+  await attempt;
+  await serialize(asked, () => {});
+  expect(replyTo(frames, 2)).toMatchObject({ ok: false });
+  expect(writes).toEqual([]);
+  if (conflict || problem === "report restored") f.pane.agent_session = report;
+  if (problem === "branch B") await f.select(f.b);
+  const lane = Promise.withResolvers<void>();
+  block(lane.promise);
+  const retry = send(f.pane.pane_id, 3);
+  await Promise.resolve();
+  expect(await f.lookup.mock.results[2]?.value).toMatchObject({ selection: { leaf: problem === "branch B" ? "B" : "A" } });
+  if (conflict) await answer();
+  lane.resolve();
+  await retry;
+  await serialize(f.pane.pane_id, () => {});
+  const safe = problem === "always silent" || problem === "report restored";
+  expect(writes).toEqual(safe ? ["paste:A", "Enter:A"] : []);
+  if (!safe) expect(replyTo(frames, 3)).toMatchObject({ code: "pending_target_changed" });
+}
+const movedMatrix = <T extends string>(setups: readonly T[]) =>
+  setups.flatMap(how => (["Send now", "saved copy"] as const).flatMap(action => movedProblems.map(problem => [how, action, problem] as const)));
+
 const r10Setups = ["show Pi at q and replacement at p", "show replacement at p and Pi at q", "show replacement at p alone", "show only Pi at q",
   "show both, then refresh q after move", "show both, move p via x", "show both, close p after move", "show both, close old q before roster",
   "show both, second roster shows q alone", "show both, empty roster before move", "show both, old q moved to x first",
   "show both, omit replacement terminal", "show both, same terminal at p through move"] as const;
-const r10Problems = ["late sighting then missing report", "late conflict during retry", "always silent", "report restored", "branch B"] as const;
-unix.each(r10Setups.flatMap(how => (["Send now", "saved copy"] as const).flatMap(action => r10Problems.map(problem => [how, action, problem] as const))))(
-  "Pi resend after a roster ahead of herdr's move notice, then a move during its lookup (%s, %s, %s)", async (how, action, problem) => {
-    for (const id of ["p", "q", "x", "r"]) forgetReports(id);
-    const resolve = pi.piTranscriptPath;
-    const f = await fixture();
-    const report = f.pane.agent_session!;
-    f.pane.agent_session = null;
-    f.pane.agent_status = "idle";
-    const p = { ...f.pane }, q = { ...p, pane_id: "q", terminal_id: "tq", agent: "claude" };
-    const atQ = { ...p, pane_id: "q" };
-    const nextP: Record<string, unknown> = { ...q, pane_id: "p", terminal_id: "replacement" };
-    const show = (...shown: object[]) => answered(async () => ({ panes: shown.map(pane => ({ ...pane })), agents: shown.map(pane => ({ ...pane })) }) as unknown as SessionSnapshot);
-    const writes: string[] = [];
-    const { delivery, owner, serialize, block, frames, page } = writer(writes, f.snapshot);
-    cleanup.push(piWrites(f, writes));
-    await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" });
-    const row = delivery.pending.list(owner, "p")[0]!;
-    expect(row.state).toBe("held");
-    const saved = action === "saved copy", who = saved ? page(crypto.randomUUID()) : owner;
-    const send = (pane_id: string, id: number) => saved
-      ? delivery.pendingFrames.submit(who, { ...firstFrame, pane_id, id, delivery: "immediate", resend_id: row.id, resend_generation: id - 2 })
-      : delivery.pendingFrames["pending-action"](who, { type: "pending-action", pane_id, id, action: "steer", pending_id: row.id });
-    const move = (to: string) => {
-      const from = f.pane.pane_id;
-      f.pane.pane_id = to;
-      delivery.movePendingPane(from, to);
-      for (const client_ of new Set([owner, who])) {
-        const attached = client_.data.attached.get(from);
-        client_.data.attached.delete(from);
-        if (attached) client_.data.attached.set(to, attached);
-      }
-    };
-    const close = (id: string) => { delivery.pending.forget(id); forgetReports(id); };
+unix.each(movedMatrix(r10Setups))("Pi resend after a roster ahead of herdr's move notice, then a move during its lookup (%s, %s, %s)", (how, action, problem) =>
+  replayMovedRetry(async ({ p, q, atQ, nextP, show, move, close, delivery }) => {
     if (how.includes("old q moved")) { await show(p, q); delivery.movePendingPane("q", "x"); }
     if (how.includes("close old q")) { await show(p, q); close("q"); }
     if (how.includes("omit replacement")) delete nextP.terminal_id;
@@ -3528,48 +3586,159 @@ unix.each(r10Setups.flatMap(how => (["Send now", "saved copy"] as const).flatMap
     move("q");
     if (how.includes("refresh q")) await show(atQ, nextP);
     if (how.includes("close p after")) close("p");
-    const asked = f.pane.pane_id, conflict = problem === "late conflict during retry";
-    const old = { ...f.pane, agent_session: problem === "always silent" ? null : conflict ? { ...report, value: f.path + ".other" } : report };
-    const gate = Promise.withResolvers<void>(), started = Promise.withResolvers<string>(), reply = Promise.withResolvers<void>();
-    block(gate.promise);
-    f.lookup.mockImplementationOnce((id, dir, opts) => resolve(id, dir, opts));
-    const get = spyOn(client, "agentGet").mockImplementationOnce(async id => {
-      started.resolve(id);
-      await reply.promise;
-      return old as never;
-    });
-    spyOn(client, "paneProcessInfo").mockImplementation(async pane_id => {
-      if (pane_id === asked) throw new client.HerdrError("pane_not_found", "gone");
-      return { pane_id, shell_pid: 41000, foreground_processes: [...f.front] };
-    });
-    const attempt = send(asked, 2);
-    expect(await started.promise).toBe(asked);
-    move("r");
-    const answer = async () => {
-      reply.resolve();
-      expect(await f.lookup.mock.results[1]?.value).toBeNull();
-      expect(get).toHaveBeenCalledTimes(1);
-    };
-    if (!conflict) await answer();
-    gate.resolve();
-    await attempt;
-    await serialize(asked, () => {});
-    expect(replyTo(frames, 2)).toMatchObject({ ok: false });
-    expect(writes).toEqual([]);
-    if (conflict || problem === "report restored") f.pane.agent_session = report;
-    if (problem === "branch B") await f.select(f.b);
+  }, action, problem));
+
+// --- review r11 of #6972 (Codex replays r11-moves.ts, r11-repro.ts, r11-notices.ts): no terminal names carried across moves ---
+
+const r11Setups = ["late p then old q", "late old q then p", "late old q alone", "late p then old q, via x", "late p then old q, show Pi before move",
+  "late p then old q, show Pi after move", "late p then old q, show both new before move", "late p then old q, refresh after late roster",
+  "late p then old q, old q already known", "late p then old q, old q closes", "late p then old q, old q moves out",
+  "late p then old q, known old q moves out", "late p then old q, absent before move", "late p then old q, absent after reply",
+  "late p then old q, absent then refresh", "late p then old q, same name", "late p then old q, unnamed destination",
+  "late p then old q, unnamed source", "late replacement then Pi", "late Pi then replacement", "partial source only", "partial destination only",
+  "many source names", "many destination names", "p replaced twice, Pi at q", "p replaced twice, q absent", "both names disagree, two hops",
+  "both names disagree, round trip", "both names disagree, old p closed", "both names disagree, both omitted",
+  "both names disagree, refresh after move", "both names disagree, q only after move"] as const;
+unix.each(movedMatrix(r11Setups))("Pi resend after a late roster across a move, then a move during its lookup (%s, %s, %s)", (how, action, problem) =>
+  replayMovedRetry(async ({ p, q, atQ, nextP, show, shot, move, close, delivery }) => {
+    if (how.startsWith("late ")) {
+      if (how.includes("old q already known") || how.includes("known old q moves out")) await show(p, q);
+      if (how.endsWith("unnamed source")) delete p.terminal_id;
+      if (how.endsWith("unnamed destination")) delete q.terminal_id;
+      if (how.endsWith("same name")) q.terminal_id = p.terminal_id;
+      const before = shot(how.startsWith("late old q alone") ? [q] : how.startsWith("late old q then p") ? [q, p]
+        : how.startsWith("late replacement") ? [nextP, atQ] : how.startsWith("late Pi") ? [atQ, nextP] : [p, q]);
+      const lane = Promise.withResolvers<void>();
+      const pending = answered(async () => { await lane.promise; return before; });
+      if (how.includes("old q closes")) close("q");
+      if (how.includes("old q moves out")) delivery.movePendingPane("q", "x");
+      if (how.includes("absent before")) await show();
+      if (how.includes("show Pi before")) await show(atQ);
+      if (how.includes("show both new")) await show(nextP, atQ);
+      if (how.includes("via x")) move("x");
+      move("q");
+      if (how.includes("show Pi after")) await show(atQ);
+      lane.resolve();
+      await pending;
+      if (how.includes("absent after") || how.includes("absent then")) await show();
+      if (how.includes("refresh")) await show(atQ);
+      return;
+    }
+    if (how.startsWith("partial")) {
+      const id = how.includes("source") ? "p" : "q";
+      const lane = Promise.withResolvers<void>();
+      const pending = answered(async () => { await lane.promise; return shot([{ ...p, pane_id: id, terminal_id: "" }]); });
+      if (id === "q") delivery.movePendingPane("q", "x");
+      else { move("x"); move("p"); }
+      lane.resolve();
+      await pending;
+    } else if (how.startsWith("many")) {
+      for (let name = 0; name < 10; name++) await show({ ...q, pane_id: how.includes("source") ? "p" : "q", terminal_id: "other-" + name });
+    } else if (how.includes("twice")) {
+      await show({ ...nextP, terminal_id: "another" });
+      if (how.includes("absent")) await show(nextP);
+      else await show(nextP, atQ);
+    } else {
+      await show(p, q);
+      await show(nextP, atQ);
+    }
+    if (how.includes("two hops")) move("x");
+    move("q");
+    if (how.includes("round trip")) { move("p"); move("q"); }
+    if (how.includes("old p closed")) close("p");
+    if (how.includes("both omitted")) await show();
+    if (how.includes("refresh")) await show(atQ, nextP);
+    if (how.includes("q only")) await show(atQ);
+  }, action, problem));
+
+/** A late Send now answer of q (Pi's terminal), before the retry or during it; then the retry at r types nothing. */
+async function retryAtR(h: Awaited<ReturnType<typeof lateLookup>>, attempt: Promise<unknown>, problem: string) {
+  const conflict = problem.startsWith("late conflict");
+  const answer = async () => {
+    h.release.resolve({ ...h.f.pane, pane_id: "q", terminal_id: "p", agent_session: conflict ? { ...h.report, value: h.f.path + ".other" } : h.report } as HerdrPane);
+    expect(await h.f.lookup.mock.results[1]?.value).toBeNull();
+  };
+  if (!conflict) await answer();
+  await attempt;
+  await h.serialize("q", () => {});
+  expect(replyTo(h.frames, 2)).toMatchObject({ ok: false });
+  expect(h.writes).toEqual([]);
+  if (conflict) h.f.pane.agent_session = h.report;
+  const lane = Promise.withResolvers<void>();
+  h.block(lane.promise);
+  const retry = h.send("r", 3);
+  await Promise.resolve();
+  expect(await h.f.lookup.mock.results[2]?.value).toMatchObject({ selection: { leaf: "A" } });
+  if (conflict) await answer();
+  lane.resolve();
+  await retry;
+  await h.serialize("r", () => {});
+  expect(h.writes).toEqual([]);
+  expect(replyTo(h.frames, 3)).toMatchObject({ ok: false, code: "pending_target_changed" });
+}
+
+// a roster asked before everything answers after Pi moved on (showing Pi at r and a new terminal at q); Pi was seen at q
+// before or after herdr told the move p -> q
+unix.each((["before", "after"] as const).flatMap(order => (["steer", "saved"] as const).flatMap(action =>
+  (["late conflict during retry", "late sighting then missing report"] as const).map(problem => [order, action, problem] as const))))(
+  "Pi Send now keeps a late answer while overlapping rosters run ahead of herdr's notices (Pi seen at q %s the notice, %s, %s)", async (order, action, problem) => {
+    for (const id of ["p", "q", "r"]) forgetReports(id);
+    const h = await lateLookup(action, "q");
+    const piAt = (pane_id: string) => ({ ...h.f.pane, pane_id });
+    const slow = Promise.withResolvers<SessionSnapshot>();
+    const outstanding = answered(() => slow.promise);
+    const seePi = () => answered(async () => ({ panes: [piAt("q")] }) as unknown as SessionSnapshot);
+    if (order === "before") await seePi();
+    h.moveTo("p", "q");
+    if (order === "after") await seePi();
     const lane = Promise.withResolvers<void>();
-    block(lane.promise);
-    const retry = send(f.pane.pane_id, 3);
-    await Promise.resolve();
-    expect(await f.lookup.mock.results[2]?.value).toMatchObject({ selection: { leaf: problem === "branch B" ? "B" : "A" } });
-    if (conflict) await answer();
+    h.block(lane.promise);
+    const attempt = h.send("q", 2);
+    await h.asks;
+    slow.resolve({ panes: [piAt("r"), { ...piAt("q"), terminal_id: "other", agent: "claude", focused: false }] } as unknown as SessionSnapshot);
+    await outstanding;
+    h.moveTo("q", "r");
     lane.resolve();
-    await retry;
-    await serialize(f.pane.pane_id, () => {});
-    const safe = problem === "always silent" || problem === "report restored";
-    expect(writes).toEqual(safe ? ["paste:A", "Enter:A"] : []);
-    if (!safe) expect(replyTo(frames, 3)).toMatchObject({ code: "pending_target_changed" });
+    await retryAtR(h, attempt, problem);
+  },
+);
+
+// rosters run ahead of every notice while Pi goes p -> q -> r -> q -> r and another terminal passes through q (or q closes)
+unix.each((["fresh q before notice", "fresh q after notice", "old reply before notice", "fresh q before notice and refresh",
+  "fresh q before notice with replacement at p", "fresh q before notice and q closes", "fresh q before notice and reverse order"] as const)
+  .flatMap(when => (["steer", "saved"] as const).flatMap(action =>
+    (["late conflict during retry", "late sighting then missing report"] as const).map(problem => [when, action, problem] as const))))(
+  "Pi Send now keeps a late answer when rosters run ahead of all of herdr's notices (%s, %s, %s)", async (when, action, problem) => {
+    for (const id of ["p", "q", "r", "x"]) forgetReports(id);
+    const h = await lateLookup(action, "q");
+    const piAt = (pane_id: string) => ({ ...h.f.pane, pane_id });
+    const other = (pane_id: string) => ({ ...piAt(pane_id), terminal_id: "other", agent: "claude", focused: false });
+    const closes = when.endsWith("q closes");
+    const show = (shown: object[]) => answered(async () => ({ panes: shown }) as unknown as SessionSnapshot);
+    const old = [piAt("r"), other("q")];
+    if (when.endsWith("reverse order")) old.reverse();
+    const delayed = Promise.withResolvers<void>();
+    const roster = answered(async () => { await delayed.promise; return { panes: old } as unknown as SessionSnapshot; });
+    const finish = async () => { delayed.resolve(); await roster; };
+    const fresh: object[] = [piAt("q"), ...(closes ? [] : [other("x")])];
+    if (when.endsWith("replacement at p")) fresh.push({ ...other("p"), terminal_id: "replacement" });
+    if (when === "old reply before notice") await finish();
+    if (when !== "fresh q after notice") await show(fresh);
+    h.moveTo("p", "q");
+    if (when === "fresh q after notice") await show(fresh);
+    if (when !== "old reply before notice") await finish();
+    if (when.endsWith("refresh")) await show(fresh);
+    const lane = Promise.withResolvers<void>();
+    h.block(lane.promise);
+    const attempt = h.send("q", 2);
+    await h.asks;
+    h.moveTo("q", "r");
+    if (closes) { h.delivery.pending.forget("q"); forgetReports("q"); }
+    else { h.delivery.movePendingPane("x", "q"); h.delivery.movePendingPane("q", "x"); }
+    h.moveTo("r", "q");
+    h.moveTo("q", "r");
+    lane.resolve();
+    await retryAtR(h, attempt, problem);
   },
 );
 

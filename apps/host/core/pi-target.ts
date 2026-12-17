@@ -83,7 +83,7 @@ async function lookUp(paneId: string, options: PiTranscriptOptions, since: numbe
       terminalId ??= agent.terminal_id;
       const read = { startedAt: reads.length === 0 ? since : roundAt, endedAt: reportClock(), report: agent.agent_session ?? null };
       reads.push(read);
-      tellReport(paneId, read, agent.terminal_id, moves);
+      tellReport(paneId, read, moves);
     } }).catch(() => null);
   if (!found || !("path" in found) || found.named === undefined || terminalId === undefined) return { found, seen: undefined, paneId, since, moves };
   const seen: PiTarget = { path: found.path, named: found.named, fileIdentity: found.identity, selection: found.selection?.generation, terminalId };
