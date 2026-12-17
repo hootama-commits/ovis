@@ -25,7 +25,7 @@ import { connectionData, type Client } from "./connections.ts";
 import { createPendingDelivery, FIRST_MESSAGE_OWNER } from "./pending.ts";
 import { createSubmitText } from "./composer.ts";
 import { SessionManager } from "./session-manager.ts";
-import { piTarget } from "./pi-target.ts";
+import * as piTargets from "./pi-target.ts";
 import { forgetReports } from "../herdr/report-clock.ts";
 import { submitNotTyped } from "../../../packages/protocol/submit-outcome.ts";
 
@@ -2876,7 +2876,7 @@ unix.each(["move", "empty before", "empty after", "empty after, stable", "empty 
     let oldLookup: Promise<unknown> | undefined;
     if (variant.startsWith("late get")) {
       const get = spyOn(client, "agentGet").mockImplementationOnce(async id => { expect(id).toBe("q"); await oldRead.promise; return oldRecord as never; });
-      oldLookup = piTarget("q");
+      oldLookup = piTargets.piTarget("q");
       expect(get).toHaveBeenCalledTimes(1);
       get.mockRestore();
     }
@@ -4311,7 +4311,6 @@ unix.each((["other move", "no move"] as const).flatMap(move => (["steer", "saved
       : delivery.pendingFrames.submit(page(crypto.randomUUID()), { ...firstFrame, id: 2, delivery: "immediate", resend_id: row.id, resend_generation: 0 });
     await Promise.resolve();
     expect(await f.lookup.mock.results[index]?.value).toMatchObject({ selection: { leaf: branch } });
-    await new Promise<void>(resolve => setImmediate(resolve));
     gate.resolve();
     await sent;
     await serialize("p", () => {});
@@ -4355,6 +4354,12 @@ unix.each((["no blind attempt", "blind steer"] as const).flatMap(seed => (["bloc
       expect(await f.lookup.mock.results[1]?.value).toBeNull();
     }
     f.missing(false);
+    // what each send's lookup settles on the message (pi-target.ts admitFrom), awaited before the lane opens
+    const admissions: Promise<unknown>[] = [], admit = piTargets.admitFrom;
+    spyOn(piTargets, "admitFrom").mockImplementation((identity, target) => {
+      admit(identity, target);
+      admissions.push(target.then(() => undefined));
+    });
     const index = f.lookup.mock.results.length;
     const delayed = Promise.withResolvers<void>(), asked = Promise.withResolvers<void>();
     const oldAgent = { ...f.pane };
@@ -4387,7 +4392,7 @@ unix.each((["no blind attempt", "blind steer"] as const).flatMap(seed => (["bloc
     f.missing(false);
     if (timing === "late A" || timing === "absent") await f.select(f.b);
     if (timing === "stable") f.missing(true);
-    await new Promise<void>(resolve => setImmediate(resolve));
+    await Promise.all(admissions);
     lane.resolve();
     await busy;
     await second;
