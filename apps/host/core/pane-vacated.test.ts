@@ -6,6 +6,7 @@ import { ApprovalHub } from "../approvals/hub.ts";
 import { ompApprovals } from "../approvals/omp.ts";
 import { relay, relayOptions } from "../approvals/relay.ts";
 import { useStatusFixtures, handlers } from "./status.fake.ts";
+import { reportClock, reportLogsKept, tellReport } from "../herdr/report-clock.ts";
 
 const { hub, root } = useStatusFixtures();
 
@@ -22,6 +23,18 @@ describe("a pane that leaves its ID", () => {
     away();
     expect(vacated).toEqual(["w1:p1"]);
   });
+});
+
+// #6972 review r4: a pane's report log goes when the pane ends or closes, also while herdr's snapshots keep failing
+it.each(["ends", "closes"] as const)("drops the report log of every pane that %s", (how) => {
+  hub();
+  const before = reportLogsKept();
+  for (let index = 0; index < 1500; index++) {
+    const paneId = "closing-" + how + "-" + index;
+    tellReport(paneId, { startedAt: reportClock(), endedAt: reportClock(), report: { agent: "claude", source: "herdr:claude", kind: "path", value: "/t/" + paneId } });
+    if (how === "ends") handlers.onPaneEnded(paneId); else handlers.onPaneClosed(paneId);
+  }
+  expect(reportLogsKept()).toBeLessThanOrEqual(before);
 });
 
 describe.skipIf(process.platform === "win32")("a context-reporting launch in a pane that stays open", () => {

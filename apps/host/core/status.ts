@@ -1,4 +1,5 @@
 import type { TailnetPcsOptions } from "../services/machines/tailnet-pcs.ts";
+import { forgetReports } from "../herdr/report-clock.ts";
 import type { SshCandidatesOptions } from "../services/machines/ssh-candidates.ts";
 import { createAlertWebhook } from "../services/notify/alert-webhook.ts";
 import { closeSync, openSync, readSync } from "node:fs";
@@ -1269,6 +1270,8 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     if (signedIn) usage.invalidate(signedIn);
     holdPendingPane(paneId, { code: "pane_not_found", message: "The pane ended; its pending messages were not sent" });
     pending.forget(paneId);
+    // its report log goes with it, also while herdr's snapshots fail (report-clock.ts)
+    forgetReports(paneId);
     waits.forget(paneId);
     forgetGjcWait(paneId);
     taskAgents.forget(paneId);

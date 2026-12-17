@@ -2709,6 +2709,155 @@ unix.each(["same browser", "another browser", "another browser, no eviction", "a
   },
 );
 
+// --- review r4 of #6972 (Codex replays): one proof per request, first-message exception only for it, moves by terminal ---
+
+/** Two create requests through AgentController.open, their launches held until released. */
+async function openings(delivery: ReturnType<typeof writer>["delivery"], requester: string, agentStarted = true) {
+  const { AgentController } = await import("./agent-controller.ts");
+  const sessions = new SessionManager(() => "same-daemon");
+  sessions.create = (async () => ({ pane_id: "p" })) as never;
+  const controller = new AgentController({} as never, sessions);
+  const started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()], finished = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  let calls = 0;
+  controller.launch = (async () => {
+    const index = calls++;
+    started[index]!.resolve();
+    await finished[index]!.promise;
+    return { agent_started: agentStarted };
+  }) as never;
+  const open = (text: string) => controller.open({} as never, { kind: "pi" } as never, { text, requester, ask: delivery.askFirstMessage, queue: delivery.queueFirstMessage } as never) as
+    Promise<{ first_message: { id: string; error?: { code: string } } }>;
+  return { open, started, finished };
+}
+
+// HIGH 1 / MEDIUM 2: overlapping create requests for one pane ID: each first message keeps the proof of its own lookup.
+unix.each(["closed", "listed", "single", "closed, branch kept"] as const)("First Pi message of overlapping create requests keeps its own request's proof (%s)", async mode => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  f.pane.terminal_id = "old";
+  const writes: string[] = [];
+  const stable = mode.endsWith("kept");
+  let named = !stable && mode !== "listed";
+  const { delivery, owner, serialize, block } = writer(writes, () => named ? f.snapshot()
+    : Promise.resolve({ panes: [{ ...f.pane, agent: null, agent_session: null }] } as unknown as SessionSnapshot));
+  const { open, started, finished } = await openings(delivery, owner.data.connectionId);
+  const previous = open("PREVIOUS");
+  await started[0]!.promise;
+  if (mode === "listed") delivery.movePendingPane("p", "q");
+  else {
+    delivery.holdPendingPane("p", { code: "pane_not_found", message: "closed" });
+    delivery.pending.forget("p");
+    await goneAll();
+  }
+  const overlap = mode !== "single";
+  const next = overlap ? open("FIRST") : null;
+  if (next) await started[1]!.promise;
+  f.missing(!stable);
+  finished[0]!.resolve();
+  const earlier = await previous;
+  if (mode === "listed") {
+    await serialize("p", () => {});
+    await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 1, pane_id: "p", action: "discard", pending_id: earlier.first_message.id });
+  } else expect(earlier.first_message.error?.code).toBe("pane_not_found");
+  const pendingOpen = next ?? open("FIRST");
+  await started[1]!.promise;
+  f.missing(false);
+  f.pane.terminal_id = "original";
+  const lane = Promise.withResolvers<void>();
+  block(lane.promise);
+  const index = f.lookup.mock.calls.length;
+  finished[1]!.resolve();
+  for (let turn = 0; turn < 30 && !f.lookup.mock.results[index]; turn++) await Promise.resolve();
+  expect(await f.lookup.mock.results[index]?.value).toMatchObject({ selection: { leaf: "A" } });
+  if (!stable) {
+    f.pane.terminal_id = "new";
+    await f.select(f.b);
+  }
+  named = !stable;
+  cleanup.push(piHandoff(f.path, { attach: async () => {}, write: enter => writes.push((enter ? "Enter:" : "paste:") + f.pane.terminal_id + ":" + f.leaf()) }));
+  lane.resolve();
+  const receipt = (await pendingOpen).first_message;
+  if (!receipt.error || stable) {
+    await serialize("p", () => {});
+    named = true;
+    await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 2, pane_id: "p", action: "steer", pending_id: receipt.id });
+    await serialize("p", () => {});
+  }
+  expect(writes).toEqual(stable ? ["paste:original:A", "Enter:original:A"] : []);
+});
+
+// HIGH 3: an ordinary agent-only queue or hold frame refuses a changed target even while a create request for the pane is
+// still launching: the first-message exception is the first message's alone.
+unix.each(["hold", "queue", "hold, nothing launching", "hold, unchanged"] as const)("Pi agent-only %s frame refuses a changed target while a launch is under way", async mode => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  f.pane.terminal_id = "original";
+  const writes: string[] = [];
+  const { delivery, owner, frames, serialize, block } = writer(writes, () => f.snapshot());
+  // the launch under way leaves no first message of its own (the agent did not start), as in the review's replay
+  const { open, started, finished } = await openings(delivery, owner.data.connectionId, false);
+  const other = mode.includes("nothing launching") ? null : open("IN FLIGHT");
+  if (other) await started[0]!.promise;
+  const lane = Promise.withResolvers<void>();
+  block(lane.promise);
+  const attempt = delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, agent_only: true, delivery: mode.startsWith("queue") ? "queue" : "hold" });
+  await f.lookupStarted;
+  expect(await f.lookup.mock.results[0]?.value).toMatchObject({ selection: { leaf: "A" } });
+  cleanup.push(piHandoff(f.path, { attach: async () => {}, write: enter => writes.push((enter ? "Enter:" : "paste:") + f.pane.terminal_id + ":" + f.leaf()) }));
+  if (!mode.endsWith("unchanged")) {
+    f.pane.terminal_id = "replacement";
+    await f.select(f.b);
+  }
+  lane.resolve();
+  await attempt;
+  await serialize("p", () => {});
+  finished[0]!.resolve();
+  await other;
+  const row = delivery.pending.list(owner, "p")[0];
+  if (row) {
+    await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 2, pane_id: "p", action: "steer", pending_id: row.id });
+    await serialize("p", () => {});
+  }
+  if (mode.endsWith("unchanged")) expect(writes).toEqual(["paste:original:A", "Enter:original:A"]);
+  else {
+    expect(writes).toEqual([]);
+    expect(replyTo(frames, 1)).toMatchObject({ ok: false, code: "pending_target_changed" });
+  }
+});
+
+// MEDIUM 4: moves of other panes never hold a message on this one.
+unix.each(["once", "twice", "thrice", "earlier", "65 others", "held message, thrice"] as const)("Pi send is not held by other panes' moves (%s)", async mode => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  const writes: string[] = [];
+  const { delivery, owner, serialize, block } = writer(writes, f.snapshot);
+  cleanup.push(piWrites(f, writes));
+  const moves = () => {
+    if (mode === "65 others") { for (let move = 0; move < 65; move++) delivery.movePendingPane("x-" + move, "y-" + move); return; }
+    delivery.movePendingPane("q", "r");
+    if (mode === "once") return;
+    delivery.movePendingPane("r", "q");
+    if (mode === "twice") return;
+    delivery.movePendingPane("q", "r");
+  };
+  if (mode === "earlier") moves();
+  const lane = Promise.withResolvers<void>();
+  block(lane.promise);
+  const attempt = delivery.pendingFrames.submit(owner, { ...firstFrame, id: 91, delivery: mode.startsWith("held") ? "hold" : "immediate" });
+  await f.lookupStarted;
+  expect(await f.lookup.mock.results[0]?.value).toMatchObject({ selection: { leaf: "A" } });
+  if (mode !== "earlier") moves();
+  lane.resolve();
+  await attempt;
+  await serialize("p", () => {});
+  const row = delivery.pending.list(owner, "p")[0];
+  for (let attemptNumber = 0; row && attemptNumber < 2 && !writes.length; attemptNumber++) {
+    await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 92 + attemptNumber, pane_id: "p", action: "steer", pending_id: row.id, resend_generation: attemptNumber });
+    await serialize("p", () => {});
+  }
+  expect(writes).toEqual(["paste:A", "Enter:A"]);
+});
+
 unix("Chat does not bind a file-tail questionnaire when a legacy Pi bridge names only the file", async () => {
   const f = await fixture(true);
   appendFileSync(f.path, line({ type: "message", id: "call", parentId: "B", message: {

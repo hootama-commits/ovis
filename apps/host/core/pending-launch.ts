@@ -1,5 +1,5 @@
 import { HerdrError, type ProcessInfo } from "../herdr/client.ts";
-import { samePendingIdentity, type PendingIdentity, type PiTarget } from "../panes/pending-input.ts";
+import { samePendingIdentity, type PendingIdentity } from "../panes/pending-input.ts";
 import { TARGET_CHANGED } from "./pending-dispatch.ts";
 import type { PendingItem } from "./pending.ts";
 import { piPinLost } from "./pi-target.ts";
@@ -14,21 +14,17 @@ type Read = { identity: PendingIdentity; shellPid: number | null; processes: Pro
  * teaches the message, and when one holds it. Every snapshot is a read of herdr's report too, judged on the pane's report
  * log as herdr answered it (report-clock.ts): a loss found there holds the message before anything is learned from it.
  */
-export function createLaunchBinding({ launchBound, launchedNames, launchBoundIn, holdFor, processName, firstAdmission, currentIdentity, runsOtherProgram, omoRequiresLivePin, hasVerifiedOmoPin }: {
+export function createLaunchBinding({ launchBound, launchedNames, launchBoundIn, holdFor, processName, currentIdentity, runsOtherProgram, omoRequiresLivePin, hasVerifiedOmoPin }: {
   launchBound: WeakSet<PendingItem>;
   launchedNames: WeakMap<PendingItem, string>;
   launchBoundIn: (paneId: string) => PendingItem[];
   holdFor: (item: PendingItem, fault: { code: string; message: string }) => void;
   processName: (processes: ProcessInfo | undefined, pid: number | null | undefined) => string | undefined;
-  /** the submission lookup the pane's first message was admitted on, once: the message takes it as its own (piAdmission) */
-  firstAdmission: (paneId: string) => Promise<PiTarget | undefined> | undefined;
   currentIdentity: (paneId: string, bound: number | null, kind: string | null) => Promise<Read>;
   runsOtherProgram: (entry: Entry, agent: string | null) => boolean;
   omoRequiresLivePin: (agent: string | null | undefined) => boolean;
   hasVerifiedOmoPin: (identity: PendingIdentity) => boolean;
 }) {
-  /** messages whose first learn ran: only that one, right as the message is listed, takes its admission (firstAdmission) */
-  const listed = new WeakSet<PendingItem>();
   const read = (item: PendingItem, paneId = item.paneId): Promise<Read> =>
     currentIdentity(paneId, item.identity.processPid ?? null, item.identity.agent === "pi" ? "pi" : null);
   /**
@@ -37,13 +33,6 @@ export function createLaunchBinding({ launchBound, launchedNames, launchBoundIn,
    * message for it with pending_target_changed. True when the snapshot held the message.
    */
   function learn(item: PendingItem, identity: PendingIdentity, shellPid: number | null, processes: ProcessInfo | undefined, held: { pid: number } | null = null): boolean {
-    // listed with no Pi pin (herdr's roster named no Pi yet, or another target): what its admission's lookup confirmed is
-    // the message's own from now on, and binds every send of it (pi-target.ts pinPiSubmitted)
-    if (!listed.has(item)) {
-      listed.add(item);
-      const admission = firstAdmission(item.paneId);
-      if (admission && item.identity.agent === "pi" && !item.identity.piSession) item.identity.piAdmission = admission;
-    }
     // judged before anything is learned from it: a session it names is never kept when it holds the message
     if (launchReportLost(item)) return true;
     if (identity.terminalId !== item.identity.terminalId || identity.agent !== item.identity.agent || !samePendingIdentity(item.identity, identity)) return false;

@@ -36,7 +36,7 @@ import { heldCandidate } from "../panes/command-sends.ts";
 import { agentPickerWaits, registry } from "../dialogs/registry.ts";
 import { claudeAskPending } from "../dialogs/claude.ts";
 import { codexOwnScreenOpen } from "../dialogs/codex.ts";
-import { PendingInputs, samePendingIdentity, sameProcessBirth, type FirstMessageAsk, type PendingIdentity, type PendingRecord, type PiTarget } from "../panes/pending-input.ts";
+import { PendingInputs, samePendingIdentity, sameProcessBirth, type FirstMessageAsk, type PendingIdentity, type PendingRecord } from "../panes/pending-input.ts";
 import { processStartedAtAsync } from "../platform/process-start.ts";
 import { agentProcessInFront } from "../panes/agent-process.ts";
 import { agentProcesses } from "../panes/transcript-paths.ts";
@@ -390,9 +390,9 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     try {
       return await pinPiSubmitted(identity, submitted.looked) ? undefined : PI_SESSION_UNKNOWN;
     } catch (error) {
-      // a pane's first message, admitted while its create request still asks (queueFirstMessage), has no page to give its
-      // text back to: another target found then holds it, as any later read would, rather than refusing it
-      if (!(error instanceof HerdrError) || error.code !== TARGET_CHANGED.code || ![...asking].some((ask) => ask.paneId === submitted.paneId)) throw error;
+      // a pane's first message (queueFirstMessage's own submission) has no page to give its text back to: another target
+      // found at its admission holds it, as any later read would, rather than refusing it
+      if (!(error instanceof HerdrError) || error.code !== TARGET_CHANGED.code || !firstSubmissions.has(submitted)) throw error;
       return TARGET_CHANGED;
     }
   }
@@ -650,31 +650,17 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
   const omoUnpinnedFault = (id: PendingIdentity): typeof TARGET_CHANGED | undefined =>
     omoRequiresLivePin(id.agent) && !hasVerifiedOmoPin(id) ? TARGET_CHANGED : undefined;
   /**
-   * The admission proof of a first message belongs to its create request (the ask queueFirstMessage holds from the request to
-   * the listing, and ends either way): queueFirstMessage asks its submission lookup as `submittedPi`, right after it named
-   * the request's pane, so the requests of that pane without a proof yet are its own. The first message listed takes the
-   * oldest proof still with a live request of its pane (learn: PendingIdentity.piAdmission). A request that ends unlisted
-   * takes its proof along, as the ask leaves `asking`.
+   * The submission lookups queueFirstMessage asks (as `submittedPi`, the only submission this delivery asks itself): a first
+   * message takes its own as its admission proof (PendingIdentity.piAdmission), and its admission holds rather than refuses
+   * on another target (pinPiSession). An ordinary frame's submission is not one of these.
    */
-  type Admission = { readonly order: number; readonly target: Promise<PiTarget | undefined>; taken: boolean };
-  const admissions = new WeakMap<Asked, Admission>();
-  let admitted = 0;
+  const firstSubmissions = new WeakSet<ReturnType<typeof piSubmission>>();
   const submittedPi = (paneId: string): ReturnType<typeof piSubmission> => {
     const submitted = piSubmission(paneId);
-    const admission: Admission = { order: ++admitted, target: submitted.target, taken: false };
-    for (const ask of asking) if (ask.paneId === paneId && !admissions.has(ask)) admissions.set(ask, admission);
+    firstSubmissions.add(submitted);
     return submitted;
   };
-  const firstAdmission = (paneId: string): Promise<PiTarget | undefined> | undefined => {
-    let oldest: Admission | undefined;
-    for (const ask of asking) {
-      const admission = admissions.get(ask);
-      if (ask.paneId === paneId && admission && !admission.taken && (!oldest || admission.order < oldest.order)) oldest = admission;
-    }
-    if (oldest) oldest.taken = true;
-    return oldest?.target;
-  };
-  const { learn, holdChangedLaunch, learnLaunched, bindLaunched } = createLaunchBinding({ launchBound, launchedNames, launchBoundIn, holdFor, processName, firstAdmission,
+  const { learn, holdChangedLaunch, learnLaunched, bindLaunched } = createLaunchBinding({ launchBound, launchedNames, launchBoundIn, holdFor, processName,
     currentIdentity, runsOtherProgram, omoRequiresLivePin, hasVerifiedOmoPin });
   async function currentIdentity(paneId: string, bound: number | null = null, kind: string | null = null): Promise<{ pane: HerdrPane; identity: PendingIdentity; shellPid: number | null; processes: ProcessInfo | undefined;
     /** the process, as the last read shows it, is the agent's own program (runsAgentProgram); a holder record alone is no proof */
@@ -1221,7 +1207,9 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
           ...(identity.omoSessionHeld ? { omoSessionHeld: true } : {}), claudeSession: identity.claudeSession ?? null } : { session: null };
       // hc can still report Codex as idle after the shell returns. Remote process IDs cannot pin a send here.
       const unverifiedLaunch = kind === "codex" && processes?.other_machine ? FIRST_MESSAGE_UNVERIFIED : undefined;
-      const target: PendingIdentity = { agent: kind, terminalId: pane.terminal_id, ...sessions, ...launchedProcess, unverifiedLaunch };
+      // a Pi message keeps its own submission lookup as its admission proof, whatever its pane sees until it is pinned
+      const target: PendingIdentity = { agent: kind, terminalId: pane.terminal_id, ...sessions, ...launchedProcess, unverifiedLaunch,
+        ...(kind === "pi" ? { piAdmission: submitted.target } : {}) };
       const noPiSession = kind === "pi" && identity.agent === null
         ? PI_SESSION_UNKNOWN : await pinPiSession(submitted, target, identity.agent === kind && recognized, processes);
       const noOmoSession = identity.agent === kind ? omoUnpinnedFault(target) : undefined;

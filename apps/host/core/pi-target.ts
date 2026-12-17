@@ -37,11 +37,12 @@ function judge(evidence: Evidence, { startedAt, endedAt, report }: ReportRead): 
 }
 
 /**
- * A new pin follows its pane from its send's arrival: every read of the pane's report asked since, as herdr answered it,
+ * A new pin follows its terminal's pane from its send's arrival (report-clock.ts, so herdr moving the pane takes it along):
+ * every read of the pane's report asked since, as herdr answered it,
  * whichever send, lookup or snapshot made it. A read that holds stamps the loss at its answer (`lostAt`), which holds every
  * send of the message that arrived before it (piPinLost). The pane holds the pin weakly: a message gone takes it along.
  */
-function follow(paneId: string, pin: Pin, since: number): void {
+function follow(paneId: string, terminalId: string, pin: Pin, since: number): void {
   const ref = new WeakRef(pin);
   const lose = (at: number): void => {
     const held = ref.deref();
@@ -52,7 +53,7 @@ function follow(paneId: string, pin: Pin, since: number): void {
     if (!held) return false;
     if (judge(held, read)) lose(read.endedAt);
     return true;
-  }, lose);
+  }, lose, terminalId);
 }
 
 /** A loss was found, by any read of the pane, after the send using `identity` arrived (or it has no arrival). */
@@ -74,7 +75,7 @@ async function look(paneId: string, options: PiTranscriptOptions = {}, since = r
       terminalId ??= agent.terminal_id;
       const read = { startedAt: reads.length === 0 ? since : roundAt, endedAt: reportClock(), report: agent.agent_session ?? null };
       reads.push(read);
-      tellReport(paneId, read);
+      tellReport(paneId, read, agent.terminal_id);
     } }).catch(() => null);
   if (!found || !("path" in found) || found.named === undefined || terminalId === undefined) return { found, seen: undefined, paneId, since };
   const seen: PiTarget = { path: found.path, named: found.named, fileIdentity: found.identity, selection: found.selection?.generation, terminalId };
@@ -123,7 +124,7 @@ export function pinPiTarget(identity: PendingIdentity, look: Look, target = look
     if (target.terminalId !== identity.terminalId || (look.seen && !sameTarget(target, look.seen))) throw piChanged();
     const { terminalId: _terminalId, ...pin } = target;
     identity.piSession = pin;
-    follow(look.paneId, pin, look.since);
+    follow(look.paneId, target.terminalId, pin, look.since);
   }
   if (!identity.piSession) return false;
   if (look.seen) checkPiTarget(identity, look);
