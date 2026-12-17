@@ -24,22 +24,26 @@ type Dropped = { readonly askedAt: number; readonly answeredAt: number };
  * The owner of one pane's report evidence: every read of herdr's report for the pane, told the moment herdr answers it, in
  * that order, to everything that follows the pane. The latest reads stay for a follower that starts later (followReports).
  */
-type Pane = { reads: ReportRead[]; dropped?: Dropped; followers: Set<Follower>; lastAt: number;
-  /** the terminal herdr's latest-asked read of the pane named, and when it was asked */
-  terminal?: { readonly id: string; readonly askedAt: number } };
+type Pane = { reads: ReportRead[]; dropped?: Dropped; followers: Set<Follower>; lastAt: number; terminals?: Terminals };
+/**
+ * The terminals herdr's reads of a pane ID named, each with when the latest read naming it was asked (a few, the latest;
+ * `partial`: older ones were let go, so who was there before them is not known).
+ */
+type Terminals = { readonly named: ReadonlyMap<string, number>; readonly partial: boolean };
+const KEPT_TERMINALS = 8;
 const panes = new Map<string, Pane>();
 /** Panes herdr showed gone, kept a while for sends already under way that pin them later; the oldest go first. */
-const ended = new Map<string, Pick<Pane, "dropped" | "followers" | "terminal">>();
+const ended = new Map<string, Pick<Pane, "dropped" | "followers" | "terminals">>();
+/** Panes herdr told ended or closed, and when (the latest few): an answer to a read asked before that rebuilds no log. */
+const closed = new Map<string, number>();
+const KEPT_CLOSED = 256;
 /**
  * What every ended pane the log no longer keeps had dropped, as one span: a pane's evidence can leave this file, never the
  * knowledge that it went. A pin made later for a pane with no log is judged against it, so a send under way then holds.
  */
 let beyond: Dropped | undefined;
-/**
- * A move herdr made: `terminal`, the terminal the pane that left `from` was in, as its reads last named it (none known: a
- * read answered later cannot be told apart, and counts for both IDs).
- */
-type Move = { readonly from: string; readonly to: string; readonly at: number; readonly terminal: string | undefined };
+/** A move herdr made, with the terminals the reads of `from` had named by then (who left, for an answer that comes later). */
+type Move = { readonly from: string; readonly to: string; readonly at: number; readonly terminals: Terminals | undefined };
 /**
  * What is in flight across herdr's moves: a lookup whose send may still pin from its arrival (`since`), or a snapshot asked
  * and not answered yet. It keeps the moves made while it is held, and only those; released (or collected), it keeps none.
@@ -47,6 +51,7 @@ type Move = { readonly from: string; readonly to: string; readonly at: number; r
  */
 export type Flight = { readonly since: number; readonly moves: Move[]; readonly ref: WeakRef<Flight> };
 const flights = new Set<WeakRef<Flight>>();
+const collected = new FinalizationRegistry<WeakRef<Flight>>((ref) => flights.delete(ref));
 const KEPT_READS = 256, KEPT_ENDED = 64;
 
 const wider = (span: Dropped | undefined, askedAt: number, answeredAt: number): Dropped =>
@@ -65,7 +70,7 @@ function paneOf(paneId: string): Pane {
   if (pane) return pane;
   const gone = ended.get(paneId), dropped = gone ? gone.dropped : beyond;
   ended.delete(paneId);
-  pane = { reads: [], followers: gone?.followers ?? new Set(), lastAt: 0, ...(dropped ? { dropped } : {}), ...(gone?.terminal ? { terminal: gone.terminal } : {}) };
+  pane = { reads: [], followers: gone?.followers ?? new Set(), lastAt: 0, ...(dropped ? { dropped } : {}), ...(gone?.terminals ? { terminals: gone.terminals } : {}) };
   panes.set(paneId, pane);
   return pane;
 }
@@ -86,15 +91,39 @@ function replay(follower: Follower, reads: readonly ReportRead[], dropped: Dropp
  * Where the pane that had `paneId` at `after` is now, by the moves `flight` saw (in the order made, so a pane moved away and
  * back lands where it is now), and the terminal it was in as it first left.
  */
-function moved(paneId: string, after: number, flight: Flight | undefined): { readonly pane: string; readonly terminal: string | undefined; readonly left: boolean } {
-  let pane = paneId, terminal: string | undefined, left = false;
+function moved(paneId: string, after: number, flight: Flight | undefined): { readonly pane: string; readonly first: Move | undefined } {
+  let pane = paneId, first: Move | undefined;
   for (const move of flight?.moves ?? []) {
     if (move.at <= after || move.from !== pane) continue;
-    if (!left) terminal = move.terminal;
-    left = true;
+    first ??= move;
     pane = move.to;
   }
-  return { pane, terminal, left };
+  return { pane, first };
+}
+
+/**
+ * The one terminal that was in the pane ID at `askedAt` and stayed there until the move: what the latest read asked by then
+ * named, with no other named by a read asked after it. None when that is not certain (nothing named, the reads let go of
+ * older names, or a roster showed another terminal there before herdr told the move).
+ */
+function stayedFrom(terminals: Terminals | undefined, askedAt: number): string | undefined {
+  if (!terminals || terminals.partial) return undefined;
+  let before: [string, number] | undefined;
+  const after = new Set<string>();
+  for (const [id, at] of terminals.named) {
+    if (at > askedAt) after.add(id);
+    else if (!before || at > before[1]) before = [id, at];
+  }
+  if (!before) return undefined;
+  return after.size === 0 || (after.size === 1 && after.has(before[0])) ? before[0] : undefined;
+}
+
+function named(terminals: Terminals | undefined, id: string, askedAt: number): Terminals {
+  const all = new Map(terminals?.named ?? []);
+  all.set(id, Math.max(all.get(id) ?? askedAt, askedAt));
+  if (all.size <= KEPT_TERMINALS) return { named: all, partial: terminals?.partial ?? false };
+  const latest = [...all].sort((a, b) => b[1] - a[1]).slice(0, KEPT_TERMINALS);
+  return { named: new Map(latest), partial: true };
 }
 
 /** Holds the moves herdr makes from now, for what arrived at `since` (a send's lookup, a snapshot) until released or collected. */
@@ -102,18 +131,23 @@ export function holdMoves(since: number): Flight {
   const flight: Flight = { since, moves: [], ref: undefined as unknown as WeakRef<Flight> };
   (flight as { ref: WeakRef<Flight> }).ref = new WeakRef(flight);
   flights.add(flight.ref);
+  // one never released (its send refused before a pin) lets go of its place as it is collected
+  collected.register(flight, flight.ref, flight.ref);
   return flight;
 }
 
 /** What `flight` held is done with (its pin made, its snapshot answered): the moves it kept go with it. */
 export function releaseMoves(flight: Flight): void {
   flights.delete(flight.ref);
+  collected.unregister(flight.ref);
   flight.moves.length = 0;
 }
 
 function told(paneId: string, read: ReportRead, terminal: string | undefined): void {
+  // an answer to a read asked before herdr told the pane ended is of that pane: it rebuilds no log
+  if ((closed.get(paneId) ?? -Infinity) > read.startedAt) return;
   const pane = paneOf(paneId);
-  if (terminal !== undefined && read.startedAt >= (pane.terminal?.askedAt ?? -Infinity)) pane.terminal = { id: terminal, askedAt: read.startedAt };
+  if (terminal) pane.terminals = named(pane.terminals, terminal, read.startedAt);
   pane.lastAt = Math.max(pane.lastAt, read.endedAt);
   keep(pane, read);
   // a read asked before a follower's send arrived is not judged for it, live as in replay
@@ -122,16 +156,18 @@ function told(paneId: string, read: ReportRead, terminal: string | undefined): v
 
 /**
  * A read of herdr's report for the pane ID, told the moment its answer arrived; `terminal`, the terminal herdr's answer
- * names. One asked before herdr moved the pane (`flight`, held while it was asked) is told by the terminal it describes:
- * the moved pane's goes to its new ID, another terminal's (a new occupant of the old ID) stays there, and one that cannot be
- * told apart goes to both.
+ * names. One asked before herdr moved the pane (`flight`, held while it was asked) goes by the terminal it names only when
+ * who left is certain (stayedFrom) and the answer names a terminal: the leaver's to the new ID, another's to the old. Any
+ * other goes to both, so whatever it shows counts for every pin it may be about.
  */
-export function tellReport(paneId: string, read: ReportRead, terminal?: string, flight?: Flight): void {
+export function tellReport(paneId: string, read: ReportRead, terminal?: string | null, flight?: Flight): void {
+  const id = typeof terminal === "string" && terminal !== "" ? terminal : undefined;
   const hop = moved(paneId, read.startedAt, flight);
-  if (!hop.left) return told(paneId, read, terminal);
-  const known = terminal !== undefined && hop.terminal !== undefined;
-  if (!known || terminal === hop.terminal) told(hop.pane, read, terminal);
-  if (!known || terminal !== hop.terminal) told(paneId, read, terminal);
+  if (!hop.first) return told(paneId, read, id);
+  const leaver = stayedFrom(hop.first.terminals, read.startedAt);
+  const certain = id !== undefined && leaver !== undefined;
+  if (!certain || id === leaver) told(hop.pane, read, id);
+  if (!certain || id !== leaver) told(paneId, read, id);
 }
 
 /**
@@ -155,7 +191,7 @@ export async function answerSnapshot(ask: () => Promise<SessionSnapshot>): Promi
     if (shown.has(paneId) || pane.lastAt > startedAt) continue;
     drop(pane, pane.reads);
     panes.delete(paneId);
-    ended.set(paneId, { followers: pane.followers, ...(pane.dropped ? { dropped: pane.dropped } : {}), ...(pane.terminal ? { terminal: pane.terminal } : {}) });
+    ended.set(paneId, { followers: pane.followers, ...(pane.dropped ? { dropped: pane.dropped } : {}), ...(pane.terminals ? { terminals: pane.terminals } : {}) });
   }
   for (const [paneId, gone] of ended) {
     if (ended.size <= KEPT_ENDED) break;
@@ -184,7 +220,7 @@ export function followReports(paneId: string, since: number, read: Follower["rea
 export function moveReports(from: string, to: string): void {
   if (from === to) return;
   const live = panes.get(from), source = live ?? ended.get(from);
-  const made: Move = { from, to, at: reportClock(), terminal: source?.terminal?.id };
+  const made: Move = { from, to, at: reportClock(), terminals: source?.terminals };
   // what is in flight keeps it; a flight collected unreleased is dropped here
   for (const ref of flights) {
     const flight = ref.deref();
@@ -203,7 +239,7 @@ export function moveReports(from: string, to: string): void {
   for (const read of merged) keep(target, read);
   // a snapshot asked before the move, that cannot show the new ID yet, does not end it
   target.lastAt = Math.max(target.lastAt, live?.lastAt ?? 0, made.at);
-  if (source.terminal && source.terminal.askedAt >= (target.terminal?.askedAt ?? -Infinity)) target.terminal = source.terminal;
+  for (const [terminal, askedAt] of source.terminals?.named ?? []) target.terminals = named(target.terminals, terminal, askedAt);
 }
 
 /**
@@ -211,6 +247,9 @@ export function moveReports(from: string, to: string): void {
  * send under way that pins it later (as for an ended pane the log no longer keeps), and what followed it holds from now on.
  */
 export function forgetReports(paneId: string): void {
+  closed.delete(paneId);
+  closed.set(paneId, reportClock());
+  if (closed.size > KEPT_CLOSED) closed.delete(closed.keys().next().value!);
   const live = panes.get(paneId), gone = live ?? ended.get(paneId);
   if (!gone) return;
   if (live) drop(live, live.reads);

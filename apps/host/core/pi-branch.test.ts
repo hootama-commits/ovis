@@ -3249,6 +3249,104 @@ unix.each(["steer", "saved", "steer, roster", "saved, roster", "steer, early", "
   expect(writes).toEqual(/silent|restored|new occupant/.test(mode) ? ["paste:A", "Enter:A"] : []);
 });
 
+// --- review r8 of #6972 (Codex replays own8.ts and the confirmation variants): a late answer that cannot be told for
+// certain counts for both the old and the new pane ID ---
+
+const r8Situations = ["reuse", "blank", "null", "new", "roster before", "other move", "reused twice", "reused before", "reused before, reverse"] as const;
+unix.each(r8Situations.flatMap(situation => (["steer", "saved"] as const).flatMap(action =>
+  ["report", "conflict", "silent", "restored", "branch B", ...(situation === "blank" || situation === "null" ? ["new occupant"] : [])]
+    .map(problem => [situation, action, problem] as const))))(
+  "Pi Send now after a late answer for the pane's old ID that cannot be told for certain (%s, %s, %s)", async (situation, action, problem) => {
+    const resolve = pi.piTranscriptPath;
+    const f = await fixture();
+    f.pane.agent_status = "idle";
+    const confirmation = situation.startsWith("reused before");
+    if (confirmation) f.pane.terminal_id = "T1";
+    const report = f.pane.agent_session!;
+    f.pane.agent_session = null;
+    // the confirmation variants: herdr's roster shows the pane at q and a replacement (another terminal) at p
+    const replacement = { ...f.pane, pane_id: "p", terminal_id: "T2", agent_session: null, agent: "claude" };
+    const roster = async () => {
+      const shot = await f.snapshot();
+      const panes = [...shot.panes];
+      if (confirmation && f.pane.pane_id === "q") panes.push({ ...replacement });
+      if (situation.endsWith("reverse")) panes.reverse();
+      return { ...shot, panes, agents: panes.map(pane => ({ ...pane })) } as SessionSnapshot;
+    };
+    const writes: string[] = [];
+    const { delivery, owner, serialize, block, frames, page } = writer(writes, roster);
+    cleanup.push(piWrites(f, writes));
+    await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" });
+    const row = delivery.pending.list(owner, "p")[0]!;
+    expect(row.state).toBe("held");
+    const who = action === "saved" ? page(crypto.randomUUID()) : owner;
+    const send = (pane_id: string, id: number) => action === "saved"
+      ? delivery.pendingFrames.submit(who, { ...firstFrame, pane_id, id, delivery: "immediate", resend_id: row.id, resend_generation: id - 2 })
+      : delivery.pendingFrames["pending-action"](who, { type: "pending-action", id, pane_id, action: "steer", pending_id: row.id });
+    const conflict = problem === "conflict" || problem === "new occupant";
+    const old = { ...f.pane, agent_session: problem === "silent" ? null : conflict ? { ...report, value: f.path + ".other" } : report } as Record<string, unknown>;
+    if (problem === "new occupant") old.terminal_id = "other";
+    if (situation === "blank") old.terminal_id = "";
+    if (situation === "null") old.terminal_id = null;
+    const previous = { ...f.pane };
+    const inP = { ...previous, terminal_id: "other", agent_session: null }, atQ = { ...previous, pane_id: "q" }, atR = { ...previous, pane_id: "r", terminal_id: "other" };
+    const show = (...shown: HerdrPane[]) => answered(async () => ({ panes: shown.map(pane => ({ ...pane })), agents: shown.map(pane => ({ ...pane })) }) as unknown as SessionSnapshot);
+    if (situation === "reused twice" || situation === "other move") await show(previous, atR);
+    const lane = Promise.withResolvers<void>(), asked = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    block(lane.promise);
+    f.lookup.mockImplementationOnce((id, dir, opts) => resolve(id, dir, opts));
+    const get = spyOn(client, "agentGet").mockImplementationOnce(async pane_id => {
+      expect(pane_id).toBe("p");
+      asked.resolve();
+      await release.promise;
+      return old as never;
+    });
+    spyOn(client, "paneProcessInfo").mockImplementation(async pane_id => {
+      if (pane_id !== "p") return { pane_id, shell_pid: 41000, foreground_processes: [...f.front] };
+      if (confirmation) return { pane_id, shell_pid: 42000, foreground_processes: [{ pid: 42001, name: "claude", argv: ["claude"] }] };
+      throw new client.HerdrError("pane_not_found", "gone");
+    });
+    const first = send("p", 2);
+    await asked.promise;
+    const answer = async () => {
+      release.resolve();
+      expect(await f.lookup.mock.results[1]?.value).toBeNull();
+      expect(get).toHaveBeenCalledTimes(1);
+    };
+    f.pane.pane_id = "q";
+    if (["reuse", "roster before", "other move", "reused twice"].includes(situation)) await show(atQ, inP);
+    if (situation === "new") await show(inP);
+    if (confirmation) await answered(roster);
+    delivery.movePendingPane("p", "q");
+    if (situation === "roster before") await show(atQ, inP);
+    if (situation === "other move" || situation === "reused twice") delivery.movePendingPane("r", "p");
+    if (situation === "reused twice") delivery.movePendingPane("p", "s");
+    for (const client_ of new Set([who, owner])) {
+      const info = client_.data.attached.get("p");
+      client_.data.attached.delete("p");
+      if (info) client_.data.attached.set("q", info);
+    }
+    if (!conflict) await answer();
+    lane.resolve();
+    await first;
+    await serialize("p", () => {});
+    expect(replyTo(frames, 2)).toMatchObject({ ok: false });
+    expect(writes).toEqual([]);
+    if (problem === "restored" || conflict) f.pane.agent_session = report;
+    if (problem === "branch B") await f.select(f.b);
+    const retryLane = Promise.withResolvers<void>();
+    block(retryLane.promise);
+    const retry = send("q", 3);
+    await Promise.resolve();
+    expect(await f.lookup.mock.results[2]?.value).toMatchObject({ selection: { leaf: problem === "branch B" ? "B" : "A" } });
+    if (conflict) await answer();
+    retryLane.resolve();
+    await retry;
+    await serialize("q", () => {});
+    expect(writes).toEqual(problem === "silent" || problem === "restored" ? ["paste:A", "Enter:A"] : []);
+  },
+);
+
 unix("Chat does not bind a file-tail questionnaire when a legacy Pi bridge names only the file", async () => {
   const f = await fixture(true);
   appendFileSync(f.path, line({ type: "message", id: "call", parentId: "B", message: {

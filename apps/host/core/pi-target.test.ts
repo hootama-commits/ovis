@@ -1,6 +1,6 @@
 import { expect, it } from "bun:test";
 import type { SessionSnapshot } from "../../../packages/protocol/protocol.ts";
-import { answerSnapshot, holdMoves, moveReports, releaseMoves, reportClock, reportLogsKept, tellReport, type ReportRead } from "../herdr/report-clock.ts";
+import { answerSnapshot, forgetReports, holdMoves, moveReports, releaseMoves, reportClock, reportLogsKept, tellReport, type ReportRead } from "../herdr/report-clock.ts";
 import type { PendingIdentity } from "../panes/pending-input.ts";
 import { piPinLost, pinPiTarget } from "./pi-target.ts";
 
@@ -170,4 +170,15 @@ it("tells an answer asked before herdr moved its pane by the terminal it names (
   tellReport(original, read(null, asked), "terminal-r", flight);
   expect(piPinLost(resident.identity)).toBe(true);
   releaseMoves(flight);
+});
+
+it("rebuilds no log from an answer to a read asked before herdr told the pane closed", () => {
+  const before = reportLogsKept();
+  for (let pane = 0; pane < 1500; pane++) {
+    const id = crypto.randomUUID(), asked = reportClock();
+    tellReport(id, read(null));
+    forgetReports(id);
+    tellReport(id, read(report(), asked), "t-" + id);
+  }
+  expect(reportLogsKept()).toBe(before);
 });
