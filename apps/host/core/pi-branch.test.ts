@@ -2827,8 +2827,8 @@ unix.each(["hold", "queue", "hold, nothing launching", "hold, unchanged"] as con
   }
 });
 
-// MEDIUM 4: moves of other panes never hold a message on this one.
-unix.each(["once", "twice", "thrice", "earlier", "65 others", "held message, thrice"] as const)("Pi send is not held by other panes' moves (%s)", async mode => {
+// MEDIUM 4, then review r13: a send under way while herdr moves any pane is held (Known limits); sending again delivers.
+unix.each(["once", "twice", "thrice", "earlier", "65 others", "held message, thrice"] as const)("Pi send under way across other panes' moves is held once, then delivers (%s)", async mode => {
   const f = await fixture();
   f.pane.agent_status = "idle";
   const writes: string[] = [];
@@ -2852,11 +2852,11 @@ unix.each(["once", "twice", "thrice", "earlier", "65 others", "held message, thr
   lane.resolve();
   await attempt;
   await serialize("p", () => {});
+  if (mode !== "earlier") expect(writes).toEqual([]);
   const row = delivery.pending.list(owner, "p")[0];
-  for (let attemptNumber = 0; row && attemptNumber < 2 && !writes.length; attemptNumber++) {
-    await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 92 + attemptNumber, pane_id: "p", action: "steer", pending_id: row.id, resend_generation: attemptNumber });
-    await serialize("p", () => {});
-  }
+  if (row) await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 92, pane_id: "p", action: "steer", pending_id: row.id });
+  else if (mode !== "earlier") await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 92, delivery: "immediate" });
+  await serialize("p", () => {});
   expect(writes).toEqual(["paste:A", "Enter:A"]);
 });
 
@@ -3063,8 +3063,7 @@ unix.each(["reuse 62", "reuse 62, changed path", "reuse 62, stable", "reuse 62, 
       },
     });
     await h.finish(variant, stable, async () => { late.resolve(); await lateAnswer; });
-    // an answer asked before the move counts for both IDs (Known limits): the occupant's report shown late holds it too
-    expect(h.writes).toEqual(stable && !variant.startsWith("late reused,") ? ["paste:A", "Enter:A"] : []);
+    expect(h.writes).toEqual(stable ? ["paste:A", "Enter:A"] : []);
   },
 );
 
@@ -3111,8 +3110,7 @@ unix.each(["62, lost", "63, lost", "64, lost", "63, changed path", "63, unchange
     });
     await h.finish(mode.endsWith("changed path") ? "changed path" : mode.endsWith("branch B") ? "branch B" : "", !mode.endsWith("lost") && !mode.endsWith("changed path") && !mode.endsWith("branch B"),
       async () => { delay.resolve(); await late; });
-    // an answer asked before the move counts for both IDs (Known limits): one shown late after the move holds it too
-    expect(h.writes).toEqual(mode === "early" || mode.endsWith("no reuse") || mode.endsWith("unchanged") ? ["paste:A", "Enter:A"] : []);
+    expect(h.writes).toEqual(lateMode || mode.endsWith("unchanged") ? ["paste:A", "Enter:A"] : []);
   },
 );
 
@@ -3784,6 +3782,193 @@ unix.each((["return after close", "return after seen replacement closes", "retur
     expect(await f.lookup.mock.results[2]?.value).toMatchObject({ selection: { leaf: "A" } });
     if (duringRetry) await answer();
     retryLane.resolve();
+    await retry;
+    await serialize(destination, () => {});
+    const safe = evidence === "silent" || evidence === "matching";
+    expect(writes).toEqual(safe ? ["paste:A", "Enter:A"] : []);
+    if (!safe) expect(replyTo(frames, 3)).toMatchObject({ ok: false, code: "pending_target_changed" });
+  },
+);
+
+// --- review r13 of #6972 (Codex replays r13-notices.ts, r13-repro.ts): no pane move is followed; any move holds what is under way ---
+
+// a Send now's lookup reads herdr twice: between its reads Pi moves p -> q, a replacement opens at p and moves to s, Pi comes
+// back to p (each notice may lag the reads), then Pi moves to r; the second read's late answer is judged by the retry at r
+unix.each((["both notices pending", "one notice pending", "no notices pending"] as const).flatMap(order =>
+  (["steer", "saved"] as const).flatMap(action => (["conflict", "sighting", "silent", "matching"] as const).map(evidence => [order, action, evidence] as const))))(
+  "Pi Send now keeps a lookup's late second read across pane moves it cannot place (%s, %s, %s)", async (order, action, evidence) => {
+    for (const id of ["p", "q", "r", "s"]) forgetReports(id);
+    const resolve = pi.piTranscriptPath;
+    const f = await fixture();
+    const report = f.pane.agent_session!;
+    f.pane.agent_session = null;
+    f.pane.agent_status = "idle";
+    const writes: string[] = [];
+    const { delivery, owner, serialize, block, frames, page } = writer(writes, f.snapshot);
+    cleanup.push(piWrites(f, writes));
+    await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" });
+    const row = delivery.pending.list(owner, "p")[0]!;
+    expect(row.state).toBe("held");
+    const who = action === "saved" ? page(crypto.randomUUID()) : owner;
+    const send = (pane_id: string, id: number) => action === "saved"
+      ? delivery.pendingFrames.submit(who, { ...firstFrame, pane_id, id, delivery: "immediate", resend_id: row.id, resend_generation: id - 2 })
+      : delivery.pendingFrames["pending-action"](who, { type: "pending-action", pane_id, id, action: "steer", pending_id: row.id });
+    const notice = (from: string, to: string) => {
+      delivery.movePendingPane(from, to);
+      for (const client_ of new Set([owner, who])) {
+        const info = client_.data.attached.get(from);
+        client_.data.attached.delete(from);
+        if (info) client_.data.attached.set(to, info);
+      }
+    };
+    const between = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    const asked = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const replies: HerdrPane[] = [], seen: HerdrPane[] = [];
+    const get = spyOn(client, "agentGet").mockImplementation(async () => {
+      const captured = { ...f.pane };
+      replies.push(captured);
+      if (replies.length === 2) { asked.resolve(); await release.promise; }
+      return captured as never;
+    });
+    let checks = 0;
+    spyOn(client, "paneProcessInfo").mockImplementation(async pane_id => {
+      if (pane_id !== f.pane.pane_id) throw new client.HerdrError("pane_not_found", "gone");
+      const captured = { pane_id, shell_pid: 41000, foreground_processes: [...f.front] };
+      if (++checks === 2) { between.resolve(); await resume.promise; }
+      return captured;
+    });
+    f.lookup.mockImplementationOnce((id, dir, opts) => resolve(id, dir, {
+      ...opts, environOf: () => ["PI_CODING_AGENT_DIR=" + f.pane.cwd],
+      onAgent(agent) { opts?.onAgent?.(agent); seen.push(agent as HerdrPane); },
+    } as Parameters<typeof resolve>[2]));
+    const first = Promise.withResolvers<void>();
+    block(first.promise);
+    const attempt = send("p", 2);
+    await between.promise;
+    expect(seen).toMatchObject([{ pane_id: "p", terminal_id: "p", agent_session: null }]);
+    f.pane.pane_id = "q";
+    notice("p", "q");
+    first.resolve();
+    await attempt;
+    await serialize("p", () => {});
+    expect(replyTo(frames, 2)).toMatchObject({ ok: false });
+    expect(writes).toEqual([]);
+    const replacement = { ...f.pane, pane_id: "p", terminal_id: "other", agent: "claude", focused: false };
+    await answered(async () => ({ panes: [{ ...f.pane }, { ...replacement }], agents: [{ ...f.pane }, { ...replacement }] }) as unknown as SessionSnapshot);
+    replacement.pane_id = "s";
+    f.pane.pane_id = "p";
+    if (order !== "both notices pending") notice("p", "s");
+    if (order === "no notices pending") notice("q", "p");
+    f.pane.agent_session = evidence === "conflict" ? { ...report, value: f.path + ".other" } : evidence === "silent" ? null : report;
+    resume.resolve();
+    await asked.promise;
+    expect(get.mock.calls.map(call => call[0])).toEqual(["p", "p"]);
+    if (order === "both notices pending") notice("p", "s");
+    if (order !== "no notices pending") notice("q", "p");
+    f.pane.pane_id = "r";
+    notice("p", "r");
+    const during = evidence === "conflict" || evidence === "matching";
+    f.pane.agent_session = during ? report : null;
+    const answer = async () => {
+      release.resolve();
+      const result = await f.lookup.mock.results[1]?.value;
+      if (evidence === "conflict") expect(result).toBeNull();
+      expect(seen).toHaveLength(2);
+    };
+    if (!during) await answer();
+    const lane = Promise.withResolvers<void>();
+    block(lane.promise);
+    const retry = send("r", 3);
+    await Promise.resolve();
+    expect(await f.lookup.mock.results[2]?.value).toMatchObject({ selection: { leaf: "A" } });
+    if (during) await answer();
+    lane.resolve();
+    await retry;
+    await serialize("r", () => {});
+    const safe = evidence === "silent" || evidence === "matching";
+    expect(writes).toEqual(safe ? ["paste:A", "Enter:A"] : []);
+    if (!safe) expect(replyTo(frames, 3)).toMatchObject({ ok: false, code: "pending_target_changed" });
+  },
+);
+
+// the same with the fixture's own lookup: a replacement moves out of p (or closes) while Pi leaves and comes back, around a
+// lookup's second read
+unix.each((["replacement moves", "replacement moves before read", "no replacement", "replacement closes", "stay at p", "all moves after read"] as const)
+  .flatMap(route => (["steer", "saved"] as const).flatMap(action => (["conflict", "sighting", "silent", "matching"] as const).map(evidence => [route, action, evidence] as const))))(
+  "Pi Send now keeps a lookup's second read when a replacement and Pi move around it (%s, %s, %s)", async (route, action, evidence) => {
+    for (const id of ["p", "q", "r", "s"]) forgetReports(id);
+    const f = await fixture();
+    const report = f.pane.agent_session!;
+    f.pane.agent_session = null;
+    f.pane.agent_status = "idle";
+    const writes: string[] = [];
+    const { delivery, owner, serialize, block, frames, page } = writer(writes, f.snapshot);
+    cleanup.push(piWrites(f, writes));
+    await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" });
+    const row = delivery.pending.list(owner, "p")[0]!;
+    expect(row.state).toBe("held");
+    const who = action === "saved" ? page(crypto.randomUUID()) : owner;
+    const send = (pane_id: string, id: number) => action === "saved"
+      ? delivery.pendingFrames.submit(who, { ...firstFrame, pane_id, id, delivery: "immediate", resend_id: row.id, resend_generation: id - 2 })
+      : delivery.pendingFrames["pending-action"](who, { type: "pending-action", pane_id, id, action: "steer", pending_id: row.id });
+    const move = (to: string) => {
+      const from = f.pane.pane_id;
+      f.pane.pane_id = to;
+      delivery.movePendingPane(from, to);
+      for (const client_ of new Set([owner, who])) {
+        const info = client_.data.attached.get(from);
+        client_.data.attached.delete(from);
+        if (info) client_.data.attached.set(to, info);
+      }
+    };
+    spyOn(client, "paneProcessInfo").mockImplementation(async pane_id => {
+      if (pane_id !== f.pane.pane_id) throw new client.HerdrError("pane_not_found", "gone");
+      return { pane_id, shell_pid: 41000, foreground_processes: [...f.front] };
+    });
+    const between = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    const asked = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    let old: HerdrPane = { ...f.pane }, held = false;
+    const reads: HerdrPane[] = [];
+    f.told = (call, pane) => { if (call === 2) reads.push(pane); };
+    f.after = async call => { if (call === 2) { between.resolve(); await resume.promise; } };
+    f.reportRead = async phase => { if (phase === "again" && !held) { held = true; asked.resolve(); await release.promise; } };
+    f.lastRead = call => call === 2 ? old : { ...f.pane };
+    const first = Promise.withResolvers<void>();
+    block(first.promise);
+    const attempt = send("p", 2);
+    await between.promise;
+    expect(reads).toMatchObject([{ pane_id: "p", terminal_id: "p", agent_session: null }]);
+    if (route !== "all moves after read") move("q");
+    if (route === "replacement moves before read") delivery.movePendingPane("p", "s");
+    resume.resolve();
+    await asked.promise;
+    if (route === "all moves after read") move("q");
+    first.resolve();
+    await attempt;
+    await serialize("p", () => {});
+    expect(replyTo(frames, 2)).toMatchObject({ ok: false });
+    expect(writes).toEqual([]);
+    if (route === "replacement moves" || route === "stay at p" || route === "all moves after read") delivery.movePendingPane("p", "s");
+    if (route === "replacement closes") { delivery.pending.forget("p"); forgetReports("p"); }
+    move("p");
+    old = { ...f.pane, agent_session: evidence === "conflict" ? { ...report, value: f.path + ".other" } : evidence === "silent" ? null : report };
+    if (route !== "stay at p") move("r");
+    const answer = async () => {
+      release.resolve();
+      await f.lookup.mock.results[1]?.value;
+      expect(reads).toHaveLength(2);
+    };
+    const during = evidence === "conflict" || evidence === "matching";
+    if (during) f.pane.agent_session = report;
+    else await answer();
+    const lane = Promise.withResolvers<void>();
+    block(lane.promise);
+    const destination = f.pane.pane_id;
+    const retry = send(destination, 3);
+    await Promise.resolve();
+    expect(await f.lookup.mock.results[2]?.value).toMatchObject({ selection: { leaf: "A" } });
+    if (during) await answer();
+    lane.resolve();
     await retry;
     await serialize(destination, () => {});
     const safe = evidence === "silent" || evidence === "matching";

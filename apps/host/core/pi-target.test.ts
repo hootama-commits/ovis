@@ -132,25 +132,23 @@ it("follows a pane herdr moved under a new ID, judging what either ID's reads sh
   expect(piPinLost(other.identity)).toBe(true);
 });
 
-it("follows a pane moved away and back to where it is now, in a bounded walk", () => {
-  const { pane, identity, pin } = send();
+it("makes no pin from a send under way while herdr moved a pane, which it cannot place", () => {
+  const { pane, pin } = send();
   const away = crypto.randomUUID();
   moveReports(pane, away);
   moveReports(away, pane);
-  expect(pin()).toBe(true);
-  tellReport(pane, read(report()));
-  tellReport(pane, read(null));
-  expect(piPinLost(identity)).toBe(true);
+  expect(() => pin()).toThrow(expect.objectContaining({ code: "pending_target_changed" }));
 });
 
-it("keeps herdr's moves only in what is in flight across them, and none once that is done", () => {
+it("tells what is in flight that herdr moved a pane, and nothing once it is done", () => {
   const flight = holdMoves(reportClock()), from = crypto.randomUUID();
-  for (let move = 0; move < 4096; move++) moveReports(move % 2 ? from + "-b" : from, move % 2 ? from : from + "-b");
-  expect(flight.moves).toHaveLength(4096);
+  expect(flight.movedAt).toBeUndefined();
+  moveReports(from, from + "-b");
+  const heard = flight.movedAt;
+  expect(heard).toBeGreaterThan(flight.since);
   releaseMoves(flight);
-  expect(flight.moves).toHaveLength(0);
-  moveReports(from, from + "-c");
-  expect(flight.moves).toHaveLength(0);
+  moveReports(from + "-b", from);
+  expect(flight.movedAt).toBe(heard);
 });
 
 it("rebuilds no log from an answer to a read asked before herdr told the pane closed", () => {

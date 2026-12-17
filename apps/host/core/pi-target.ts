@@ -132,6 +132,8 @@ export function pinPiTarget(identity: PendingIdentity, look: Look, target = look
 
 function pinned(identity: PendingIdentity, look: Look, target: PiTarget | undefined): boolean {
   identity.piSince ??= look.since;
+  // a lookup herdr moved a pane across cannot tell where its pane is now: no pin is made from it (report-clock.ts moveReports)
+  if (!identity.piSession && target && look.moves.movedAt !== undefined) throw piChanged();
   if (!identity.piSession && target) {
     // checked before it is kept: a target in another terminal, or one this send's own lookup does not confirm, never is
     if (target.terminalId !== identity.terminalId || (look.seen && !sameTarget(target, look.seen))) throw piChanged();
