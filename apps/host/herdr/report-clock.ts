@@ -91,6 +91,18 @@ function moved(paneId: string, after: number, flight: Flight | undefined): strin
   return pane;
 }
 
+/**
+ * Every pane ID an answer to a read of `paneId` asked at `after` may be about: the ID itself and each one its pane moved
+ * through; `touched` when a move `flight` saw since then left or entered any of them.
+ */
+function candidates(paneId: string, after: number, flight: Flight | undefined): { readonly ids: ReadonlySet<string>; readonly touched: boolean } {
+  const ids = new Set([paneId]);
+  let pane = paneId;
+  const since = (flight?.moves ?? []).filter((move) => move.at > after);
+  for (const move of since) if (move.from === pane) ids.add(pane = move.to);
+  return { ids, touched: since.some((move) => ids.has(move.from) || ids.has(move.to)) };
+}
+
 /** Holds the moves herdr makes from now, for what arrived at `since` (a send's lookup, a snapshot) until released or collected. */
 export function holdMoves(since: number): Flight {
   const flight: Flight = { since, moves: [], ref: undefined as unknown as WeakRef<Flight> };
@@ -122,14 +134,15 @@ function told(paneId: string, read: ReportRead, asked: boolean): void {
 }
 
 /**
- * A read of herdr's report for the pane ID, told the moment its answer arrived. One asked before herdr moved the pane
- * (`flight`, held while it was asked) may be of the pane that moved or of whatever is in the ID now: it counts for both, so
- * whatever it shows holds every pin it may be about.
+ * A read of herdr's report for the pane ID, told the moment its answer arrived. One whose IDs a move touched while it was out
+ * (`flight`, held while it was asked) may be of the pane that moved or of whatever is in an ID now: it counts for every ID it
+ * may be about, and no close drops it, so whatever it shows holds every pin it may be about. Only an answer no move touched
+ * is the asked pane's alone, dropped once herdr told that pane closed.
  */
 export function tellReport(paneId: string, read: ReportRead, flight?: Flight): void {
-  const now = moved(paneId, read.startedAt, flight);
-  if (now !== paneId) told(now, read, false);
-  told(paneId, read, true);
+  const { ids, touched } = candidates(paneId, read.startedAt, flight);
+  if (!touched) return told(paneId, read, true);
+  for (const id of ids) told(id, read, false);
 }
 
 /**

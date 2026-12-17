@@ -3742,6 +3742,56 @@ unix.each((["fresh q before notice", "fresh q after notice", "old reply before n
   },
 );
 
+// --- review r12 of #6972 (Codex replays r12-repro.ts, r12-roster.ts): no close drops a late answer whose IDs a move touched ---
+
+// a Send now's lookup of p is out; Pi moves to q, the attempt fails; a replacement at p (seen or not) closes; Pi returns to p
+unix.each((["return after close", "return after seen replacement closes", "return without close", "close and stay away"] as const).flatMap(route =>
+  (["steer", "saved"] as const).flatMap(action => (["conflict", "sighting", "silent", "matching"] as const).map(evidence => [route, action, evidence] as const))))(
+  "Pi Send now keeps a late answer when its pane left, the ID it left closed and it came back (%s, %s, %s)", async (route, action, evidence) => {
+    for (const id of ["p", "q"]) forgetReports(id);
+    const h = await lateLookup(action, "p");
+    const { f, report, writes, frames, block, serialize, delivery } = h;
+    spyOn(client, "paneProcessInfo").mockImplementation(async pane_id => {
+      if (pane_id !== f.pane.pane_id) throw new client.HerdrError("pane_not_found", "gone");
+      return { pane_id, shell_pid: 41000, foreground_processes: [...f.front] };
+    });
+    const old = { ...f.pane, agent_session: evidence === "conflict" ? { ...report, value: f.path + ".other" } : evidence === "silent" ? null : report };
+    const first = Promise.withResolvers<void>();
+    block(first.promise);
+    const attempt = h.send("p", 2);
+    await h.asks;
+    h.moveTo("p", "q");
+    first.resolve();
+    await attempt;
+    await serialize("p", () => {});
+    expect(replyTo(frames, 2)).toMatchObject({ ok: false });
+    expect(writes).toEqual([]);
+    if (route.includes("seen")) await answered(async () => ({ panes: [{ ...f.pane }, { ...f.pane, pane_id: "p", terminal_id: "other", agent: "claude", focused: false }] }) as unknown as SessionSnapshot);
+    if (route !== "return without close") { delivery.pending.forget("p"); forgetReports("p"); }
+    if (route !== "close and stay away") h.moveTo("q", "p");
+    const destination = f.pane.pane_id;
+    const answer = async () => {
+      h.release.resolve(old as HerdrPane);
+      expect(await f.lookup.mock.results[1]?.value).toBeNull();
+    };
+    const duringRetry = evidence === "conflict" || evidence === "matching";
+    if (duringRetry) f.pane.agent_session = report;
+    else await answer();
+    const retryLane = Promise.withResolvers<void>();
+    block(retryLane.promise);
+    const retry = h.send(destination, 3);
+    await Promise.resolve();
+    expect(await f.lookup.mock.results[2]?.value).toMatchObject({ selection: { leaf: "A" } });
+    if (duringRetry) await answer();
+    retryLane.resolve();
+    await retry;
+    await serialize(destination, () => {});
+    const safe = evidence === "silent" || evidence === "matching";
+    expect(writes).toEqual(safe ? ["paste:A", "Enter:A"] : []);
+    if (!safe) expect(replyTo(frames, 3)).toMatchObject({ ok: false, code: "pending_target_changed" });
+  },
+);
+
 unix("Chat does not bind a file-tail questionnaire when a legacy Pi bridge names only the file", async () => {
   const f = await fixture(true);
   appendFileSync(f.path, line({ type: "message", id: "call", parentId: "B", message: {
