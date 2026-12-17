@@ -53,6 +53,8 @@ import { invalidateWorktreeListing, prefetchAgentKinds, prefetchWorktreeListing 
 import { EMPTY_AGENTS, EMPTY_PANES, EMPTY_TABS, indexAgentsByWorkspace, indexPaneCountByTab, indexPanesByWorkspace, indexTabsByWorkspace } from "../lib/sidebarIndex.ts";
 import { cancelHoverPrefetch, immediatePanePrefetch, scheduleHoverPrefetch, warmPaneSwitch } from "../lib/hoverPrefetch.ts";
 import { cn } from "./ui/cn.ts";
+import { indexPrsByWorkspace, useMachinePullRequests, useSidebarPullRequestsContext } from "../lib/useSidebarPullRequests.ts";
+import { WorkspacePrBadge } from "./WorkspacePrBadge.tsx";
 
 const FILTER_NOTE_CLASS = "sidebar-filter-note flex-none py-0 px-[var(--space-1)] [border:var(--hairline)_solid_var(--border-strong)] rounded-sm text-text-dim text-md font-[var(--fw-medium)] leading-[calc(var(--fs-md)+var(--space-1))] whitespace-nowrap";
 const PANE_META_CLASS = "sidebar-pane-meta absolute inset-y-0 right-0 inline-flex items-center justify-center flex-none w-[var(--space-6)] [&>.sidebar-status]:basis-full [&>.sidebar-status]:w-full";
@@ -131,6 +133,13 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
   const { repositoryWorkspaces, notCheckout } = useRepositoryWorkspaces({ machineId, snapshot, online, watching, offered: worktreesOffered, listWorktrees, readWorktreeInventory });
   const { branches, rememberOpened } = useWorktreeBranches(snapshot, online, true, repositoryWorkspaces, watching, notCheckout);
   const { filter, reportBranches } = useSidebarFilter();
+  const prContext = useSidebarPullRequestsContext();
+  const workspacePrSignature = useMemo(
+    () => (snapshot?.workspaces ?? []).map((workspace) => `${workspace.workspace_id}:${workspace.worktree?.checkout_path ?? ""}`).join("|"),
+    [snapshot],
+  );
+  const machinePrData = useMachinePullRequests(machineId, online && prContext !== null, workspacePrSignature);
+  const prByWorkspace = useMemo(() => indexPrsByWorkspace(machinePrData), [machinePrData]);
   const filtered = machineFilter(filter, machineId);
   useEffect(() => {
     reportBranches(machineId, new Map([...branches].flatMap(([id, known]) => known.branch ? [[id, known.branch] as const] : [])));
@@ -827,6 +836,7 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
     const tabDrop = online && !watching && tabDropWorkspaceId === workspace.workspace_id;
     const draggingRow = dragWorkspaceId === workspace.workspace_id;
     const liftedRow = touchDrag?.source === workspace.workspace_id;
+    const workspacePrs = prByWorkspace.get(workspace.workspace_id) ?? [];
     return <li
       className={cn(
         "workspace workspace-group pane-item relative flex flex-col rounded-md transition-opacity duration-[var(--dur-fast)] ease-out motion-reduce:transition-none",
@@ -960,6 +970,22 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
           </span>
         </div>;
         }}</RosterPanes>
+        {workspacePrs.length > 0 && !editingWorkspace && prContext && (
+          <WorkspacePrBadge
+            prs={workspacePrs}
+            twoLine={twoLine}
+            menuOpen={menuOpen}
+            onOpenPanel={(prNumber) => prContext.onOpenWorkspacePr({
+              machineId,
+              paneId: initialPane.pane_id,
+              workspaceTitle: rowTitle,
+              branch: workspacePrs[0]?.head_ref,
+              checkoutPath: workspace.worktree?.checkout_path ?? initialPane.cwd ?? "",
+              prs: workspacePrs,
+              initialPrNumber: prNumber,
+            })}
+          />
+        )}
         <div className={cn(
           "workspace-actions items-center flex-none",
           editingWorkspace ? "hidden" : "flex",

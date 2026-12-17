@@ -6,7 +6,13 @@ an Ovis host and no separate agent service.
 
 ## Find a live agent
 
-Set `OVIS_URL` to your host and supply the usual `OVIS_TOKEN` or `OVIS_DEVICE_TOKEN`.
+In a terminal of the desktop app, `ovis sdk` reaches that app, on whatever port it picked; elsewhere
+it asks the address `ovis status` reports, and sends the environment's `OVIS_TOKEN` or
+`OVIS_DEVICE_TOKEN` there only once that address answers as an Ovis (`host_unverified` otherwise). For any other host (for example an Ovis whose port is set
+only in its own service environment), set `OVIS_URL`, with the usual `OVIS_TOKEN` or
+`OVIS_DEVICE_TOKEN`, or pass `--url`. `OVIS_URL` and `--url` always win. A `--url` on another origin
+than `OVIS_URL` takes no token from the environment: name it with `--token-env OVIS_TOKEN` or
+`--device-token-env OVIS_DEVICE_TOKEN`.
 Use the pane ID from the list in subsequent commands. Add `--machine-id` to target a connected PC.
 
 ```sh
@@ -95,10 +101,22 @@ can still submit a model or effort without a binding.
 
 ## Identify a local Codex conversation
 
-On Linux or macOS, run `/statusline` in local Codex and enable `thread-id`. You can keep
-the other items in your footer. When two panes show the same answer, Chat can use the
-visible ID to find the matching conversation. With `/side` open, Chat checks which
-editor has focus. A new thread may have no saved history until the first message.
+On Linux and macOS, the first local Codex launch or resume through Ovis adds
+`thread-id` to the built-in status line in `$CODEX_HOME/config.toml`. The default
+folder is `~/.codex`. Ovis keeps your other items and skips an empty list or a
+custom provider. Anyone who sees that terminal can see the ID, including outside Ovis.
+
+To skip automatic setup, start the Ovis host with `OVIS_CODEX_THREAD_ID=0`.
+To change the footer yourself, run `/statusline` in Codex. Ovis records the first
+setup in `$CODEX_HOME/.ovis-thread-id-v1` so it won't undo your choice.
+If you save `config.toml` at the instant Ovis replaces it, Ovis keeps the displaced
+file as `$CODEX_HOME/.ovis-config-<uuid>.bak`. Compare it with `config.toml` to
+recover any settings you changed.
+
+On Windows, run `/statusline` in local Codex and enable `thread-id` to show the ID.
+When two panes show the same answer, Chat can use the visible ID to find the matching
+conversation. With `/side` open, Chat checks which editor has focus. A new thread
+may have no saved history until the first message.
 
 If the full ID takes up too much space, Codex 0.178.0 supports a custom MCP status line.
 On the machine running Codex, register the optional provider once with
