@@ -13,8 +13,9 @@ const read = (shown: ReportRead["report"], asked = reportClock()): ReportRead =>
 type Submission = Parameters<typeof pinPiSubmitted>[1];
 /** A send's submission lookup that arrived now on `pane` and confirmed `seen` (`moved`: herdr moved a pane before it answered). */
 function lookup(pane: string, seen: typeof target | null = target, moved = false): Submission {
-  const since = reportClock();
-  return { looked: Promise.resolve({ found: null, seen: seen ?? undefined, paneId: pane, since, moves: holdMoves(since), moved }) } as unknown as Submission;
+  const since = reportClock(), moves = holdMoves(since);
+  if (moved) moves.movedAt = reportClock();
+  return { since, looked: Promise.resolve({ found: null, seen: seen ?? undefined, paneId: pane, since, moves }) } as unknown as Submission;
 }
 /** A send arriving now on a fresh pane, pinned by its own lookup (which confirmed `target`). */
 function send(pane = crypto.randomUUID()) {
@@ -182,19 +183,39 @@ it("pins a message to the first target any send's lookup of it confirmed, and ho
   expect(after.piSession).toBe(message.piSession);
 });
 
-it("takes no pin from a lookup that confirmed nothing, nor from one herdr moved a pane across before it answered", async () => {
+it("takes no pin from a lookup that confirmed nothing; one herdr moved a pane across pins all the same, lost for the sends under way", async () => {
   const pane = crypto.randomUUID(), message: PendingIdentity = { agent: "pi", terminalId: "t", session: null };
-  const none = lookup(pane, null), moved = lookup(pane, { ...target, selection: "g2" }, true);
+  const none = lookup(pane, null);
   ownPiSend(message, none);
-  ownPiSend(message, moved);
   await none.looked;
-  await moved.looked;
   expect(message.piSession).toBeUndefined();
-  const confirmed = lookup(pane);
-  ownPiSend(message, confirmed);
-  await confirmed.looked;
+  const moved = lookup(pane, target, true);
+  ownPiSend(message, moved);
+  await moved.looked;
   expect(message.piSession).toMatchObject({ selection: "g1" });
-  expect(message.piSession?.lostAt).toBeUndefined();
+  expect(piPinLost({ ...message, piSince: moved.since })).toBe(true);
+  // from the first lookup with no move that confirms it, the pin judges that pane's reports since the message's first send
+  const sighting = reportClock();
+  tellReport(pane, read(report(), sighting));
+  tellReport(pane, read(null));
+  const after = reportClock(), placing = lookup(pane);
+  expect(piPinLost({ ...message, piSince: after })).toBe(false);
+  ownPiSend(message, placing);
+  await placing.looked;
+  expect(piPinLost({ ...message, piSince: sighting })).toBe(true);
+});
+
+it("judges a message's pin on herdr's reports from its first send, whichever send's lookup made it", async () => {
+  const pane = crypto.randomUUID(), message: PendingIdentity = { agent: "pi", terminalId: "t", session: null };
+  const original = lookup(pane);
+  ownPiSend(message, original);
+  tellReport(pane, read(report()));
+  const duplicate = lookup(pane);
+  tellReport(pane, read(null));
+  ownPiSend(message, duplicate);
+  await duplicate.looked;
+  expect(message.piSession).toMatchObject({ selection: "g1" });
+  expect(piPinLost({ ...message, piSince: original.since })).toBe(true);
 });
 
 it("pins a message to a target its lookup confirmed in another terminal, so a send in the message's own terminal never goes", async () => {

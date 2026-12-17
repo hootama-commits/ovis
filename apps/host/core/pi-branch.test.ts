@@ -3063,7 +3063,9 @@ unix.each(["reuse 62", "reuse 62, changed path", "reuse 62, stable", "reuse 62, 
       },
     });
     await h.finish(variant, stable, async () => { late.resolve(); await lateAnswer; });
-    expect(h.writes).toEqual(stable ? ["paste:A", "Enter:A"] : []);
+    // a late answer from before the move, about whatever is in the old ID now, counts for the message's pin from its first send
+    // on and holds a retry that arrived before it answered (Known limits)
+    expect(h.writes).toEqual(stable && !variant.startsWith("late reused,") ? ["paste:A", "Enter:A"] : []);
   },
 );
 
@@ -3110,7 +3112,8 @@ unix.each(["62, lost", "63, lost", "64, lost", "63, changed path", "63, unchange
     });
     await h.finish(mode.endsWith("changed path") ? "changed path" : mode.endsWith("branch B") ? "branch B" : "", !mode.endsWith("lost") && !mode.endsWith("changed path") && !mode.endsWith("branch B"),
       async () => { delay.resolve(); await late; });
-    expect(h.writes).toEqual(lateMode || mode.endsWith("unchanged") ? ["paste:A", "Enter:A"] : []);
+    // as above: the late answer naming the old ID's new occupant holds the retry under way (Known limits)
+    expect(h.writes).toEqual(mode === "early" || mode.endsWith("no reuse") || mode.endsWith("unchanged") ? ["paste:A", "Enter:A"] : []);
   },
 );
 
@@ -4612,66 +4615,75 @@ function seeded(seed: number): () => number {
   };
 }
 
-type Played = { readonly t: "start"; readonly lookup: number } | { readonly t: "answer"; readonly lookup: number; readonly leaf: string | null }
+type Played = { readonly t: "start"; readonly lookup: number }
+  | { readonly t: "answer"; readonly lookup: number; readonly target: boolean; readonly epoch: number; readonly report: boolean }
   | { readonly t: "arrive"; readonly send: number } | { readonly t: "done"; readonly send: number; readonly ok: boolean }
-  | { readonly t: "move" } | { readonly t: "write"; readonly text: string };
+  | { readonly t: "move" } | { readonly t: "write"; readonly text: string; readonly epoch: number };
 
 /**
- * The pin rule over one played schedule, kept by the test itself: the message's pin is the first target a send's lookup of it
- * confirmed with no move between that lookup's start and its answer; a later such target that differs is a disagreement. A
- * send's paste goes only to the pin, and only when no move and no disagreement came between that send's arrival and its paste
- * (the final reads right before a write are the accepted window, as everywhere in this file).
+ * The pin rule over one played schedule, kept by the test itself. Pi's branch is a generation (\`epoch\`): every branch choice
+ * makes a new one. The message's pin is the first generation a send's lookup of it confirmed, whatever moved meanwhile. A later
+ * lookup confirming another generation disagrees; a lookup asked after one that saw herdr's report of the file was answered,
+ * seeing none, is a lost report. A paste goes only to the pin's generation, and only for a send that no move, disagreement or
+ * lost report came after, until its paste (the final reads right before a write are the accepted window, as everywhere in this
+ * file).
  */
 function pinRuleBroken(played: readonly Played[]): string | undefined {
-  const startedAt = new Map<number, number>(), moves: number[] = [], disagreed: number[] = [];
-  let pin: string | undefined;
+  const startedAt = new Map<number, number>(), moves: number[] = [], against: number[] = [], sightings: number[] = [];
+  let pin: number | undefined;
   played.forEach((event, step) => {
     if (event.t === "start") startedAt.set(event.lookup, step);
     if (event.t === "move") moves.push(step);
-    if (event.t !== "answer" || event.leaf === null) return;
-    const from = startedAt.get(event.lookup) ?? -1;
-    if (moves.some((move) => move > from)) return;
-    if (pin === undefined) pin = event.leaf;
-    else if (event.leaf !== pin) disagreed.push(step);
+    if (event.t !== "answer") return;
+    if (event.report) sightings.push(step);
+    else if (sightings.some((seen) => seen < (startedAt.get(event.lookup) ?? -1))) against.push(step);
+    if (!event.target) return;
+    if (pin === undefined) pin = event.epoch;
+    else if (event.epoch !== pin) against.push(step);
   });
   const arrivals = new Map<number, number>();
   for (const [step, event] of played.entries()) if (event.t === "arrive") arrivals.set(event.send, step);
-  let paste: { step: number; leaf: string } | undefined;
+  let paste: { step: number; epoch: number } | undefined;
   for (const [step, event] of played.entries()) {
     if (event.t !== "write") continue;
-    const [kind, leaf] = event.text.split(":") as [string, string];
-    if (kind === "paste") { paste = { step, leaf }; continue; }
+    if (event.text.startsWith("paste")) { paste = { step, epoch: event.epoch }; continue; }
     if (!paste) return "Enter without a paste";
-    if (paste.leaf !== pin) return `typed ${paste.leaf} where the pin is ${pin}`;
+    if (pin === undefined) return "typed with no confirmed pin";
+    if (paste.epoch !== pin) return `typed generation ${paste.epoch} where the pin is ${pin}`;
     // the send that typed is the first one that went after this Enter
-    const done = played.slice(step).find((later): later is Extract<Played, { t: "done" }> => later.t === "done" && later.ok === true);
+    const done = played.slice(step).find((later): later is Extract<Played, { t: "done" }> => later.t === "done" && later.ok);
     if (!done) return "a write no send answered for";
     const arrived = arrivals.get(done.send)!, typedAt = paste.step;
     if (moves.some((move) => move > arrived && move < typedAt)) return `send ${done.send} typed across a move`;
-    if (disagreed.some((at) => at > arrived && at < typedAt)) return `send ${done.send} typed after two lookups disagreed`;
+    if (against.some((at) => at > arrived && at < typedAt)) return `send ${done.send} typed after a lookup or report disagreed`;
     paste = undefined;
   }
   return undefined;
 }
 
-// 500 fixed schedules: a held message (ordinary, or a first message whose admission lookup is still out) gets Send now and saved
-// copies, new and duplicate generations, their lookups answered in random order while Pi switches branches, goes missing, another
-// pane moves and the pane's lane is busy; whatever is typed must keep the pin rule (pinRuleBroken)
-unix.each(Array.from({ length: 500 }, (_, seed) => seed))("Pi held message keeps the pin rule over random interleavings (seed %d)", async seed => {
+// 500 fixed schedules (Codex's review r18 seeds among them), then 500 more in which herdr's report of the file also comes and
+// goes: a held message (ordinary, or a first message whose admission lookup is still out) gets Send now and saved copies, new
+// and duplicate generations, their lookups answered in random order while Pi switches branches, goes missing, another pane moves
+// and the pane's lane is busy; whatever is typed must keep the pin rule (pinRuleBroken)
+unix.each((["lookups", "reports"] as const).flatMap(kind => Array.from({ length: 500 }, (_, seed) => [kind, seed] as const)))(
+  "Pi held message keeps the pin rule over random interleavings (%s, seed %d)", async (kind, seed) => {
   const random = seeded(seed), pick = <T,>(of: readonly T[]): T => of[Math.floor(random() * of.length)]!;
   for (const id of ["p", "q", "s"]) forgetReports(id);
   const f = await fixture();
   f.pane.agent_status = "idle";
+  const named = f.pane.agent_session ?? null;
   const played: Played[] = [];
+  let epoch = 0;
+  const select = async (entry: { id: string }) => { epoch++; await f.select(entry); };
   const writes: string[] = [];
   writes.push = (...texts: string[]) => {
-    for (const text of texts) played.push({ t: "write", text });
+    for (const text of texts) played.push({ t: "write", text, epoch });
     return Array.prototype.push.apply(writes, texts);
   };
-  let named = true;
+  let shown = true;
   const { delivery, owner, frames, serialize, page } = writer(writes, async () => {
     const shot = await f.snapshot();
-    return named ? shot : { ...shot, panes: [{ ...f.pane, agent: null, agent_session: null }] } as SessionSnapshot;
+    return shown ? shot : { ...shot, panes: [{ ...f.pane, agent: null, agent_session: null }] } as SessionSnapshot;
   });
   cleanup.push(piWrites(f, writes));
   // the lookups of the sends played: each waits for its own gate, answered when the schedule says
@@ -4690,16 +4702,15 @@ unix.each(Array.from({ length: 500 }, (_, seed) => seed))("Pi held message keeps
     played.push({ t: "start", lookup });
     const submission = submitted(paneId, atArrival);
     looked.set(lookup, submission.looked.then((look) => {
-      const found = look.found && "selection" in look.found ? look.found.selection : undefined;
-      played.push({ t: "answer", lookup, leaf: look.seen && found ? found.leaf : null });
+      played.push({ t: "answer", lookup, target: look.seen !== undefined, epoch, report: f.pane.agent_session !== null });
     }));
     return submission;
   });
   let row: { id: string };
   if (first) {
-    named = false;
+    shown = false;
     row = await delivery.queueFirstMessage("p", "FIRST", "pi", owner.data.connectionId, 41001);
-    named = true;
+    shown = true;
   } else {
     f.missing(true);
     await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" });
@@ -4711,9 +4722,11 @@ unix.each(Array.from({ length: 500 }, (_, seed) => seed))("Pi held message keeps
   }
   const saved = page(crypto.randomUUID());
   const sends: Promise<unknown>[] = [];
+  const ops = ["send", "send", "send", "answer", "answer", "answer", "branch", "branch", "missing", "move", "lane",
+    ...(kind === "reports" ? ["report", "report"] as const : [])] as const;
   let id = 2, generation = 0, busy: PromiseWithResolvers<void> | undefined, moved = false;
   for (let step = 0; step < 12; step++) {
-    const op = pick(["send", "send", "send", "answer", "answer", "answer", "branch", "branch", "missing", "move", "lane"] as const);
+    const op = pick(ops);
     if (op === "send") {
       const send = id++, fresh = generation === 0 || random() < 0.6, use = fresh ? generation++ : Math.floor(random() * generation);
       played.push({ t: "arrive", send });
@@ -4729,14 +4742,18 @@ unix.each(Array.from({ length: 500 }, (_, seed) => seed))("Pi held message keeps
       gate.resolve();
       await f.lookup.mock.results[lookup - 1]?.value;
       await looked.get(lookup);
-    } else if (op === "branch") await f.select(pick([f.a, f.b]));
+    } else if (op === "branch") await select(pick([f.a, f.b]));
     else if (op === "missing") f.missing(random() < 0.3);
+    else if (op === "report") f.pane.agent_session = random() < 0.5 ? null : named;
     else if (op === "move") {
       played.push({ t: "move" });
       delivery.movePendingPane(moved ? "s" : "q", moved ? "q" : "s");
       moved = !moved;
     } else if (busy) { busy.resolve(); busy = undefined; }
-    else { busy = Promise.withResolvers<void>(); void serialize("p", () => busy!.promise); }
+    else {
+      const held = busy = Promise.withResolvers<void>();
+      void serialize("p", () => held.promise);
+    }
   }
   draining = true;
   gates.forEach((gate) => gate.resolve());
@@ -4747,6 +4764,239 @@ unix.each(Array.from({ length: 500 }, (_, seed) => seed))("Pi held message keeps
   await Promise.all(looked.values());
   expect(pinRuleBroken(played)).toBeUndefined();
 });
+
+// --- review r18 of #6972 (Codex probes r18-repro.ts, r18-moves.ts, r18-evidence.ts, r18-reports.ts): a move never discards what
+// a lookup confirmed, and a message's pin judges herdr's reports from its first send ---
+
+/** Each submission lookup made from now, in the order sends asked them: awaiting one waits for that lookup itself. */
+function submissionLookups(): Promise<unknown>[] {
+  const looks: Promise<unknown>[] = [], submitted = piTargets.submittedPi;
+  spyOn(piTargets, "submittedPi").mockImplementation((paneId, atArrival) => {
+    const submission = submitted(paneId, atArrival);
+    looks.push(submission.looked);
+    return submission;
+  });
+  return looks;
+}
+
+// a launched Pi's first message (no page asked it) is held; another pane moves while its admission lookup confirms A; Pi then
+// goes to B and Send now is refused
+unix("First Pi message whose admission lookup confirmed A across another pane's move is never sent to B", async () => {
+  for (const id of ["p", "q", "s"]) forgetReports(id);
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  const writes: string[] = [];
+  const { delivery, owner, frames, serialize } = writer(writes, f.snapshot);
+  cleanup.push(piWrites(f, writes));
+  const gate = Promise.withResolvers<void>();
+  f.reportRead = async phase => { if (phase === "start" && f.lookups() === 1) await gate.promise; };
+  const launch = delivery.queueFirstMessage("p", "FIRST", "pi", null, 41001);
+  await f.lookupStarted;
+  delivery.movePendingPane("q", "s");
+  gate.resolve();
+  const row = await launch;
+  await serialize("p", () => {});
+  expect(row.state).toBe("held");
+  expect(writes).toEqual([]);
+  const a = await f.lookup.mock.results[0]?.value as { selection: { generation: string } };
+  expect(a).toMatchObject({ selection: { leaf: "A" } });
+  await f.select(f.b);
+  await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 2, pane_id: "p", pending_id: row.id, action: "steer", resend_generation: 0 });
+  await serialize("p", () => {});
+  const b = await f.lookup.mock.results[1]?.value as { selection: { generation: string } };
+  expect(b).toMatchObject({ selection: { leaf: "B" } });
+  expect(b.selection.generation).not.toBe(a.selection.generation);
+  expect(writes).toEqual([]);
+  expect(replyTo(frames, 2)).toMatchObject({ ok: false, code: "pending_target_changed" });
+});
+
+// another pane moves as a lookup confirms A (as it starts, between its reads, after it, or not at all), for a first message's
+// admission or a Send now refused meanwhile; then Pi goes to B, or to B and back to A (a new generation), or stays
+unix.each((["launch", "steer"] as const).flatMap(first => (["steer", "saved"] as const).flatMap(last =>
+  (["start", "again", "after", "none"] as const).flatMap(when => (["B", "ABA", "stable"] as const).map(change => [first, last, when, change] as const)))))(
+  "Pi message whose lookup confirmed A while another pane moved keeps A (%s, retry %s, move %s, %s)", async (first, last, when, change) => {
+    for (const id of ["p", "q", "s"]) forgetReports(id);
+    const f = await fixture();
+    f.pane.agent_status = "idle";
+    const writes: string[] = [];
+    const { delivery, owner, page, frames, serialize } = writer(writes, f.snapshot);
+    cleanup.push(piWrites(f, writes));
+    const saved = page(crypto.randomUUID());
+    let row: { id: string; state?: string } | undefined;
+    if (first === "steer") {
+      f.missing(true);
+      await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" });
+      row = delivery.pending.list(owner, "p")[0]!;
+      await serialize("p", () => {});
+      expect(row.state).toBe("held");
+      expect(await f.lookup.mock.results[0]?.value).toBeNull();
+      f.missing(false);
+    }
+    const send = (id: number, route: string, generation: number) => route === "saved"
+      ? delivery.pendingFrames.submit(saved, { ...firstFrame, id, delivery: "immediate", resend_id: row!.id, resend_generation: generation })
+      : delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id, pane_id: "p", action: "steer", pending_id: row!.id, resend_generation: generation });
+    const lane = Promise.withResolvers<void>();
+    const busy = serialize("p", () => lane.promise);
+    const index = f.lookup.mock.results.length;
+    const reached = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    f.reportRead = async phase => {
+      if (phase === (when === "again" ? "again" : "start") && f.lookups() === index + 1) { reached.resolve(); await release.promise; }
+    };
+    const looks = submissionLookups();
+    const attempt = first === "launch" ? delivery.queueFirstMessage("p", "FIRST", "pi", null, 41001) : send(2, "steer", 0);
+    await reached.promise;
+    if (when === "start" || when === "again") delivery.movePendingPane("q", "s");
+    release.resolve();
+    const a = await f.lookup.mock.results[index]?.value as { selection: { generation: string } };
+    expect(a).toMatchObject({ selection: { leaf: "A" } });
+    await looks[0];
+    if (when === "after") delivery.movePendingPane("q", "s");
+    if (first === "steer") f.missing(true);
+    lane.resolve();
+    await busy;
+    const launched = await attempt;
+    await serialize("p", () => {});
+    if (first === "launch") {
+      row = launched as { id: string; state: string };
+      expect(row.state).toBe("held");
+    } else {
+      expect(replyTo(frames, 2)).toMatchObject({ ok: false, code: "pending_target_changed" });
+      f.missing(false);
+    }
+    expect(writes).toEqual([]);
+    if (change !== "stable") await f.select(f.b);
+    if (change === "ABA") await f.select(f.a);
+    const retry = f.lookup.mock.results.length;
+    await send(3, last, first === "launch" ? 0 : 1);
+    await serialize("p", () => {});
+    const b = await f.lookup.mock.results[retry]?.value as { selection: { generation: string } };
+    expect(b).toMatchObject({ selection: { leaf: change === "B" ? "B" : "A" } });
+    expect(b.selection.generation === a.selection.generation).toBe(change === "stable");
+    expect(writes).toEqual(change === "stable" ? ["paste:A", "Enter:A"] : []);
+    expect((replyTo(frames, 3) as { ok?: boolean } | undefined)?.ok).toBe(change === "stable");
+  },
+);
+
+// two Send nows of an unpinned first message overlap: herdr names A's file to the first one's reads, then stops naming it; the
+// second's lookup confirms A first: the pin judges the first one's reads too, so neither is typed
+unix("Pi message pinned by an overlapping Send now is judged on the first Send now's reads of herdr's report too", async () => {
+  for (const id of ["p", "q", "s"]) forgetReports(id);
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  const report = f.pane.agent_session!;
+  f.pane.agent_session = null;
+  f.missing(true);
+  const writes: string[] = [];
+  const { delivery, owner, page, frames, serialize } = writer(writes, f.snapshot);
+  cleanup.push(piWrites(f, writes));
+  const other = page(crypto.randomUUID());
+  const row = await delivery.queueFirstMessage("p", "FIRST", "pi", owner.data.connectionId, 41001);
+  await serialize("p", () => {});
+  expect(row.state).toBe("held");
+  expect(await f.lookup.mock.results[0]?.value).toBeNull();
+  f.missing(false);
+  const lane = Promise.withResolvers<void>(), foreground = Promise.withResolvers<void>(), reports = Promise.withResolvers<void>();
+  const busy = serialize("p", () => lane.promise);
+  const steer = (who: Client, id: number) => delivery.pendingFrames["pending-action"](who,
+    { type: "pending-action", id, pane_id: "p", action: "steer", pending_id: row.id, resend_generation: 0 });
+  const sent: (string | null)[] = [];
+  f.told = (call, agent) => {
+    if (call === 2 || call === 3) sent.push(agent.agent_session?.value ?? null);
+    if (sent.length === 2) reports.resolve();
+  };
+  let checks = 0;
+  f.after = async call => { if (call === 2 && ++checks === 2) await foreground.promise; };
+  const looks = submissionLookups();
+  f.pane.agent_session = report;
+  const first = steer(owner, 2);
+  await reports.promise;
+  expect(sent).toEqual([f.path, f.path]);
+  f.pane.agent_session = null;
+  const duplicate = steer(other, 3);
+  const quick = await f.lookup.mock.results[2]?.value as { selection?: unknown };
+  expect(quick).toMatchObject({ selection: { leaf: "A" } });
+  expect(sent).toEqual([f.path, f.path, null, null]);
+  await looks[1];
+  foreground.resolve();
+  const slow = await f.lookup.mock.results[1]?.value as { selection?: unknown };
+  expect(slow.selection).toEqual(quick.selection);
+  await looks[0];
+  lane.resolve();
+  await busy;
+  await Promise.all([first, duplicate]);
+  await serialize("p", () => {});
+  expect(writes).toEqual([]);
+  for (const id of [2, 3]) expect(replyTo(frames, id)).toMatchObject({ ok: false, code: "pending_target_changed" });
+});
+
+// the same over every route: the first send sees herdr's report (or never), the other overtakes it to confirm A or waits; both
+// confirm one generation; it is typed only if herdr's report never changed
+unix.each((["first", "ordinary"] as const).flatMap(seed => (["steer", "saved"] as const).flatMap(send => (["steer", "saved"] as const).flatMap(copy =>
+  (["overtake", "in order", "quiet", "always"] as const).map(mode => [seed, send, copy, mode] as const)))))(
+  "Pi message sent twice at once is judged on every read of herdr's report since its first send (%s, %s, duplicate %s, %s)", async (seed, send, copy, mode) => {
+    for (const id of ["p", "q", "s"]) forgetReports(id);
+    const f = await fixture();
+    f.pane.agent_status = "idle";
+    const named = f.pane.agent_session!;
+    f.pane.agent_session = null;
+    f.missing(true);
+    const writes: string[] = [];
+    const { delivery, owner, page, frames, serialize } = writer(writes, f.snapshot);
+    cleanup.push(piWrites(f, writes));
+    const other = page(crypto.randomUUID());
+    const row = seed === "first"
+      ? await delivery.queueFirstMessage("p", "FIRST", "pi", owner.data.connectionId, 41001)
+      : (await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" }), delivery.pending.list(owner, "p")[0]!);
+    await serialize("p", () => {});
+    expect(row.state).toBe("held");
+    expect(await f.lookup.mock.results[0]?.value).toBeNull();
+    f.missing(false);
+    const go = (id: number, route: string) => route === "saved"
+      ? delivery.pendingFrames.submit(other, { ...firstFrame, id, delivery: "immediate", resend_id: row.id, resend_generation: 0 })
+      : delivery.pendingFrames["pending-action"](seed === "first" && id === 3 ? other : owner,
+        { type: "pending-action", id, pane_id: "p", action: "steer", pending_id: row.id, resend_generation: 0 });
+    const lane = Promise.withResolvers<void>(), foreground = Promise.withResolvers<void>(), ready = Promise.withResolvers<void>();
+    const busy = serialize("p", () => lane.promise);
+    const sent: (string | null)[] = [], order: number[] = [];
+    f.told = (call, agent) => {
+      if (call === 2 || call === 3) sent.push(agent.agent_session?.value ?? null);
+      if (sent.length === 2) ready.resolve();
+    };
+    f.looked = call => order.push(call);
+    let checks = 0;
+    f.after = async call => { if (call === 2 && ++checks === 2) await foreground.promise; };
+    const looks = submissionLookups();
+    if (mode !== "quiet") f.pane.agent_session = named;
+    const first = go(2, send);
+    await ready.promise;
+    const before = mode === "quiet" ? null : f.path;
+    expect(sent).toEqual([before, before]);
+    if (mode !== "always") f.pane.agent_session = null;
+    if (mode === "in order") {
+      foreground.resolve();
+      await f.lookup.mock.results[1]?.value;
+      await looks[0];
+    }
+    const duplicate = go(3, copy);
+    const b = await f.lookup.mock.results[2]?.value as { selection?: unknown };
+    await looks[1];
+    foreground.resolve();
+    const a = await f.lookup.mock.results[1]?.value as { selection?: unknown };
+    expect(a).toMatchObject({ selection: { leaf: "A" } });
+    expect(a.selection).toEqual(b.selection);
+    const after = mode === "always" ? f.path : null;
+    expect(sent).toEqual([before, before, after, after]);
+    expect(order).toEqual(mode === "in order" ? [2, 3] : [3, 2]);
+    await looks[0];
+    lane.resolve();
+    await busy;
+    await Promise.all([first, duplicate]);
+    await serialize("p", () => {});
+    const stable = mode === "always" || mode === "quiet";
+    expect(writes).toEqual(stable ? ["paste:A", "Enter:A"] : []);
+    for (const id of [2, 3]) expect((replyTo(frames, id) as { ok?: boolean } | undefined)?.ok).toBe(stable);
+  },
+);
 
 unix("Chat does not bind a file-tail questionnaire when a legacy Pi bridge names only the file", async () => {
   const f = await fixture(true);
