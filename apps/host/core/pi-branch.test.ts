@@ -3175,6 +3175,80 @@ unix.each(["62", "63", "64", "63, changed path", "63, stable", "63, branch B", "
   },
 );
 
+// --- review r7 of #6972 (Codex replay own.ts): a late answer is told by the terminal it describes ---
+
+// A send's lookup asks herdr for pane p; herdr moves the pane p -> q before answering, with the moved terminal's report. That
+// answer is the moved pane's, wherever it went: a retry at q without the report is held. An answer naming another terminal (a
+// new occupant of p) never touches it.
+unix.each(["steer", "saved", "steer, roster", "saved, roster", "steer, early", "steer, silent", "steer, restored", "steer, branch B", "steer, conflict",
+  "saved, conflict", "steer, new occupant", "saved, new occupant"] as const)("Pi Send now after an answer for the pane's old ID came late (%s)", async mode => {
+  const resolve = pi.piTranscriptPath;
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  const report = f.pane.agent_session!;
+  f.pane.agent_session = null;
+  const writes: string[] = [];
+  const { delivery, owner, serialize, block, frames, page } = writer(writes, f.snapshot);
+  cleanup.push(piWrites(f, writes));
+  await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" });
+  const row = delivery.pending.list(owner, "p")[0]!;
+  expect(row.state).toBe("held");
+  const saved = mode.startsWith("saved"), who = saved ? page(crypto.randomUUID()) : owner;
+  const send = (pane_id: string, id: number) => saved
+    ? delivery.pendingFrames.submit(who, { ...firstFrame, pane_id, id, delivery: "immediate", resend_id: row.id, resend_generation: id - 2 })
+    : delivery.pendingFrames["pending-action"](who, { type: "pending-action", id, pane_id, action: "steer", pending_id: row.id });
+  const conflict = mode.endsWith("conflict") || mode.endsWith("new occupant");
+  const old: HerdrPane = { ...f.pane, agent_session: mode.endsWith("silent") ? null : conflict ? { ...report, value: f.path + ".other" } : report };
+  if (mode.endsWith("new occupant")) old.terminal_id = "other";
+  const lane = Promise.withResolvers<void>(), asked = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  block(lane.promise);
+  f.lookup.mockImplementationOnce((id, dir, opts) => resolve(id, dir, opts));
+  const get = spyOn(client, "agentGet").mockImplementationOnce(async pane_id => {
+    expect(pane_id).toBe("p");
+    asked.resolve();
+    await release.promise;
+    return old as never;
+  });
+  spyOn(client, "paneProcessInfo").mockImplementation(async pane_id => {
+    if (pane_id === "p") throw new client.HerdrError("pane_not_found", "gone");
+    return { pane_id, shell_pid: 41000, foreground_processes: [...f.front] };
+  });
+  const first = send("p", 2);
+  await asked.promise;
+  const answer = async () => {
+    release.resolve();
+    expect(await f.lookup.mock.results[1]?.value).toBeNull();
+    expect(get).toHaveBeenCalledTimes(1);
+  };
+  if (mode.endsWith("early")) await answer();
+  f.pane.pane_id = "q";
+  if (mode.endsWith("roster")) await answered(f.snapshot);
+  delivery.movePendingPane("p", "q");
+  for (const client_ of new Set([who, owner])) {
+    const info = client_.data.attached.get("p");
+    client_.data.attached.delete("p");
+    if (info) client_.data.attached.set("q", info);
+  }
+  if (!conflict && !mode.endsWith("early")) await answer();
+  lane.resolve();
+  await first;
+  await serialize("p", () => {});
+  expect(replyTo(frames, 2)).toMatchObject({ ok: false });
+  expect(writes).toEqual([]);
+  if (mode.endsWith("restored") || conflict) f.pane.agent_session = report;
+  if (mode.endsWith("branch B")) await f.select(f.b);
+  const retryLane = Promise.withResolvers<void>();
+  block(retryLane.promise);
+  const retry = send("q", 3);
+  await Promise.resolve();
+  expect(await f.lookup.mock.results[2]?.value).toMatchObject({ selection: { leaf: mode.endsWith("branch B") ? "B" : "A" } });
+  if (conflict) await answer();
+  retryLane.resolve();
+  await retry;
+  await serialize("q", () => {});
+  expect(writes).toEqual(/silent|restored|new occupant/.test(mode) ? ["paste:A", "Enter:A"] : []);
+});
+
 unix("Chat does not bind a file-tail questionnaire when a legacy Pi bridge names only the file", async () => {
   const f = await fixture(true);
   appendFileSync(f.path, line({ type: "message", id: "call", parentId: "B", message: {

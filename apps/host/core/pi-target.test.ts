@@ -1,6 +1,6 @@
 import { expect, it } from "bun:test";
 import type { SessionSnapshot } from "../../../packages/protocol/protocol.ts";
-import { answerSnapshot, moveReports, reportClock, reportLogsKept, tellReport, type ReportRead } from "../herdr/report-clock.ts";
+import { answerSnapshot, holdMoves, moveReports, releaseMoves, reportClock, reportLogsKept, tellReport, type ReportRead } from "../herdr/report-clock.ts";
 import type { PendingIdentity } from "../panes/pending-input.ts";
 import { piPinLost, pinPiTarget } from "./pi-target.ts";
 
@@ -14,7 +14,7 @@ const read = (shown: ReportRead["report"], asked = reportClock()): ReportRead =>
 function send(pane = crypto.randomUUID()) {
   const since = reportClock();
   const identity: PendingIdentity = { agent: "pi", terminalId: "t", session: null };
-  const look = { found: null, seen: target, paneId: pane, since } as unknown as Parameters<typeof pinPiTarget>[1];
+  const look = { found: null, seen: target, paneId: pane, since, moves: holdMoves(since) } as unknown as Parameters<typeof pinPiTarget>[1];
   return { pane, identity, pin: () => pinPiTarget(identity, look) };
 }
 const later = (identity: PendingIdentity): PendingIdentity => ({ ...identity, piSince: reportClock() });
@@ -141,4 +141,33 @@ it("follows a pane moved away and back to where it is now, in a bounded walk", (
   tellReport(pane, read(report()));
   tellReport(pane, read(null));
   expect(piPinLost(identity)).toBe(true);
+});
+
+it("keeps herdr's moves only in what is in flight across them, and none once that is done", () => {
+  const flight = holdMoves(reportClock()), from = crypto.randomUUID();
+  for (let move = 0; move < 4096; move++) moveReports(move % 2 ? from + "-b" : from, move % 2 ? from : from + "-b");
+  expect(flight.moves).toHaveLength(4096);
+  releaseMoves(flight);
+  expect(flight.moves).toHaveLength(0);
+  moveReports(from, from + "-c");
+  expect(flight.moves).toHaveLength(0);
+});
+
+it("tells an answer asked before herdr moved its pane by the terminal it names (p -> q, then r -> p)", () => {
+  const original = crypto.randomUUID(), away = crypto.randomUUID();
+  const resident = send();
+  resident.pin();
+  tellReport(resident.pane, read(report()), "terminal-r");
+  tellReport(original, read(null), "terminal-p");
+  // a snapshot asked now, answered after both moves
+  const asked = reportClock(), flight = holdMoves(asked);
+  moveReports(original, away);
+  moveReports(resident.pane, original);
+  // what it says of the original ID names the first terminal: the moved pane's, at its new ID, never the resident's
+  tellReport(original, read({ ...report(), value: "/elsewhere" }, asked), "terminal-p", flight);
+  expect(piPinLost(resident.identity)).toBe(false);
+  // naming the resident's own terminal, it is the resident's
+  tellReport(original, read(null, asked), "terminal-r", flight);
+  expect(piPinLost(resident.identity)).toBe(true);
+  releaseMoves(flight);
 });
