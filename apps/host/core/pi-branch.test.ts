@@ -3454,6 +3454,125 @@ unix.each((["p first", "q first"] as const).flatMap(order => (["steer", "saved"]
   },
 );
 
+// --- review r10 of #6972 (Codex replays r10-repro.ts and r10.ts): a roster ahead of herdr's move notice never decides who moved ---
+
+// herdr's roster shows Pi at q (and a replacement at p) before herdr tells the move p -> q; Pi then moves on to r while its
+// Send now's lookup of q is out: that roster names nobody for certain, so Pi's late answer counts for every pin it may be about
+unix.each((["steer", "saved"] as const).flatMap(action =>
+  (["late conflict during retry", "late sighting then missing report"] as const).map(problem => [action, problem] as const)))(
+  "Pi Send now keeps a late answer when a roster showed the move before herdr told it (%s, %s)", async (action, problem) => {
+    const h = await lateLookup(action, "q");
+    await answered(async () => ({ panes: [{ ...h.f.pane, pane_id: "q" },
+      { ...h.f.pane, pane_id: "p", terminal_id: "replacement", agent: "claude", focused: false }] }) as unknown as SessionSnapshot);
+    h.moveTo("p", "q");
+    const lane = Promise.withResolvers<void>();
+    h.block(lane.promise);
+    const attempt = h.send("q", 2);
+    await h.asks;
+    h.moveTo("q", "r");
+    lane.resolve();
+    await lateThenRetry(h, attempt, "q", "r", problem);
+    expect(replyTo(h.frames, 3)).toMatchObject({ ok: false, code: "pending_target_changed" });
+  },
+);
+
+const r10Setups = ["show Pi at q and replacement at p", "show replacement at p and Pi at q", "show replacement at p alone", "show only Pi at q",
+  "show both, then refresh q after move", "show both, move p via x", "show both, close p after move", "show both, close old q before roster",
+  "show both, second roster shows q alone", "show both, empty roster before move", "show both, old q moved to x first",
+  "show both, omit replacement terminal", "show both, same terminal at p through move"] as const;
+const r10Problems = ["late sighting then missing report", "late conflict during retry", "always silent", "report restored", "branch B"] as const;
+unix.each(r10Setups.flatMap(how => (["Send now", "saved copy"] as const).flatMap(action => r10Problems.map(problem => [how, action, problem] as const))))(
+  "Pi resend after a roster ahead of herdr's move notice, then a move during its lookup (%s, %s, %s)", async (how, action, problem) => {
+    for (const id of ["p", "q", "x", "r"]) forgetReports(id);
+    const resolve = pi.piTranscriptPath;
+    const f = await fixture();
+    const report = f.pane.agent_session!;
+    f.pane.agent_session = null;
+    f.pane.agent_status = "idle";
+    const p = { ...f.pane }, q = { ...p, pane_id: "q", terminal_id: "tq", agent: "claude" };
+    const atQ = { ...p, pane_id: "q" };
+    const nextP: Record<string, unknown> = { ...q, pane_id: "p", terminal_id: "replacement" };
+    const show = (...shown: object[]) => answered(async () => ({ panes: shown.map(pane => ({ ...pane })), agents: shown.map(pane => ({ ...pane })) }) as unknown as SessionSnapshot);
+    const writes: string[] = [];
+    const { delivery, owner, serialize, block, frames, page } = writer(writes, f.snapshot);
+    cleanup.push(piWrites(f, writes));
+    await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" });
+    const row = delivery.pending.list(owner, "p")[0]!;
+    expect(row.state).toBe("held");
+    const saved = action === "saved copy", who = saved ? page(crypto.randomUUID()) : owner;
+    const send = (pane_id: string, id: number) => saved
+      ? delivery.pendingFrames.submit(who, { ...firstFrame, pane_id, id, delivery: "immediate", resend_id: row.id, resend_generation: id - 2 })
+      : delivery.pendingFrames["pending-action"](who, { type: "pending-action", pane_id, id, action: "steer", pending_id: row.id });
+    const move = (to: string) => {
+      const from = f.pane.pane_id;
+      f.pane.pane_id = to;
+      delivery.movePendingPane(from, to);
+      for (const client_ of new Set([owner, who])) {
+        const attached = client_.data.attached.get(from);
+        client_.data.attached.delete(from);
+        if (attached) client_.data.attached.set(to, attached);
+      }
+    };
+    const close = (id: string) => { delivery.pending.forget(id); forgetReports(id); };
+    if (how.includes("old q moved")) { await show(p, q); delivery.movePendingPane("q", "x"); }
+    if (how.includes("close old q")) { await show(p, q); close("q"); }
+    if (how.includes("omit replacement")) delete nextP.terminal_id;
+    if (how.includes("same terminal")) await show(p);
+    else if (how === "show only Pi at q") await show(atQ);
+    else if (how === "show replacement at p alone") await show(nextP);
+    else if (how.startsWith("show replacement at p and")) await show(nextP, atQ);
+    else await show(atQ, nextP);
+    if (how.includes("second roster")) await show(atQ);
+    if (how.includes("empty roster")) await show();
+    if (how.includes("via x")) move("x");
+    move("q");
+    if (how.includes("refresh q")) await show(atQ, nextP);
+    if (how.includes("close p after")) close("p");
+    const asked = f.pane.pane_id, conflict = problem === "late conflict during retry";
+    const old = { ...f.pane, agent_session: problem === "always silent" ? null : conflict ? { ...report, value: f.path + ".other" } : report };
+    const gate = Promise.withResolvers<void>(), started = Promise.withResolvers<string>(), reply = Promise.withResolvers<void>();
+    block(gate.promise);
+    f.lookup.mockImplementationOnce((id, dir, opts) => resolve(id, dir, opts));
+    const get = spyOn(client, "agentGet").mockImplementationOnce(async id => {
+      started.resolve(id);
+      await reply.promise;
+      return old as never;
+    });
+    spyOn(client, "paneProcessInfo").mockImplementation(async pane_id => {
+      if (pane_id === asked) throw new client.HerdrError("pane_not_found", "gone");
+      return { pane_id, shell_pid: 41000, foreground_processes: [...f.front] };
+    });
+    const attempt = send(asked, 2);
+    expect(await started.promise).toBe(asked);
+    move("r");
+    const answer = async () => {
+      reply.resolve();
+      expect(await f.lookup.mock.results[1]?.value).toBeNull();
+      expect(get).toHaveBeenCalledTimes(1);
+    };
+    if (!conflict) await answer();
+    gate.resolve();
+    await attempt;
+    await serialize(asked, () => {});
+    expect(replyTo(frames, 2)).toMatchObject({ ok: false });
+    expect(writes).toEqual([]);
+    if (conflict || problem === "report restored") f.pane.agent_session = report;
+    if (problem === "branch B") await f.select(f.b);
+    const lane = Promise.withResolvers<void>();
+    block(lane.promise);
+    const retry = send(f.pane.pane_id, 3);
+    await Promise.resolve();
+    expect(await f.lookup.mock.results[2]?.value).toMatchObject({ selection: { leaf: problem === "branch B" ? "B" : "A" } });
+    if (conflict) await answer();
+    lane.resolve();
+    await retry;
+    await serialize(f.pane.pane_id, () => {});
+    const safe = problem === "always silent" || problem === "report restored";
+    expect(writes).toEqual(safe ? ["paste:A", "Enter:A"] : []);
+    if (!safe) expect(replyTo(frames, 3)).toMatchObject({ code: "pending_target_changed" });
+  },
+);
+
 unix("Chat does not bind a file-tail questionnaire when a legacy Pi bridge names only the file", async () => {
   const f = await fixture(true);
   appendFileSync(f.path, line({ type: "message", id: "call", parentId: "B", message: {

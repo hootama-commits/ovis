@@ -248,8 +248,14 @@ export function moveReports(from: string, to: string): void {
   for (const read of merged) keep(target, read);
   // a snapshot asked before the move, that cannot show the new ID yet, does not end it
   target.lastAt = Math.max(target.lastAt, live?.lastAt ?? 0, made.at);
-  // the pane ID holds the pane that moved in: the names its own reads gave, never a former occupant's
-  if (source.terminals) target.terminals = source.terminals; else delete target.terminals;
+  // the pane ID holds the pane that moved in, named only when every name either ID's reads gave is one terminal: a roster
+  // ahead of herdr's move notice (the mover shown here already, a replacement shown at the old ID) names more than one, and
+  // then who is here is not known, so a late answer here counts for every pin it may be about
+  const names = new Set([...source.terminals?.named.keys() ?? [], ...target.terminals?.named.keys() ?? []]);
+  if (source.terminals?.partial || target.terminals?.partial || names.size > 1 || (names.size === 1 && !source.terminals?.named.size)) {
+    target.terminals = { named: new Map(), partial: true };
+  } else if (source.terminals) target.terminals = source.terminals;
+  else delete target.terminals;
 }
 
 /**
