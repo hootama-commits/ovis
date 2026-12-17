@@ -2256,6 +2256,255 @@ unix.each(["sighting under the old ID", "sighting under the new ID", "first mess
   },
 );
 
+// --- review r2 of #6972 (Codex replays): admissions by message order, held receipts keep pins, moves and evictions ---
+
+const firstFrame = { type: "submit", pane_id: "p", text: "FIRST", payload: "FIRST" } as const;
+const goneAll = () => answered(async () => ({ panes: [] }) as unknown as SessionSnapshot);
+
+// H1: an old first message's launch read that ends after its pane ID was reused takes nothing of the new message's proof.
+unix.each(["old read pending", "old read finished"] as const)("First Pi message on a reused pane ID keeps its own admission (%s)", async mode => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  f.pane.terminal_id = "old";
+  let named = false, calls = 0;
+  const reading = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const snapshot = async () => {
+    const shot = await f.snapshot();
+    const answer = named ? shot : { ...shot, panes: [{ ...f.pane, agent: null, agent_session: null }] } as SessionSnapshot;
+    if (++calls === 2) { reading.resolve(); await release.promise; }
+    return answer;
+  };
+  const writes: string[] = [];
+  const { delivery, owner, serialize } = writer(writes, snapshot);
+  cleanup.push(piWrites(f, writes));
+  const old = await delivery.queueFirstMessage("p", "OLD", "pi", owner.data.connectionId, 41001);
+  expect(old.state).toBe("held");
+  await reading.promise;
+  await f.lookup.mock.results[0]?.value;
+  if (mode === "old read finished") { release.resolve(); await serialize("p", () => {}); }
+  delivery.holdPendingPane("p", { code: "pane_not_found", message: "gone" });
+  delivery.pending.forget("p");
+  await goneAll();
+  f.pane.terminal_id = "new";
+  await f.select(f.a);
+  const next = delivery.queueFirstMessage("p", "NEW", "pi", owner.data.connectionId, 41001);
+  await Promise.resolve();
+  expect(await f.lookup.mock.results[1]?.value).toMatchObject({ selection: { leaf: "A" } });
+  release.resolve();
+  const second = await next;
+  expect(second.state).toBe("held");
+  await serialize("p", () => {});
+  named = true;
+  await f.select(f.b);
+  await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 3, pane_id: "p", pending_id: second.id, action: "steer" });
+  await serialize("p", () => {});
+  expect(writes).toEqual([]);
+});
+
+// H1: two first-message requests for one pane, the second refused (one first message per pane): the first keeps its own branch.
+unix("First Pi message keeps its own admission when a second request for the pane overlaps it", async () => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  let named = false;
+  const writes: string[] = [];
+  const { delivery, owner, serialize, block } = writer(writes, async () => named ? f.snapshot()
+    : { panes: [{ ...f.pane, agent: null, agent_session: null }] } as unknown as SessionSnapshot);
+  cleanup.push(piWrites(f, writes));
+  const lane = Promise.withResolvers<void>();
+  block(lane.promise);
+  const call = (text: string) => delivery.queueFirstMessage("p", text, "pi", owner.data.connectionId, 41001);
+  const first = call("FIRST");
+  await f.lookupStarted;
+  expect(await f.lookup.mock.results[0]?.value).toMatchObject({ selection: { leaf: "A" } });
+  await f.select(f.b);
+  const second = call("NEXT");
+  await Promise.resolve();
+  expect(await f.lookup.mock.results[1]?.value).toMatchObject({ selection: { leaf: "B" } });
+  lane.resolve();
+  const [listed, refused] = await Promise.all([first, second.catch((error: { code?: string }) => error)]);
+  await serialize("p", () => {});
+  expect((refused as { code?: string }).code).toBe("pending_limit");
+  named = true;
+  await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 30, pane_id: "p", pending_id: (listed as { id: string }).id, action: "steer" });
+  await serialize("p", () => {});
+  expect(writes).toEqual([]);
+});
+
+// H2: the held receipt a resend claimed keeps the pin that resend made, also once 1024 other Pi messages pushed the
+// message's own copy out.
+unix.each(["timeout then evict", "no churn"] as const)("Pi held receipt keeps the pin a refused resend made (%s)", async mode => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  f.missing(true);
+  const writes: string[] = [];
+  const { delivery, owner, serialize, page, clients, frames } = writer(writes, f.snapshot);
+  cleanup.push(piWrites(f, writes));
+  const resume = crypto.randomUUID();
+  owner.data.attached.set("p", { keepSize: false, receiptResumeId: resume });
+  await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" });
+  const held = delivery.pending.list(owner, "p")[0]!;
+  expect(held.state).toBe("held");
+  f.missing(false);
+  clients.delete(owner);
+  delivery.closeConnection(owner);
+  expireRecords(delivery);
+  const next = page(resume);
+  delivery.attached(next, "p");
+  const noise = page(crypto.randomUUID());
+  noise.data.attached.set("q", { keepSize: false });
+  spyOn(client, "paneRead").mockRejectedValueOnce(new client.HerdrError("timeout", "no screen"));
+  const retry = async (generation: number) => {
+    await delivery.pendingFrames.submit(next, { ...firstFrame, id: generation + 2, resend_generation: generation, delivery: "immediate", resend_id: held.id });
+    await serialize("p", () => {});
+  };
+  await retry(0);
+  expect(replyTo(frames, 2)).toMatchObject({ ok: false });
+  expect(writes).toEqual([]);
+  expect(await f.lookup.mock.results[1]?.value).toMatchObject({ selection: { leaf: "A" } });
+  if (mode === "timeout then evict") for (let index = 0; index < 1024; index++) {
+    const row = delivery.pending.enqueue(noise, "q", 100 + index, "other", null, { agent: "pi", terminalId: "other", session: null }, true);
+    expect(delivery.pending.discard(row)).toBe(true);
+  }
+  await f.select(f.b);
+  await retry(1);
+  expect(writes).toEqual([]);
+});
+
+// H3: a resend's pin made while herdr moves the pane follows the pane under its new ID: a loss read there holds the next one.
+unix.each(["loss during retry", "stable"] as const)("Pi resend pinned while the pane moves follows its new ID (%s)", async mode => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  const report = f.pane.agent_session!;
+  f.pane.agent_session = null;
+  f.missing(true);
+  const writes: string[] = [];
+  const { delivery, owner, serialize, frames, clients, page } = writer(writes, f.snapshot);
+  const resume = crypto.randomUUID();
+  owner.data.attached.set("p", { keepSize: false, receiptResumeId: resume });
+  cleanup.push(piWrites(f, writes));
+  await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" });
+  const id = delivery.pending.list(owner, "p")[0]!.id;
+  clients.delete(owner);
+  delivery.closeConnection(owner);
+  const next = page(resume);
+  delivery.attached(next, "p");
+  f.missing(false);
+  const lock = Promise.withResolvers<void>(), reached = Promise.withResolvers<void>(), snapshotSeen = Promise.withResolvers<void>();
+  let reads = 0;
+  spyOn(client, "paneProcessInfo").mockImplementation(async () => {
+    if (++reads === 2) snapshotSeen.resolve();
+    return { pane_id: "p", shell_pid: 41000, foreground_processes: [...f.front] };
+  });
+  f.after = async call => { if (call === 2) { reached.resolve(); await lock.promise; } };
+  const send = (generation: number) => delivery.pendingFrames.submit(next, { ...firstFrame, pane_id: generation ? "q" : "p", id: 2 + generation,
+    delivery: "immediate", resend_id: id, resend_generation: generation });
+  const attempt = send(0);
+  await reached.promise;
+  await snapshotSeen.promise;
+  await Promise.resolve();
+  f.pane.pane_id = "q";
+  delivery.movePendingPane("p", "q");
+  next.data.attached.delete("p");
+  next.data.attached.set("q", { keepSize: false, receiptResumeId: resume });
+  lock.resolve();
+  await attempt;
+  await serialize("p", () => {});
+  expect(replyTo(frames, 2)).toMatchObject({ ok: false });
+  expect(writes).toEqual([]);
+  expect(await f.lookup.mock.results[1]?.value).toMatchObject({ selection: { leaf: "A" } });
+  if (mode === "loss during retry") {
+    const lane = Promise.withResolvers<void>(), ask = f.lookups() + 1;
+    const blocked = serialize("q", () => lane.promise);
+    f.pane.agent_session = report;
+    const retry = send(1);
+    await Promise.resolve();
+    expect(await f.lookup.mock.results[ask - 1]?.value).toMatchObject({ selection: { leaf: "A" } });
+    f.pane.agent_session = null;
+    lane.resolve();
+    await blocked;
+    await retry;
+  } else {
+    f.pane.agent_session = report;
+    await answered(f.snapshot);
+    await send(1);
+  }
+  await serialize("q", () => {});
+  expect(writes).toEqual(mode === "stable" ? ["paste:A", "Enter:A"] : []);
+});
+
+// H4: a pane's log dropped past the ended panes kept still counts for a send that pins it later.
+unix.each([63, 64, 80])("Pi immediate send holds when its pane's log ended with %d other panes before the pin", async others => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  const writes: string[] = [];
+  const { delivery, owner, serialize, block } = writer(writes, f.snapshot);
+  cleanup.push(piWrites(f, writes));
+  const lane = Promise.withResolvers<void>();
+  block(lane.promise);
+  const submitted = delivery.pendingFrames.submit(owner, { ...firstFrame, id: 90, delivery: "immediate" });
+  await f.lookupStarted;
+  expect(await f.lookup.mock.results[0]?.value).toMatchObject({ selection: { leaf: "A" } });
+  f.pane.agent_session = null;
+  const neighbours = Array.from({ length: others }, (_, index) => ({ pane_id: "neighbour-" + index, agent_session: null }));
+  await answered(async () => ({ panes: [{ ...f.pane }, ...neighbours] }) as unknown as SessionSnapshot);
+  await goneAll();
+  lane.resolve();
+  await submitted;
+  await serialize("p", () => {});
+  expect(writes).toEqual([]);
+});
+
+// M1: the admissions of first messages that were never listed end with their panes.
+unix("First Pi messages never listed leave no admission behind once their panes are gone", async () => {
+  const { delivery } = writer([], async () => ({ panes: [] }) as unknown as SessionSnapshot);
+  const ids = Array.from({ length: 180 }, (_, index) => "absent-first-" + index);
+  // the store a first message's admission lookup is kept in: the map that took one by the message's pane ID
+  const sets = spyOn(Map.prototype, "set");
+  const admissions = (): Map<unknown, unknown> | undefined => {
+    const at = sets.mock.calls.findIndex(([key, value]) => typeof key === "string" && key.startsWith("absent-first-")
+      && (value instanceof Promise || (Array.isArray(value) && value[0] instanceof Promise)));
+    return at < 0 ? undefined : sets.mock.contexts[at] as Map<unknown, unknown>;
+  };
+  try {
+    spyOn(pi, "piTranscriptPath").mockResolvedValue(null);
+    for (const id of ids) {
+      const error = await delivery.queueFirstMessage(id, "FIRST", "pi").catch((caught: { code?: string }) => caught);
+      expect((error as { code?: string }).code).toBe("pane_not_found");
+      delivery.holdPendingPane(id, { code: "pane_not_found", message: "gone" });
+      delivery.pending.forget(id);
+    }
+    await goneAll();
+    const store = admissions();
+    expect(store).toBeDefined();
+    expect(ids.filter(id => store?.has(id))).toEqual([]);
+  } finally { sets.mockRestore(); }
+});
+
+// M2: an answer herdr gives for a pane ID's previous terminal, asked before a send of the new one arrived, is not judged for it.
+unix.each(["before pin", "after pin", "after pin, same report"] as const)("Pi send on a reused pane ID ignores a stale passive answer (%s)", async mode => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  const writes: string[] = [];
+  const { delivery, owner, serialize } = writer(writes, f.snapshot);
+  cleanup.push(piWrites(f, writes));
+  const old = Promise.withResolvers<SessionSnapshot>();
+  spyOn(client, "sessionSnapshot").mockImplementationOnce(() => old.promise);
+  const sessions = new SessionManager(() => null);
+  const prior = sessions.snapshots({ stopped: false, passive: (s: SessionSnapshot) => s, display: (s: SessionSnapshot) => s } as never).passiveSnapshot();
+  const oldReport = mode === "after pin, same report" ? f.pane.agent_session : { ...f.pane.agent_session!, value: f.path + ".old" };
+  const oldShot = { panes: [{ ...f.pane, terminal_id: "old", agent_session: oldReport }] } as unknown as SessionSnapshot;
+  await goneAll();
+  f.pane.terminal_id = "new";
+  const answer = async () => { old.resolve(oldShot); expect((await prior).panes[0]?.terminal_id).toBe("old"); };
+  let called = 0;
+  if (mode === "before pin") await answer();
+  else spyOn(client, "paneRead").mockImplementationOnce(async () => { called++; await answer(); return { text: "" } as Awaited<ReturnType<typeof client.paneRead>>; });
+  await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "immediate" });
+  await serialize("p", () => {});
+  expect(called).toBe(mode === "before pin" ? 0 : 1);
+  expect(writes).toEqual(["paste:A", "Enter:A"]);
+});
+
 unix("Chat does not bind a file-tail questionnaire when a legacy Pi bridge names only the file", async () => {
   const f = await fixture(true);
   appendFileSync(f.path, line({ type: "message", id: "call", parentId: "B", message: {

@@ -44,7 +44,7 @@ import { isShellAgentKind, SHELL_AGENTS } from "../agents/shell-agents.ts";
 import { matchPiDeliveries, PiReceiptCapacity, piRecordText, type PiDeliveryAnchor, type PiReceiptReservation } from "../agents/pi/pi-delivery.ts";
 import { createLaunchBinding, LAUNCH_GONE } from "./pending-launch.ts";
 import { checkPiTarget, piPinLost, pinPiSubmitted, piReceiptAnchor, piTarget, submittedPi as piSubmission } from "./pi-target.ts";
-import { moveReports } from "../herdr/report-clock.ts";
+import { moveReports, onPaneEnd } from "../herdr/report-clock.ts";
 import { isPiProcess, processArgv } from "../agents/pi/pi.ts";
 import { PendingRequestBook } from "../panes/pending-requests.ts";
 import { captureCodexDelivery, CodexDeliveries, type CodexDeliveryAnchor } from "../agents/codex/codex-delivery.ts";
@@ -589,6 +589,9 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     holdPendingPane(from, fault);
     pending.move(from, to, fault);
     moveReports(from, to);
+    const admissions = firstAdmissions.get(from);
+    firstAdmissions.delete(from);
+    if (admissions) keepAdmissions(to, admissions);
     forgetOmpStart(from);
     ompUnknown.delete(from);
     const receipts = firstReceipts.get(from);
@@ -650,19 +653,28 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
   const omoUnpinnedFault = (id: PendingIdentity): typeof TARGET_CHANGED | undefined =>
     omoRequiresLivePin(id.agent) && !hasVerifiedOmoPin(id) ? TARGET_CHANGED : undefined;
   /**
-   * The submission lookup each pane's first message is admitted on (queueFirstMessage asks it as `submittedPi`, the only
-   * submission this delivery asks itself), until the listed message takes it as its own (learn: PendingIdentity.piAdmission).
+   * The submission lookups first messages are admitted on (queueFirstMessage asks each as `submittedPi`, the only submission
+   * this delivery asks itself), by pane, in the order asked: the order the pane's lane admits those messages in. The first
+   * listed takes the oldest as its own (learn: PendingIdentity.piAdmission), and the rest were for requests that could not
+   * be listed beside it. They end with the pane, and only so many are kept.
    */
-  const firstAdmissions = new Map<string, Promise<PiTarget | undefined>>();
+  const firstAdmissions = new Map<string, Array<Promise<PiTarget | undefined>>>();
+  const KEPT_ADMISSIONS = 4, KEPT_ADMISSION_PANES = 256;
+  const keepAdmissions = (paneId: string, admissions: Array<Promise<PiTarget | undefined>>): void => {
+    if (!firstAdmissions.has(paneId)) onPaneEnd(paneId, () => firstAdmissions.delete(paneId));
+    firstAdmissions.delete(paneId);
+    firstAdmissions.set(paneId, admissions.slice(-KEPT_ADMISSIONS));
+    if (firstAdmissions.size > KEPT_ADMISSION_PANES) firstAdmissions.delete(firstAdmissions.keys().next().value!);
+  };
   const submittedPi = (paneId: string): ReturnType<typeof piSubmission> => {
     const submitted = piSubmission(paneId);
-    firstAdmissions.set(paneId, submitted.target);
+    keepAdmissions(paneId, [...firstAdmissions.get(paneId) ?? [], submitted.target]);
     return submitted;
   };
   const firstAdmission = (paneId: string): Promise<PiTarget | undefined> | undefined => {
-    const admission = firstAdmissions.get(paneId);
+    const admissions = firstAdmissions.get(paneId);
     firstAdmissions.delete(paneId);
-    return admission;
+    return admissions?.[0];
   };
   const { learn, holdChangedLaunch, learnLaunched, bindLaunched } = createLaunchBinding({ launchBound, launchedNames, launchBoundIn, holdFor, processName, firstAdmission,
     currentIdentity, runsOtherProgram, omoRequiresLivePin, hasVerifiedOmoPin });
