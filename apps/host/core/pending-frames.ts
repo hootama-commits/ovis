@@ -14,7 +14,7 @@ import { capabilities } from "../runtime/capabilities.ts";
 import type { PendingInputs, FirstMessageAsk, PendingIdentity } from "../panes/pending-input.ts";
 import { canQueueText, isQueueAgent } from "../../../packages/protocol/submit.ts";
 import { submitNotTyped } from "../../../packages/protocol/submit-outcome.ts";
-import { adoptHeldPiPin, piBinding, pinPiTarget, submittedPi } from "./pi-target.ts";
+import { admitFrom, adoptHeldPiPin, piBinding, pinPiTarget, submittedPi } from "./pi-target.ts";
 import type { PendingRequestBook } from "../panes/pending-requests.ts";
 import { codexConsumedReplay } from "../agents/codex/codex-consumed.ts";
 import { opencodeSessionOnScreen } from "../agents/opencode/opencode.ts";
@@ -424,8 +424,8 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
         const dispatch = async (heldAgy?: string, heldPi?: PendingIdentity) => {
           // the message itself (record, copy kept by its ID, or the held receipt claimed here: one shared identity), and this send's own copy of it
           const heldMessage = message.resend_id === undefined ? undefined : pending.piMessage(message.resend_id) ?? heldPi;
-          // what this send's lookup confirms is the unpinned message's own from now on, refused later or not (pi-target.ts pinPiSubmitted)
-          if (heldMessage && submitted && !heldMessage.piSession) heldMessage.piAdmission ??= submitted.target;
+          // what this send's lookup confirms is the unpinned message's own from now on, refused later or not (pi-target.ts admitFrom)
+          if (heldMessage && submitted) admitFrom(heldMessage, submitted.target);
           const originalPi = heldMessage && { ...heldMessage };
           // this send arrived when its frame came: a loss the pane's reads found after that holds it
           if (originalPi && submitted) originalPi.piSince = submitted.since;
@@ -692,8 +692,8 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
           const item = pendingItem();
           // this send's arrival: a loss any send of the message finds after it holds this one
           if (item && submitted) item.identity.piSince = submitted.since;
-          // what this send's lookup confirms is the unpinned message's own from now on, refused later or not (pi-target.ts pinPiSubmitted)
-          if (item && submitted && item.identity.agent === "pi" && !item.identity.piSession) item.identity.piAdmission ??= submitted.target;
+          // what this send's lookup confirms is the unpinned message's own from now on, refused later or not (pi-target.ts admitFrom)
+          if (item && submitted && item.identity.agent === "pi") admitFrom(item.identity, submitted.target);
           if (!item) return replayPendingOutcome(client, message.pane_id, message.pending_id)
             ? { ok: true } : { ok: false, code: "pending_not_found", message: "This pending message does not belong to this connection" };
           if (message.action === "discard") return pending.discard(item, message.withdrawal_only) ? { ok: true }

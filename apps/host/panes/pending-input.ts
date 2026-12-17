@@ -45,6 +45,12 @@ export interface PendingIdentity {
    * (pi-target.ts pinPiSubmitted).
    */
   piAdmission?: Promise<PiTarget | undefined>;
+  /**
+   * What a send of this unpinned message confirmed, set only from the lookup of its latest send as it resolves to a target
+   * (pi-target.ts admitFrom), and never replaced: every later send must confirm it. `piAttempt`: that latest send.
+   */
+  piAdmitted?: PiTarget;
+  piAttempt?: number;
 }
 
 /** A Pi send target one confirmed lookup names (pi-target.ts): the file, as the extension named it, its branch, and the terminal of herdr's record. */

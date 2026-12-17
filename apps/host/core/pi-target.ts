@@ -157,8 +157,21 @@ const sameTarget = (a: PiTarget, b: PiTarget): boolean => a.path === b.path && a
  */
 export async function pinPiSubmitted(identity: PendingIdentity, looked: Promise<Look>): Promise<boolean> {
   const current = await looked;
-  const admitted = identity.piSession ? undefined : await identity.piAdmission;
+  const admitted = identity.piSession ? undefined : identity.piAdmitted ?? await identity.piAdmission;
   return pinPiTarget(identity, current, admitted ?? current.seen);
+}
+
+/**
+ * A send of the unpinned held message `identity` arrived: what its lookup (`target`) confirms becomes the message's
+ * (piAdmitted) when it resolves to a target while this is still the message's latest send and nothing was confirmed before.
+ * A lookup of an earlier send that answers later, or one that confirms nothing, sets nothing; once set, it stays.
+ */
+export function admitFrom(identity: PendingIdentity, target: Promise<PiTarget | undefined>): void {
+  if (identity.piSession) return;
+  const attempt = identity.piAttempt = (identity.piAttempt ?? 0) + 1;
+  void target.then((seen) => {
+    if (seen && identity.piAttempt === attempt && !identity.piSession) identity.piAdmitted ??= seen;
+  });
 }
 
 /**
@@ -170,6 +183,7 @@ export function adoptHeldPiPin(current: PendingIdentity, held: PendingIdentity):
   if (!samePendingIdentity(held, current) || (held.session != null && current.session == null)) throw piChanged();
   if (!held.piSession) {
     if (held.piAdmission) current.piAdmission = held.piAdmission;
+    if (held.piAdmitted) current.piAdmitted = held.piAdmitted;
     return;
   }
   current.piSession = held.piSession;
