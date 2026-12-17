@@ -422,7 +422,9 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
         // set once a writer is handed the message; the pending writer telling it typed nothing (`untyped`) clears it
         let typing = false;
         const dispatch = async (heldAgy?: string, heldPi?: PendingIdentity) => {
-          const originalPi = message.resend_id === undefined ? undefined : pending.resendPi(message.resend_id) ?? heldPi;
+          // the message itself (record, copy kept by its ID, or the held receipt claimed here: one shared identity), and this send's own copy of it
+          const heldMessage = message.resend_id === undefined ? undefined : pending.piMessage(message.resend_id) ?? heldPi;
+          const originalPi = heldMessage && { ...heldMessage };
           // this send arrived when its frame came: a loss the pane's reads found after that holds it
           if (originalPi && submitted) originalPi.piSince = submitted.since;
           // a message that was queued after all (below) is answered from its record when its frame comes again, asked in
@@ -497,11 +499,8 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
           sendingAt = new Date().toISOString();
           if (current) {
             const cold = await pinPiSession(submitted, current.identity, current.recognized, current.processes).finally(() => {
-              // a saved copy's send that pinned its unpinned message keeps that pin on the message, refused later or not: on its
-              // record or the copy kept by its ID, and on the held receipt this send claimed, which outlives both
-              const pin = message.resend_id !== undefined ? current.identity.piSession : undefined;
-              if (pin) pending.keepPiPin(message.resend_id!, pin);
-              if (pin && heldPi?.agent === "pi") heldPi.piSession ??= pin;
+              // a saved copy's send that pinned its unpinned message keeps that pin on the message itself, refused later or not
+              if (heldMessage && current.identity.piSession) heldMessage.piSession ??= current.identity.piSession;
             });
             if (waitsForOmp()) return queueForOmp();
             if (cold) throw new HerdrError(cold.code, cold.message);

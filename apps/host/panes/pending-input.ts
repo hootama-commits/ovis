@@ -143,7 +143,7 @@ export class PendingInputs<Owner, Lease> {
   /**
    * Every Pi message a page was shown, by its ID, with the identity (and the one Pi pin) it was taken under. A page keeps a
    * saved copy with Send now past its record (CLOSED_RETENTION_MS) and past its held receipt, so this is bounded by count,
-   * never by time (resendPi). It outlives a herdr replacement too: a copy kept here only ever narrows where a resend may go.
+   * never by time (piMessage). It outlives a herdr replacement too: a copy kept here only ever narrows where a resend may go.
    */
   private readonly piCopies = new Map<string, PendingIdentity>();
 
@@ -341,18 +341,12 @@ export class PendingInputs<Owner, Lease> {
   resendTarget(id: string): string | undefined { return this.records.get(id)?.identity.pendingTarget; }
   resendAgySelection(id: string): string | undefined { return this.records.get(id)?.identity.agySelection; }
   /**
-   * The identity a held Pi copy was pinned to (agent, terminal, process, herdr's report, branch), for a resend of that copy:
-   * its record's, or once that is gone, the one kept by its ID (piCopies).
+   * The Pi message `id` itself: the one identity its record, the copy kept by its ID and every held receipt of it share, so a
+   * pin any send of it makes is the message's wherever it is looked up from.
    */
-  resendPi(id: string): PendingIdentity | undefined {
+  piMessage(id: string): PendingIdentity | undefined {
     const identity = this.records.get(id)?.identity ?? this.piCopies.get(id);
-    return identity?.agent === "pi" ? { ...identity } : undefined;
-  }
-
-  /** A resend of held Pi copy `id` pinned its message, as a Send now of the held row pins it: the message keeps that pin. */
-  keepPiPin(id: string, pin: NonNullable<PendingIdentity["piSession"]>): void {
-    const identity = this.records.get(id)?.identity ?? this.piCopies.get(id);
-    if (identity?.agent === "pi") identity.piSession ??= pin;
+    return identity?.agent === "pi" ? identity : undefined;
   }
 
   holds(paneId: string): boolean { return [...this.records.values()].some((item) => item.paneId === paneId); }

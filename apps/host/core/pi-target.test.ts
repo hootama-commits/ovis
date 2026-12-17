@@ -131,3 +131,14 @@ it("follows a pane herdr moved under a new ID, judging what either ID's reads sh
   moveReports(other.pane, destination);
   expect(piPinLost(other.identity)).toBe(true);
 });
+
+it("follows a pane moved away and back to where it is now, in a bounded walk", () => {
+  const { pane, identity, pin } = send();
+  const away = crypto.randomUUID();
+  moveReports(pane, away);
+  moveReports(away, pane);
+  expect(pin()).toBe(true);
+  tellReport(pane, read(report()));
+  tellReport(pane, read(null));
+  expect(piPinLost(identity)).toBe(true);
+});

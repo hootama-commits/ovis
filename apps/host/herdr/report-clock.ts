@@ -24,22 +24,26 @@ type Dropped = { readonly askedAt: number; readonly answeredAt: number };
  * The owner of one pane's report evidence: every read of herdr's report for the pane, told the moment herdr answers it, in
  * that order, to everything that follows the pane. The latest reads stay for a follower that starts later (followReports).
  */
-type Pane = { reads: ReportRead[]; dropped?: Dropped; followers: Set<Follower>; lastAt: number; ends: Set<() => void> };
+type Pane = { reads: ReportRead[]; dropped?: Dropped; followers: Set<Follower>; lastAt: number };
 const panes = new Map<string, Pane>();
 /** Panes herdr showed gone, kept a while for sends already under way that pin them later; the oldest go first. */
 const ended = new Map<string, Pick<Pane, "dropped" | "followers">>();
 /**
- * What older ended panes dropped (forgotten), for a send that pins one of them still later, and past those, one span for
- * every pane forgotten since (beyond): a pane's evidence can leave this file, never the knowledge that it went.
+ * What every ended pane the log no longer keeps had dropped, as one span: a pane's evidence can leave this file, never the
+ * knowledge that it went. A pin made later for a pane with no log is judged against it, so a send under way then holds.
  */
-const forgotten = new Map<string, Dropped>();
 let beyond: Dropped | undefined;
-/** Panes herdr moved, and when: a send that arrived before the move follows the pane under its new ID. */
+/** Panes herdr moved, and when: a send that arrived before a move follows the pane under its new ID (followReports). */
 const moves = new Map<string, { readonly to: string; readonly at: number }>();
-const KEPT_READS = 256, KEPT_ENDED = 64, KEPT_FORGOTTEN = 1024, KEPT_MOVES = 64;
+/** When the latest move the log no longer knows was made (pushed out, or overwritten by a later move of the same ID). */
+let movesLostAt = -Infinity;
+const KEPT_READS = 256, KEPT_ENDED = 64, KEPT_MOVES = 64;
+
+const wider = (span: Dropped | undefined, askedAt: number, answeredAt: number): Dropped =>
+  ({ askedAt: Math.max(span?.askedAt ?? askedAt, askedAt), answeredAt: Math.max(span?.answeredAt ?? answeredAt, answeredAt) });
 
 function widen(pane: Pick<Pane, "dropped">, askedAt: number, answeredAt: number): void {
-  pane.dropped = { askedAt: Math.max(pane.dropped?.askedAt ?? askedAt, askedAt), answeredAt: Math.max(pane.dropped?.answeredAt ?? answeredAt, answeredAt) };
+  pane.dropped = wider(pane.dropped, askedAt, answeredAt);
 }
 
 function drop(pane: Pick<Pane, "dropped">, reads: readonly ReportRead[]): void {
@@ -49,10 +53,9 @@ function drop(pane: Pick<Pane, "dropped">, reads: readonly ReportRead[]): void {
 function paneOf(paneId: string): Pane {
   let pane = panes.get(paneId);
   if (pane) return pane;
-  const gone = ended.get(paneId), dropped = gone ? gone.dropped : forgotten.get(paneId) ?? beyond;
+  const gone = ended.get(paneId), dropped = gone ? gone.dropped : beyond;
   ended.delete(paneId);
-  forgotten.delete(paneId);
-  pane = { reads: [], followers: gone?.followers ?? new Set(), lastAt: 0, ends: new Set(), ...(dropped ? { dropped } : {}) };
+  pane = { reads: [], followers: gone?.followers ?? new Set(), lastAt: 0, ...(dropped ? { dropped } : {}) };
   panes.set(paneId, pane);
   return pane;
 }
@@ -98,19 +101,13 @@ export async function answerSnapshot(ask: () => Promise<SessionSnapshot>): Promi
     drop(pane, pane.reads);
     panes.delete(paneId);
     ended.set(paneId, { followers: pane.followers, ...(pane.dropped ? { dropped: pane.dropped } : {}) });
-    for (const end of pane.ends) end();
   }
   for (const [paneId, gone] of ended) {
     if (ended.size <= KEPT_ENDED) break;
     ended.delete(paneId);
     // what still followed it can judge nothing of that pane from now on
     for (const follower of gone.followers) follower.gap(Infinity);
-    if (gone.dropped) forgotten.set(paneId, gone.dropped);
-  }
-  for (const [paneId, dropped] of forgotten) {
-    if (forgotten.size <= KEPT_FORGOTTEN) break;
-    forgotten.delete(paneId);
-    beyond = { askedAt: Math.max(beyond?.askedAt ?? dropped.askedAt, dropped.askedAt), answeredAt: Math.max(beyond?.answeredAt ?? dropped.answeredAt, dropped.answeredAt) };
+    if (gone.dropped) beyond = wider(beyond, gone.dropped.askedAt, gone.dropped.answeredAt);
   }
   return snapshot;
 }
@@ -120,9 +117,16 @@ export async function answerSnapshot(ask: () => Promise<SessionSnapshot>): Promi
  * when a report asked after `since` is no longer kept, which the follower cannot judge.
  */
 export function followReports(paneId: string, since: number, read: Follower["read"], gap: Follower["gap"]): void {
-  let current = paneId;
-  for (let move = moves.get(current); move && move.at > since; move = moves.get(current)) current = move.to;
+  // each hop is a move made after the one before it: the walk ends, and lands where the pane is now
+  let current = paneId, after = since;
+  for (let move = moves.get(current); move && move.at > after; move = moves.get(current)) {
+    after = move.at;
+    current = move.to;
+  }
   const pane = paneOf(current), follower = { since, read, gap };
+  // a move this send may have crossed that the log no longer knows: where the pane went is not known, so what follows from
+  // here can never be judged for it, and it holds from now on (as when an ended pane's log goes)
+  if (movesLostAt > since) gap(Infinity);
   if (replay(follower, pane.reads, pane.dropped)) pane.followers.add(follower);
 }
 
@@ -133,9 +137,15 @@ export function followReports(paneId: string, since: number, read: Follower["rea
 export function moveReports(from: string, to: string): void {
   const live = panes.get(from), source = live ?? ended.get(from);
   if (from === to) return;
+  const lose = (move: { readonly at: number } | undefined): void => { if (move) movesLostAt = Math.max(movesLostAt, move.at); };
+  lose(moves.get(from));
   moves.delete(from);
   moves.set(from, { to, at: reportClock() });
-  if (moves.size > KEPT_MOVES) moves.delete(moves.keys().next().value!);
+  for (const [id, move] of moves) {
+    if (moves.size <= KEPT_MOVES) break;
+    moves.delete(id);
+    lose(move);
+  }
   if (!source) return;
   panes.delete(from);
   ended.delete(from);
@@ -148,14 +158,6 @@ export function moveReports(from: string, to: string): void {
   target.reads = [];
   for (const read of merged) keep(target, read);
   target.lastAt = Math.max(target.lastAt, live?.lastAt ?? 0);
-}
-
-/** `end` runs once, when herdr shows the pane gone: pane-scoped state elsewhere ends with the pane's log. */
-export function onPaneEnd(paneId: string, end: () => void): void {
-  const pane = paneOf(paneId);
-  // a snapshot asked before this does not show the pane gone: it may not have existed then
-  pane.lastAt = Math.max(pane.lastAt, reportClock());
-  pane.ends.add(end);
 }
 
 /** How many panes' logs are kept, live and recently ended (bounded by the panes herdr shows, and KEPT_ENDED). */
