@@ -84,6 +84,7 @@ test("the GitHub job token given to release downloads is step-local and runs onl
 
 // Existing non-download uses, each allowed only at this step's env.GH_TOKEN.
 const otherUses = [
+  "android-play.yml/verify/Verify release and download attested shell",
   "beta.yml/pick/Pick the beta version",
   "beta.yml/pick/Find the nightly APK",
   "beta.yml/pick/Find the Rust PTY host",

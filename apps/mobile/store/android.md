@@ -69,6 +69,37 @@ cd android && OVIS_GOOGLE_SERVICES=~/.config/ovis-push/google-services.json \
 keytool -printcert -jarfile app/build/outputs/bundle/release/app-release.aab   # shows your upload key
 ```
 
+### From GitHub Actions
+
+The workflow **Android Google Play** (`.github/workflows/android-play.yml`) runs the same build from a tag and
+releases it on Google Play. Create the GitHub environment `android-release`, restricted to deployment branch
+`main`, with these secrets:
+
+- `ANDROID_UPLOAD_KEYSTORE` (base64 of the upload `.jks`), `ANDROID_UPLOAD_STORE_PASSWORD`,
+  `ANDROID_UPLOAD_KEY_ALIAS`, `ANDROID_UPLOAD_KEY_PASSWORD`
+- `ANDROID_GOOGLE_SERVICES_JSON` (the `google-services.json` for push)
+- `PLAY_SERVICE_ACCOUNT_JSON`: the JSON key of a Google Cloud service account invited in Play Console (Users and
+  permissions) with release rights for this app
+
+With the repository variable `STORE_RELEASE_ANDROID` set to `on`, every Release run calls it for its tag once the
+shell is attached, on the production track. By hand:
+
+```bash
+gh workflow run android-play.yml --ref main -f tag=v0.5.17                     # internal testing
+gh workflow run android-play.yml --ref main -f tag=v0.5.17 -f track=production
+```
+
+- `verify` (no secrets, no checkout) checks the release and its `dist-shell.tar.gz` as the iOS workflow does:
+  published, SHA-256, and the `release.yml@refs/heads/main` build attestation.
+- `prepare` (no secrets) checks out the attested commit, installs packages, runs `build:web` with the verified
+  shell and `cap sync android`, and stages the Android project with the Capacitor modules it builds.
+- `upload` (`environment: android-release`, Java 21, no package install) takes `versionCode` one above every
+  code on Google Play and `versionName` from the tag's `build.gradle`, its patch raised past any name Play has
+  (`version_code` and `version_name` override them), writes both into its checkout's `build.gradle` only, builds
+  `bundleRelease` with `OVIS_UPLOAD_PROPERTIES` and `OVIS_GOOGLE_SERVICES`, checks that the upload key alone signed
+  the bundle and that it carries the verified shell, and releases it on `track` (`internal` or `production`)
+  with `release_notes` (en-US) and `release_notes_ko` (ko-KR) (`scripts/google-play.ts`).
+
 `bundleRelease` refuses a shell that is not a release's (`apps/mobile/bundled-shell/shell-provenance.json`), one whose
 `shell/index.html` misses a file it starts with, and a build that loads the shell from the network
 (`OVIS_APP_SHELL=hosted`, the default with `OVIS_APP_URL`). The release that ships also adds its line to
@@ -286,5 +317,6 @@ phone's loopback. What Play's review needs to hear:
 
 ## 5. Every upload (the owner)
 
-Raise `versionCode`, build as in [section 2](#2-the-build), and upload `app-release.aab` to the
-track in Play Console (Test and release).
+The Release run builds and releases it on the production track ([section 2](#from-github-actions)). By hand:
+raise `versionCode`, build as in [section 2](#2-the-build), and upload `app-release.aab` to the track in Play
+Console (Test and release).
