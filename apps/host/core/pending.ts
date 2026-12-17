@@ -43,7 +43,7 @@ import { agentProcesses } from "../panes/transcript-paths.ts";
 import { isShellAgentKind, SHELL_AGENTS } from "../agents/shell-agents.ts";
 import { matchPiDeliveries, PiReceiptCapacity, piRecordText, type PiDeliveryAnchor, type PiReceiptReservation } from "../agents/pi/pi-delivery.ts";
 import { createLaunchBinding, LAUNCH_GONE } from "./pending-launch.ts";
-import { checkPiTarget, piPinLost, pinPiSubmitted, piReceiptAnchor, piTarget, submittedPi as piSubmission } from "./pi-target.ts";
+import { checkPiTarget, ownPiSend, piPinLost, pinPiSubmitted, piReceiptAnchor, piTarget, submittedPi as piSubmission } from "./pi-target.ts";
 import { moveReports } from "../herdr/report-clock.ts";
 import { isPiProcess, processArgv } from "../agents/pi/pi.ts";
 import { PendingRequestBook } from "../panes/pending-requests.ts";
@@ -388,7 +388,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
       return undefined;
     }
     try {
-      return await pinPiSubmitted(identity, submitted.looked) ? undefined : PI_SESSION_UNKNOWN;
+      return await pinPiSubmitted(identity, submitted) ? undefined : PI_SESSION_UNKNOWN;
     } catch (error) {
       // a pane's first message (queueFirstMessage's own submission) has no page to give its text back to: another target
       // found at its admission holds it, as any later read would, rather than refusing it
@@ -651,8 +651,8 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     omoRequiresLivePin(id.agent) && !hasVerifiedOmoPin(id) ? TARGET_CHANGED : undefined;
   /**
    * The submission lookups queueFirstMessage asks (as `submittedPi`, the only submission this delivery asks itself): a first
-   * message takes its own as its admission proof (PendingIdentity.piAdmission), and its admission holds rather than refuses
-   * on another target (pinPiSession). An ordinary frame's submission is not one of these.
+   * message's own is its admission's, judged by its pin owner as any send's (pi-target.ts ownPiSend), and its admission holds
+   * rather than refuses on another target (pinPiSession). An ordinary frame's submission is not one of these.
    */
   const firstSubmissions = new WeakSet<ReturnType<typeof piSubmission>>();
   const submittedPi = (paneId: string): ReturnType<typeof piSubmission> => {
@@ -1207,9 +1207,9 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
           ...(identity.omoSessionHeld ? { omoSessionHeld: true } : {}), claudeSession: identity.claudeSession ?? null } : { session: null };
       // hc can still report Codex as idle after the shell returns. Remote process IDs cannot pin a send here.
       const unverifiedLaunch = kind === "codex" && processes?.other_machine ? FIRST_MESSAGE_UNVERIFIED : undefined;
-      // a Pi message keeps its own submission lookup as its admission proof, whatever its pane sees until it is pinned
-      const target: PendingIdentity = { agent: kind, terminalId: pane.terminal_id, ...sessions, ...launchedProcess, unverifiedLaunch,
-        ...(kind === "pi" ? { piAdmission: submitted.target } : {}) };
+      const target: PendingIdentity = { agent: kind, terminalId: pane.terminal_id, ...sessions, ...launchedProcess, unverifiedLaunch };
+      // a Pi message's admission lookup is its first send's, judged by its pin owner whenever it answers (pi-target.ts ownPiSend)
+      if (kind === "pi") ownPiSend(target, submitted);
       const noPiSession = kind === "pi" && identity.agent === null
         ? PI_SESSION_UNKNOWN : await pinPiSession(submitted, target, identity.agent === kind && recognized, processes);
       const noOmoSession = identity.agent === kind ? omoUnpinnedFault(target) : undefined;

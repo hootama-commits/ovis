@@ -1508,7 +1508,7 @@ describe("Unified target guard: arrival capture & transport-boundary enforcement
 describe("the Pi write gate and the shared pin's loss", () => {
   const gate = (since: number | undefined, lostAt: number) => {
     const identity = { agent: "pi", terminalId: "p", session: null, ...(since === undefined ? {} : { piSince: since }),
-      piSession: { path: "/s.jsonl", named: "/s.jsonl", fileIdentity: "1:1", lostAt } };
+      piSession: { path: "/s.jsonl", named: "/s.jsonl", fileIdentity: "1:1", terminalId: "p", lostAt } };
     const writer = createTargetWriter("pending", undefined, "p", identity, {
       omoRequiresLivePin: () => false, omoSessionOf: () => null, verifyLiveOmoOwner: async () => true, stillInFront: async () => {},
     });

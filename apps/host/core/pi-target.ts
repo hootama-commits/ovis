@@ -11,7 +11,9 @@ type Pin = NonNullable<PendingIdentity["piSession"]>;
 /** One confirmed lookup of a pane: what piTranscriptPath found, the target it confirmed, and when it was asked (report-clock.ts). */
 type Look = { readonly found: Awaited<ReturnType<typeof piTranscriptPath>>; readonly seen: PiTarget | undefined; readonly paneId: string; readonly since: number;
   /** the moves herdr made since `since`, for the pin this lookup's send may make (report-clock.ts holdMoves) */
-  readonly moves: Flight };
+  readonly moves: Flight;
+  /** herdr told a pane move before this lookup answered: where its pane is now is not known */
+  readonly moved: boolean };
 
 const piChanged = () => new HerdrError("pending_target_changed", "Pi changed conversations. Review the message before sending it again.");
 
@@ -69,14 +71,14 @@ export const piPinLost = (identity: PendingIdentity): boolean => {
  * for. Each record herdr gives is told to the pane's report log as it arrives.
  */
 async function look(paneId: string, options: PiTranscriptOptions = {}, since = reportClock(), sent?: Flight): Promise<Look> {
-  // a send's own flight lasts until its pin is made (pinPiTarget); a lookup's own, while it reads
+  // a send's own flight lasts until its check of its pin (pinPiSubmitted); a lookup's own, while it reads
   const moves = sent ?? holdMoves(since);
   try { return await lookUp(paneId, options, since, moves); } finally { if (!sent) releaseMoves(moves); }
 }
 
 async function lookUp(paneId: string, options: PiTranscriptOptions, since: number, moves: Flight): Promise<Look> {
   const reads: ReportRead[] = [];
-  let terminalId: string | undefined, roundAt = since;
+  let terminalId: string | undefined, roundAt = since, moved = false;
   const found = await piTranscriptPath(paneId, undefined, { confirmExtensionSession: true, requireBranch: true, ...options,
     onRound: () => { roundAt = reportClock(); },
     onAgent: (agent) => {
@@ -84,12 +86,16 @@ async function lookUp(paneId: string, options: PiTranscriptOptions, since: numbe
       const read = { startedAt: reads.length === 0 ? since : roundAt, endedAt: reportClock(), report: agent.agent_session ?? null };
       reads.push(read);
       tellReport(paneId, read, moves);
-    } }).catch(() => null);
-  if (!found || !("path" in found) || found.named === undefined || terminalId === undefined) return { found, seen: undefined, paneId, since, moves };
+    } }).then((answer) => {
+    // taken as the answer comes, before anything awaiting it runs
+    moved = moves.movedAt !== undefined;
+    return answer;
+  }, () => null);
+  if (!found || !("path" in found) || found.named === undefined || terminalId === undefined) return { found, seen: undefined, paneId, since, moves, moved };
   const seen: PiTarget = { path: found.path, named: found.named, fileIdentity: found.identity, selection: found.selection?.generation, terminalId };
   // its own reads, judged on their own (piTranscriptPath already refuses those that would hold here)
   const own: Evidence = { named: seen.named };
-  return { found, seen: reads.some((read) => judge(own, read)) ? undefined : seen, paneId, since, moves };
+  return { found, seen: reads.some((read) => judge(own, read)) ? undefined : seen, paneId, since, moves, moved };
 }
 
 /** A confirmed lookup outside a send's arrival: a write check's, or a roster's, which only wants the target (session-targets.ts). */
@@ -115,81 +121,75 @@ export function piBinding(pane: HerdrPane, target: Pin | undefined, lifetime: st
  */
 export function checkPiTarget(pinned: PendingIdentity, { seen }: Pick<Look, "seen">): void {
   const pin = pinned.piSession;
-  if (!pin || piPinLost(pinned) || !seen || seen.path !== pin.path || seen.selection !== pin.selection
-    || (pin.fileIdentity !== null && seen.fileIdentity !== pin.fileIdentity) || seen.terminalId !== pinned.terminalId) {
-    throw piChanged();
+  if (!pin || piPinLost(pinned) || !seen || !confirms(pin, seen) || seen.terminalId !== pinned.terminalId) throw piChanged();
+}
+
+/** `seen` is the pinned target: its file, branch and terminal (a pin made before the file was written takes any identity it gets). */
+const confirms = (pin: Pin, seen: PiTarget): boolean => seen.path === pin.path && seen.selection === pin.selection
+  && seen.terminalId === pin.terminalId && (pin.fileIdentity === null || seen.fileIdentity === pin.fileIdentity);
+
+type Submission = ReturnType<typeof submittedPi>;
+/** The Pi message each send's submission lookup is for (ownPiSend). */
+const messageOf = new WeakMap<Submission, PendingIdentity>();
+
+/**
+ * The one owner of a Pi message's pin. Every confirmed lookup of any send of the message (its first message's admission,
+ * Send now, a saved copy, the queue, a duplicate of a send, one that answers late) is judged here once, as it answers, in
+ * that order: the first target in the message's terminal becomes its pin, made once and never replaced, and followed from
+ * that send's arrival, in whichever terminal it was (one other than the message's never goes: checkPiTarget); one that differs
+ * from it is a loss stamped as it answered (`lostAt`), which holds every send of the message that arrived before
+ * (piPinLost). A lookup that confirmed no target, and one herdr moved a pane across before it answered, decide nothing here.
+ */
+function setOrCheck(message: PendingIdentity, look: Look): void {
+  const { seen } = look;
+  if (!seen || look.moved) return;
+  const pin = message.piSession;
+  if (!pin) {
+    const made: Pin = { ...seen };
+    message.piSession = made;
+    follow(look.paneId, made, look.since, look.moves);
+  } else if (!confirms(pin, seen)) {
+    const at = reportClock();
+    pin.lostAt = Math.max(pin.lostAt ?? at, at);
   }
 }
 
-/**
- * Pin what a send's own lookup confirmed (or `target`, what the message's admission confirmed), or check the lookup against
- * the pin already held. A new pin follows the pane from the send's arrival. False when the lookup confirmed no target.
- */
-export function pinPiTarget(identity: PendingIdentity, look: Look, target = look.seen): boolean {
-  // the send's pin is decided here: the moves its flight held are not needed past this
-  try { return pinned(identity, look, target); } finally { releaseMoves(look.moves); }
+/** A send of the Pi `message` arrived with `submitted` as its lookup: what it confirms goes to the message's owner (setOrCheck). */
+export function ownPiSend(message: PendingIdentity, submitted: Submission): void {
+  if (messageOf.has(submitted)) return;
+  messageOf.set(submitted, message);
+  void submitted.looked.then((look) => setOrCheck(message, look));
 }
 
-function pinned(identity: PendingIdentity, look: Look, target: PiTarget | undefined): boolean {
-  identity.piSince ??= look.since;
-  if (!identity.piSession && target) {
-    // checked before it is kept: a target in another terminal, or one this send's own lookup does not confirm, never is
-    if (target.terminalId !== identity.terminalId || (look.seen && !sameTarget(target, look.seen))) throw piChanged();
-    // a lookup herdr moved a pane across cannot tell where its pane is now: no pin is made from it (report-clock.ts moveReports)
-    if (look.moves.movedAt !== undefined) throw piChanged();
-    const { terminalId: _terminalId, ...pin } = target;
+/**
+ * A send's check of its own submission lookup against its message's pin (setOrCheck judged the lookup first): this send's
+ * copy reads the message's pin, and goes only when its lookup confirms it with no loss since it arrived. A send of no held
+ * message is its own message. False when no lookup of the message confirmed a target yet.
+ */
+export async function pinPiSubmitted(identity: PendingIdentity, submitted: Submission): Promise<boolean> {
+  ownPiSend(identity, submitted);
+  const message = messageOf.get(submitted)!;
+  const look = await submitted.looked;
+  try {
+    identity.piSince ??= look.since;
+    // a send herdr moved a pane across cannot tell where its pane is now (report-clock.ts moveReports)
+    if (look.moves.movedAt !== undefined || (look.seen && look.seen.terminalId !== identity.terminalId)) throw piChanged();
+    const pin = message.piSession;
+    if (!pin) return false;
     identity.piSession = pin;
-    follow(look.paneId, pin, look.since, look.moves);
-  }
-  if (!identity.piSession) return false;
-  if (look.seen) checkPiTarget(identity, look);
-  else if (piPinLost(identity)) throw piChanged();
-  return look.seen !== undefined;
-}
-
-const sameTarget = (a: PiTarget, b: PiTarget): boolean => a.path === b.path && a.named === b.named && a.fileIdentity === b.fileIdentity
-  && a.selection === b.selection && a.terminalId === b.terminalId;
-
-/**
- * Pin a send's own submission lookup (pinPiTarget). A message admitted with no pin may carry what its admission's own lookup
- * confirmed (`piAdmission`: a first message listed before herdr's roster named Pi, pending.ts learn): that is its target,
- * which this send's lookup must confirm.
- */
-export async function pinPiSubmitted(identity: PendingIdentity, looked: Promise<Look>): Promise<boolean> {
-  const current = await looked;
-  const admitted = identity.piSession ? undefined : identity.piAdmitted ?? await identity.piAdmission;
-  return pinPiTarget(identity, current, admitted ?? current.seen);
-}
-
-/**
- * A send of the unpinned held message `identity` arrived (counted as it arrives, before it waits for the pane): what its lookup
- * (`target`) confirms becomes the message's (piAdmitted) when it resolves to a target while this is still the message's
- * latest send and nothing was confirmed before (by a send, or by a first message's admission).
- * A lookup of an earlier send that answers later, or one that confirms nothing, sets nothing; once set, it stays.
- */
-export function admitFrom(identity: PendingIdentity, target: Promise<PiTarget | undefined>): void {
-  if (identity.piSession) return;
-  const attempt = identity.piAttempt = (identity.piAttempt ?? 0) + 1;
-  void target.then(async (seen) => {
-    // a first message's admission that confirmed a target stays the message's, whatever its sends confirm later
-    if (!seen || await identity.piAdmission) return;
-    if (identity.piAttempt === attempt && !identity.piSession) identity.piAdmitted ??= seen;
-  });
+    if (look.seen) checkPiTarget(identity, look);
+    else if (piPinLost(identity)) throw piChanged();
+    return look.seen !== undefined;
+  } finally { releaseMoves(look.moves); }
 }
 
 /**
  * A saved copy sent again goes only where its held message was pinned: the check a steer of the held row makes
- * (pendingContext), the same agent, terminal, session and process with herdr's report kept, then the held Pi pin, which
- * the resend's own capture can only strengthen (pinPiTarget).
+ * (pendingContext), the same agent, terminal, session and process with herdr's report kept, and the message's own pin
+ * (pinPiSubmitted), judged from the arrival of this send.
  */
-export function adoptHeldPiPin(current: PendingIdentity, held: PendingIdentity): void {
+export function matchHeldPi(current: PendingIdentity, held: PendingIdentity): void {
   if (!samePendingIdentity(held, current) || (held.session != null && current.session == null)) throw piChanged();
-  if (!held.piSession) {
-    if (held.piAdmission) current.piAdmission = held.piAdmission;
-    if (held.piAdmitted) current.piAdmitted = held.piAdmitted;
-    return;
-  }
-  current.piSession = held.piSession;
   if (held.piSince !== undefined) current.piSince = held.piSince;
 }
 

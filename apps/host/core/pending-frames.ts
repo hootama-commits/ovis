@@ -14,7 +14,7 @@ import { capabilities } from "../runtime/capabilities.ts";
 import type { PendingInputs, FirstMessageAsk, PendingIdentity } from "../panes/pending-input.ts";
 import { canQueueText, isQueueAgent } from "../../../packages/protocol/submit.ts";
 import { submitNotTyped } from "../../../packages/protocol/submit-outcome.ts";
-import { admitFrom, adoptHeldPiPin, piBinding, pinPiTarget, submittedPi } from "./pi-target.ts";
+import { matchHeldPi, ownPiSend, piBinding, pinPiSubmitted, submittedPi } from "./pi-target.ts";
 import type { PendingRequestBook } from "../panes/pending-requests.ts";
 import { codexConsumedReplay } from "../agents/codex/codex-consumed.ts";
 import { opencodeSessionOnScreen } from "../agents/opencode/opencode.ts";
@@ -294,7 +294,7 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
               if (!(error instanceof HerdrError) || error.code !== "pending_lease_lost" || message.pending_target !== undefined || (agent !== undefined && agent !== "pi") || !submitted) throw error;
               const { identity } = await currentIdentity(message.pane_id);
               // pinned as every admission is: the lookup's target in this snapshot's terminal, with no loss since the send arrived
-              if (identity.agent !== "pi" || !pinPiTarget(identity, await submitted.looked)) throw error;
+              if (identity.agent !== "pi" || !await pinPiSubmitted(identity, submitted)) throw error;
               const { piSession } = identity;
               if (!piSession) throw error;
               return { ok: true, pending: pending.enqueue(client, message.pane_id, message.id, text, null,
@@ -419,15 +419,15 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
         const way = queuable && arrived === null ? askFirstMessage(client.data.connectionId) as Asked : null;
         way?.at(message.pane_id);
         const submitted = message.typed === true ? undefined : submittedPi(message.pane_id);
-        // a saved copy's send counts on its message as it arrives, as Send now does (admitFrom)
+        // a saved copy's lookup is its message's, judged by the message's one pin owner as it answers (pi-target.ts ownPiSend)
         const resent = message.resend_id === undefined ? undefined : pending.piMessage(message.resend_id);
-        if (resent && submitted) admitFrom(resent, submitted.target);
+        if (resent && submitted) ownPiSend(resent, submitted);
         // set once a writer is handed the message; the pending writer telling it typed nothing (`untyped`) clears it
         let typing = false;
         const dispatch = async (heldAgy?: string, heldPi?: PendingIdentity) => {
           // the message itself (record, copy kept by its ID, or the held receipt claimed here: one shared identity), and this send's own copy of it
           const heldMessage = message.resend_id === undefined ? undefined : pending.piMessage(message.resend_id) ?? heldPi;
-          if (heldMessage && heldMessage !== resent && submitted) admitFrom(heldMessage, submitted.target);
+          if (heldMessage && submitted) ownPiSend(heldMessage, submitted);
           const originalPi = heldMessage && { ...heldMessage };
           // this send arrived when its frame came: a loss the pane's reads found after that holds it
           if (originalPi && submitted) originalPi.piSince = submitted.since;
@@ -489,7 +489,7 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
               || !current || !matchesTarget(current, message.pending_target, agentOnly)) {
               throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
             }
-            if (originalPi) adoptHeldPiPin(current.identity, originalPi);
+            if (originalPi) matchHeldPi(current.identity, originalPi);
             // a copy this PC holds no Pi identity for (another program's, or one it forgot: a restart) never goes to a Pi
             else if (current.identity.agent === "pi") throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
           }
@@ -502,10 +502,7 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
           }
           sendingAt = new Date().toISOString();
           if (current) {
-            const cold = await pinPiSession(submitted, current.identity, current.recognized, current.processes).finally(() => {
-              // a saved copy's send that pinned its unpinned message keeps that pin on the message itself, refused later or not
-              if (heldMessage && current.identity.piSession) heldMessage.piSession ??= current.identity.piSession;
-            });
+            const cold = await pinPiSession(submitted, current.identity, current.recognized, current.processes);
             if (waitsForOmp()) return queueForOmp();
             if (cold) throw new HerdrError(cold.code, cold.message);
             if (current.identity.agent === "pi" || (current.identity.agent === "opencode" && message.resend_id !== undefined)) {
@@ -672,10 +669,9 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
         const pendingItem = (): PendingItem | undefined => pending.get(client, message.pane_id, message.pending_id)
           ?? (client.data.attached.has(message.pane_id) ? pending.get(FIRST_MESSAGE_OWNER, message.pane_id, message.pending_id) : undefined);
         const submitted = lease ? submittedPi(message.pane_id) : undefined;
-        // what this send's lookup confirms is the unpinned message's own from now on, refused later or not; counted as it
-        // arrives, so a lookup of a send before it that answers while this one waits for the pane sets nothing (admitFrom)
+        // this send's lookup is its message's, judged by the message's one pin owner as it answers (pi-target.ts ownPiSend)
         const steered = message.action === "steer" ? pendingItem() : undefined;
-        if (steered && submitted && steered.identity.agent === "pi") admitFrom(steered.identity, submitted.target);
+        if (steered && submitted && steered.identity.agent === "pi") ownPiSend(steered.identity, submitted);
         let marked: PendingItem | undefined;
         if (message.action === "discard") {
           const sending = pendingItem();
@@ -698,7 +694,6 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
           const item = pendingItem();
           // this send's arrival: a loss any send of the message finds after it holds this one
           if (item && submitted) item.identity.piSince = submitted.since;
-          if (item && item !== steered && submitted && item.identity.agent === "pi") admitFrom(item.identity, submitted.target);
           if (!item) return replayPendingOutcome(client, message.pane_id, message.pending_id)
             ? { ok: true } : { ok: false, code: "pending_not_found", message: "This pending message does not belong to this connection" };
           if (message.action === "discard") return pending.discard(item, message.withdrawal_only) ? { ok: true }

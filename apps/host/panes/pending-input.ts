@@ -30,27 +30,18 @@ export interface PendingIdentity {
   /**
    * Pi can navigate within a file without changing the backend session or inode. `named`: the file as the extension named it,
    * as Pi wrote it; herdr's own report of the pinned file names exactly that. `seenAt`/`missedAt`/`lostAt`: herdr's report as
-   * evidence, judged as each read of the pane is answered (pi-target.ts follow). The pin is made once and never replaced, so
-   * every copy of the message (its held receipt, a resend of it, the copy kept by its ID) shares what the pane's reads showed.
+   * evidence, judged as each read of the pane is answered (pi-target.ts follow). The pin is made once, by the message's one
+   * owner, from the first lookup of any send of it that confirms a target, and never replaced (pi-target.ts setOrCheck); every
+   * copy of the message (its held receipt, a resend of it, the copy kept by its ID) shares what the pane's reads showed.
    */
   piSession?: { readonly path: string; readonly named: string; readonly fileIdentity: string | null; readonly selection?: string | undefined;
+    /** the terminal of herdr's record the pinning lookup read: a send goes only to that terminal */
+    readonly terminalId: string;
     seenAt?: number; missedAt?: number;
     /** when the latest read that held was answered: every send of the message that arrived before it is held */
     lostAt?: number };
   /** When the send using this identity's Pi pin arrived (report-clock.ts): a loss found after it holds that send. */
   piSince?: number;
-  /**
-   * A Pi message admitted with no pin: what its admission's own lookup confirmed, if anything (a first message listed before
-   * herdr's roster named Pi). The message's own, so every copy of it carries it: a send of it must confirm that target
-   * (pi-target.ts pinPiSubmitted).
-   */
-  piAdmission?: Promise<PiTarget | undefined>;
-  /**
-   * What a send of this unpinned message confirmed, set only from the lookup of its latest send as it resolves to a target
-   * (pi-target.ts admitFrom), and never replaced: every later send must confirm it. `piAttempt`: that latest send.
-   */
-  piAdmitted?: PiTarget;
-  piAttempt?: number;
 }
 
 /** A Pi send target one confirmed lookup names (pi-target.ts): the file, as the extension named it, its branch, and the terminal of herdr's record. */
