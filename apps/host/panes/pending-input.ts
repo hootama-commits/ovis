@@ -1,5 +1,4 @@
 import type { AgentStatus, PendingMessage } from "../../../packages/protocol/protocol.ts";
-import type { AgentSessionInfo } from "../../../packages/protocol/runtime-api.ts";
 import { submitNotTyped } from "../../../packages/protocol/submit-outcome.ts";
 
 export interface PendingIdentity {
@@ -30,23 +29,22 @@ export interface PendingIdentity {
   requireProgram?: true;
   /**
    * Pi can navigate within a file without changing the backend session or inode. `named`: the file as the extension named it,
-   * as Pi wrote it; herdr's own report of the pinned file names exactly that. `seenAt`/`missedAt`: herdr's report as evidence
-   * (pi-target.ts reportHolds), when the earliest read that named the file was answered and when the latest read that named
-   * nothing was asked. The pin is made once and never replaced; the two only move in place, so every copy of the message (its
-   * held receipt, a resend of it) keeps what any of them saw.
+   * as Pi wrote it; herdr's own report of the pinned file names exactly that. `seenAt`/`missedAt`/`lostAt`: herdr's report as
+   * evidence, judged as each read of the pane is answered (pi-target.ts follow). The pin is made once and never replaced, so
+   * every copy of the message (its held receipt, a resend of it, the copy kept by its ID) shares what the pane's reads showed.
    */
   piSession?: { readonly path: string; readonly named: string; readonly fileIdentity: string | null; readonly selection?: string | undefined;
     seenAt?: number; missedAt?: number;
-    /** when a read, of any send of the message, last showed the report lost: every send under way then is held */
+    /** when the latest read that held was answered: every send of the message that arrived before it is held */
     lostAt?: number };
-  /** The pane snapshot this identity was read from, as a read of herdr's report (pending.ts currentIdentity). An unpinned Pi message keeps its latest for the pin a Send now makes. */
-  reportRead?: ReportRead;
   /** When the send using this identity's Pi pin arrived (report-clock.ts): a loss found after it holds that send. */
   piSince?: number;
+  /**
+   * A first Pi message listed before herdr's roster named Pi, with no pin: when it was listed (report-clock.ts). The lookups
+   * its admission made name the target a Send now must confirm (pi-target.ts pinPiSubmitted).
+   */
+  piFirst?: number;
 }
-
-/** One read of herdr's agent record for a pane: its report as herdr gave it, and when this process asked and had the answer (pi-target.ts piClock). */
-export type ReportRead = { readonly startedAt: number; readonly endedAt: number; readonly report: AgentSessionInfo | null };
 
 /** Whether two reads of a process's start name the same process. macOS allows a second: its birth was once read from
  * `ps`'s whole elapsed seconds, now from the kernel exactly. */
@@ -138,6 +136,12 @@ export class PendingInputs<Owner, Lease> {
   private readonly reviewOnly = new WeakSet<PendingRecord<Owner, Lease>>();
   private readonly removed = new Map<string, { owner: Owner; paneId: string; outcome: Removed["outcome"]; at: number }>();
   private readonly resends = new Map<string, { id: string; paneId: string; fingerprint: string; reply: Promise<HeldCopyReply>; settledAt: number | null; uncertain: boolean }>();
+  /**
+   * Every Pi message a page was shown, by its ID, with the identity (and the one Pi pin) it was taken under. A page keeps a
+   * saved copy with Send now past its record (CLOSED_RETENTION_MS) and past its held receipt, so this is bounded by count,
+   * never by time (resendPi). It outlives a herdr replacement too: a copy kept here only ever narrows where a resend may go.
+   */
+  private readonly piCopies = new Map<string, PendingIdentity>();
 
   constructor(
     private readonly changed: (owner: Owner, paneId: string, messages: PendingMessage[], removed?: Removed[]) => void,
@@ -243,7 +247,16 @@ export class PendingInputs<Owner, Lease> {
     for (const owner of owners) this.publish(owner, paneId);
   }
 
-  private publish(owner: Owner, paneId: string, removed?: Removed[]): void { this.changed(owner, paneId, this.list(owner, paneId), removed); }
+  private publish(owner: Owner, paneId: string, removed?: Removed[]): void {
+    for (const item of this.records.values()) if (item.owner === owner && item.paneId === paneId && item.identity.agent === "pi") this.keepPiCopy(item);
+    this.changed(owner, paneId, this.list(owner, paneId), removed);
+  }
+
+  private keepPiCopy({ message, identity }: PendingRecord<Owner, Lease>): void {
+    this.piCopies.delete(message.id);
+    this.piCopies.set(message.id, identity);
+    if (this.piCopies.size > MAX_PENDING_DISPOSITIONS) this.piCopies.delete(this.piCopies.keys().next().value!);
+  }
 
   private finish(item: PendingRecord<Owner, Lease>, outcome: Removed["outcome"]): void {
     this.records.delete(item.message.id);
@@ -323,9 +336,12 @@ export class PendingInputs<Owner, Lease> {
   unverifiedLaunch(id: string): Fault | undefined { return this.records.get(id)?.identity.unverifiedLaunch; }
   resendTarget(id: string): string | undefined { return this.records.get(id)?.identity.pendingTarget; }
   resendAgySelection(id: string): string | undefined { return this.records.get(id)?.identity.agySelection; }
-  /** The identity a held Pi copy was pinned to (agent, terminal, process, herdr's report, branch), for a resend of that copy. */
+  /**
+   * The identity a held Pi copy was pinned to (agent, terminal, process, herdr's report, branch), for a resend of that copy:
+   * its record's, or once that is gone, the one kept by its ID (piCopies).
+   */
   resendPi(id: string): PendingIdentity | undefined {
-    const identity = this.records.get(id)?.identity;
+    const identity = this.records.get(id)?.identity ?? this.piCopies.get(id);
     return identity?.agent === "pi" ? { ...identity } : undefined;
   }
 

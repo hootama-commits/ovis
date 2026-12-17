@@ -128,7 +128,7 @@ it.skipIf(process.platform !== "linux")("serves a fresh Pi session in its pane-o
   }
 });
 
-// A pending Pi write orders the pane snapshot and agent.get as reads of one report (apps/host/core/pi-target.ts reportHolds).
+// A pending Pi write orders the pane snapshot and agent.get as reads of one report (apps/host/herdr/report-clock.ts, apps/host/core/pi-target.ts judge).
 it("carries the same Pi session report in the pane snapshot and agent.get, as Pi named the file", async () => {
   for (const path of [join(slug, "other.jsonl"), transcript]) {
     await reportSession(path);

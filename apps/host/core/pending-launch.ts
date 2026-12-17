@@ -2,7 +2,8 @@ import { HerdrError, type ProcessInfo } from "../herdr/client.ts";
 import { samePendingIdentity, type PendingIdentity } from "../panes/pending-input.ts";
 import { TARGET_CHANGED } from "./pending-dispatch.ts";
 import type { PendingItem } from "./pending.ts";
-import { piSnapshotHolds } from "./pi-target.ts";
+import { piPinLost } from "./pi-target.ts";
+import { reportClock } from "../herdr/report-clock.ts";
 
 export const LAUNCH_GONE = { code: "first_message_launch_ended", message: "The agent started for this message has ended; review the message before sending it" };
 
@@ -11,8 +12,8 @@ type Read = { identity: PendingIdentity; shellPid: number | null; processes: Pro
 
 /**
  * A created pane's first message and the agent launched for it (pending.ts queueFirstMessage): what each launch snapshot
- * teaches the message, and when one holds it. Every snapshot is a read of herdr's report too, kept on the message's Pi pin
- * before anything else is decided from it (currentIdentity's `pinned`, pi-target.ts).
+ * teaches the message, and when one holds it. Every snapshot is a read of herdr's report too, judged on the pane's report
+ * log as herdr answered it (report-clock.ts): a loss found there holds the message before anything is learned from it.
  */
 export function createLaunchBinding({ launchBound, launchedNames, launchBoundIn, holdFor, processName, currentIdentity, runsOtherProgram, omoRequiresLivePin, hasVerifiedOmoPin }: {
   launchBound: WeakSet<PendingItem>;
@@ -20,21 +21,23 @@ export function createLaunchBinding({ launchBound, launchedNames, launchBoundIn,
   launchBoundIn: (paneId: string) => PendingItem[];
   holdFor: (item: PendingItem, fault: { code: string; message: string }) => void;
   processName: (processes: ProcessInfo | undefined, pid: number | null | undefined) => string | undefined;
-  currentIdentity: (paneId: string, bound: number | null, kind: string | null, pinned?: PendingIdentity) => Promise<Read>;
+  currentIdentity: (paneId: string, bound: number | null, kind: string | null) => Promise<Read>;
   runsOtherProgram: (entry: Entry, agent: string | null) => boolean;
   omoRequiresLivePin: (agent: string | null | undefined) => boolean;
   hasVerifiedOmoPin: (identity: PendingIdentity) => boolean;
 }) {
   const read = (item: PendingItem, paneId = item.paneId): Promise<Read> =>
-    currentIdentity(paneId, item.identity.processPid ?? null, item.identity.agent === "pi" ? "pi" : null, item.identity);
+    currentIdentity(paneId, item.identity.processPid ?? null, item.identity.agent === "pi" ? "pi" : null);
   /**
    * The first agent seen there is the launched one, and a part once learned is
    * never replaced, so a later session or process of the same kind is another; pendingContext holds the
    * message for it with pending_target_changed. True when the snapshot held the message.
    */
   function learn(item: PendingItem, identity: PendingIdentity, shellPid: number | null, processes: ProcessInfo | undefined, held: { pid: number } | null = null): boolean {
+    // listed with no Pi pin (herdr's roster named no Pi yet): what its admission's lookups confirmed binds a Send now (pi-target.ts pinPiSubmitted)
+    if (item.identity.agent === "pi" && !item.identity.piSession) item.identity.piFirst ??= reportClock();
     // judged before anything is learned from it: a session it names is never kept when it holds the message
-    if (launchReportLost(item, identity)) return true;
+    if (launchReportLost(item)) return true;
     if (identity.terminalId !== item.identity.terminalId || identity.agent !== item.identity.agent || !samePendingIdentity(item.identity, identity)) return false;
     item.identity.session ??= identity.session;
     if (item.identity.codexSelection === undefined) item.identity.codexSelection = identity.codexSelection;
@@ -74,7 +77,7 @@ export function createLaunchBinding({ launchBound, launchedNames, launchBoundIn,
       if (!current) continue;
       const { identity, shellPid, processes, held } = current;
       if (launchGone(item, identity, shellPid, processes)) holdFor(item, LAUNCH_GONE);
-      else if (launchReportLost(item, identity)) continue;
+      else if (launchReportLost(item)) continue;
       else if (targetChanged(item, identity)) holdFor(item, TARGET_CHANGED);
       // nothing is learned from a read that could not tell the process's start
       else if (!birthUnread(item, identity)) learn(item, identity, shellPid, processes, held);
@@ -95,8 +98,8 @@ export function createLaunchBinding({ launchBound, launchedNames, launchBoundIn,
     if (item.identity.agent === "pi" && targetChanged(item, identity)) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
     return "bound";
   }
-  function launchReportLost(item: PendingItem, identity: PendingIdentity): boolean {
-    if (!piSnapshotHolds(item.identity, identity)) return false;
+  function launchReportLost(item: PendingItem): boolean {
+    if (!piPinLost(item.identity)) return false;
     holdFor(item, TARGET_CHANGED);
     return true;
   }

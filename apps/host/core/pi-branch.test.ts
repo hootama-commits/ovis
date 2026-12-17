@@ -11,7 +11,6 @@ import * as claude from "../agents/claude/claude-sessions.ts";
 import { forgetAbsentClaudePanes, selectedClaudePane } from "../agents/claude/claude-selection.ts";
 import * as agy from "../panes/agy-selection.ts";
 import { readOmoSnapshot } from "../agents/gjc/gjc-status.ts";
-import { noteReportsAnswered } from "../herdr/report-clock.ts";
 import * as receipts from "../agents/pi/pi-delivery.ts";
 import { piHandoff } from "./pi-handoff.fake.ts";
 import * as client from "../herdr/client.ts";
@@ -25,6 +24,7 @@ import * as birth from "../platform/process-start.ts";
 import { connectionData, type Client } from "./connections.ts";
 import { createPendingDelivery, FIRST_MESSAGE_OWNER } from "./pending.ts";
 import { createSubmitText } from "./composer.ts";
+import { submitNotTyped } from "../../../packages/protocol/submit-outcome.ts";
 
 const unix = it.skipIf(process.platform === "win32");
 const cleanup: Array<() => Promise<void>> = [];
@@ -36,8 +36,14 @@ const line = (entry: unknown) => JSON.stringify(entry) + "\n";
 const message = (id: string, parentId: string | null, role: string) =>
   ({ type: "message", id, parentId, message: { role, content: [{ type: "text", text: id }] } });
 
+/** herdr's snapshot answer as the delivery's status hub reads it: what it shows is told as herdr answers (readOmoSnapshot). */
+const answered = (snapshot: () => Promise<SessionSnapshot>): Promise<SessionSnapshot> =>
+  readOmoSnapshot(snapshot, { refresh: async () => {}, apply: (shot: SessionSnapshot) => shot } as never);
+
 /** `linked`: Pi's agent directory is reached through a symlink, as with a linked ~/.pi or a macOS temp folder. */
 async function fixture(legacy = false, linked = false) {
+  // herdr shows no pane p yet: the pane each test makes is a new one, as a pane herdr gives that ID again is
+  await answered(async () => ({ panes: [] }) as unknown as SessionSnapshot);
   const real = mkdtempSync(join(tmpdir(), "pb-"));
   const root = linked ? `${real}-alias` : real;
   if (linked) symlinkSync(real, root);
@@ -131,7 +137,8 @@ async function fixture(legacy = false, linked = false) {
   return Object.assign(f, { lookup, lookupStarted: lookupStarted.promise, stopLegacy });
 }
 
-function writer(writes: string[], clientSnapshot: () => Promise<SessionSnapshot>, submitText?: ReturnType<typeof createSubmitText>) {
+/** `told`: `clientSnapshot` already goes through herdr's answer itself (readOmoSnapshot); otherwise the writer's reads do. */
+function writer(writes: string[], clientSnapshot: () => Promise<SessionSnapshot>, submitText?: ReturnType<typeof createSubmitText>, told = false) {
   // Hold the synthetic Agy owner steady so only Pi evidence can veto the test writer.
   spyOn(agy, "agySelection").mockResolvedValue("owner");
   spyOn(client, "paneRead").mockResolvedValue({ text: "" } as Awaited<ReturnType<typeof client.paneRead>>);
@@ -153,9 +160,9 @@ function writer(writes: string[], clientSnapshot: () => Promise<SessionSnapshot>
   const delivery = createPendingDelivery({
     options: { submitDelayMs: 0 }, clients, attachments: new Map(),
     sight: (() => ({ facts: () => facts, write: () => {} })) as unknown as Parameters<typeof createPendingDelivery>[0]["sight"],
-    // the test's snapshot stands for herdr's answer: its reports are marked as they arrive, as readOmoSnapshot marks them
+    // the test's snapshot stands for herdr's answer, read as the status hub reads it
     serialize, lastTyped: new Map(), submitText: submitText ?? (async () => { writes.push("unpinned composer"); }), authorizeSocket: () => {},
-    clientSnapshot: async () => noteReportsAnswered(await clientSnapshot()),
+    clientSnapshot: told ? clientSnapshot : () => answered(clientSnapshot),
     omo: { sessionOf: () => null }, SUBMIT_DEADLINE_MS: 45000, SUBMIT_DELAY_MS: 0, TYPED_SETTLE_MS: 0,
   });
   // another page of the same browser: it claims the receipts its resume ID names
@@ -1373,10 +1380,11 @@ unix.each(sendHows.flatMap(how => (["first", "round"] as const).flatMap(read => 
   expect(writes).toEqual(timing === "A restored" ? ["paste:A", "Enter:A"] : []);
 });
 
-// Q2: a send of the held message waiting for the pane's lane is registered with its pin from its arrival: what its lookup
-// reads counts for the send under way.
-unix.each(sendHows.flatMap(how => (["second sees A", "second sees A, then loses it", "all silent", "appears and stays"] as const).map(mode => [how, mode] as const)))(
-  "Pi %s: a concurrent send's lookup counts for the send under way (%s)", async (how, mode) => {
+// Q2: what a send of the held message waiting for the pane's lane reads counts for the send under way. #6961 r10 H1: also
+// once the sender's record expired, when only the held receipt (and the copy kept by the message's ID) know the pin.
+unix.each(sendHows.flatMap(how => (["second sees A", "second sees A, then loses it", "all silent", "appears and stays"] as const)
+  .flatMap(mode => (how === "resend" ? [false, true] : [false]).map(expired => [how, mode, expired] as const))))(
+  "Pi %s: a concurrent send's lookup counts for the send under way (%s, sender record expired: %p)", async (how, mode, expired) => {
     const f = await fixture();
     f.pane.agent_status = "idle";
     const report = f.pane.agent_session!;
@@ -1414,6 +1422,7 @@ unix.each(sendHows.flatMap(how => (["second sees A", "second sees A, then loses 
     if (how === "resend") {
       clients.delete(owner);
       delivery.closeConnection(owner);
+      if (expired) expireRecords(delivery);
       next = page(resume);
       delivery.attached(next, "p");
     }
@@ -1732,6 +1741,277 @@ unix("Pi resend that failed a report read before writing stays retryable", async
   }, f.snapshot, 2);
   expect(replies.map(reply => [reply.ok, reply.code])).toEqual([[false, expect.any(String)], [true, undefined]]);
   expect(replies[0]?.code).not.toBe("pending_uncertain");
+  expect(writes).toEqual(["paste:A", "Enter:A"]);
+});
+
+// --- one evidence owner per pane, one Pi copy per message ID (#6961, #6960) ---
+
+/** The PC's clock moved on by `ms` (performance.now, which its records and receipts age by). */
+function age(ms: number) {
+  const now = performance.now();
+  spyOn(performance, "now").mockImplementation(() => now + ms);
+}
+/** A closed sender's records expire (a minute after its connection closed); its held receipts stay ten minutes. */
+function expireRecords(delivery: { pending: { expire(): unknown } }) {
+  age(65_000);
+  delivery.pending.expire();
+}
+const piWrites = (f: Awaited<ReturnType<typeof fixture>>, writes: string[]) =>
+  piHandoff(f.path, { attach: async () => {}, write: enter => writes.push(`${enter ? "Enter" : "paste"}:${f.leaf()}`) });
+const replyTo = (frames: ServerMessage[], id: number) => frames.find(frame => (frame.type === "submit-result" || frame.type === "pending-result") && frame.id === id);
+
+// #6961 1: a queue message whose page left the pane while its frame waited is still pinned as any admission is: the
+// terminal its lookup confirmed is the one its snapshot shows, or nothing is kept to send later.
+unix.each(sendHows)("Pi queue message admitted after its lease was lost never goes to another terminal (%s)", async how => {
+  const f = await fixture();
+  const writes: string[] = [];
+  const { delivery, owner, frames, serialize, block, clients, page } = writer(writes, f.snapshot);
+  const resume = crypto.randomUUID();
+  owner.data.attached.set("p", { keepSize: false, receiptResumeId: resume });
+  cleanup.push(piWrites(f, writes));
+  const lane = Promise.withResolvers<void>();
+  block(lane.promise);
+  const frame = { type: "submit", pane_id: "p", text: "FOLLOWUP", payload: "FOLLOWUP" } as const;
+  const sending = delivery.pendingFrames.submit(owner, { ...frame, id: 1, delivery: "queue" });
+  await f.lookupStarted;
+  expect(await f.lookup.mock.results[0]?.value).toMatchObject({ selection: { leaf: "A" } });
+  // the page leaves the pane while its frame waits for the lane; herdr shows another terminal from then on
+  delivery.holdPending(owner, "p");
+  f.pane.terminal_id = "q";
+  lane.resolve();
+  await sending;
+  const held = delivery.pending.list(owner, "p")[0];
+  if (held && how === "send now") {
+    await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 2, pane_id: "p", pending_id: held.id, action: "steer" });
+  } else if (held) {
+    clients.delete(owner);
+    delivery.closeConnection(owner);
+    const next = page(resume);
+    delivery.attached(next, "p");
+    await delivery.pendingFrames.submit(next, { ...frame, id: 2, delivery: "immediate", resend_id: held.id, resend_generation: 0 });
+  }
+  await serialize("p", () => {});
+  expect(writes).toEqual([]);
+  expect(replyTo(frames, 1)).toMatchObject({ ok: false, code: "pending_target_changed" });
+});
+
+// #6961 2: a first message listed before herdr's roster named Pi has no pin, but its admission's lookup confirmed branch A:
+// a Send now goes to A only.
+unix.each(["switched to B", "still on A"] as const)("First Pi message keeps the branch its admission confirmed while herdr named no agent (%s)", async change => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  const writes: string[] = [];
+  let named = false;
+  const snapshot = async () => {
+    const shot = await f.snapshot();
+    return named ? shot : { ...shot, panes: [{ ...f.pane, agent: null, agent_session: null }] } as SessionSnapshot;
+  };
+  const { delivery, owner, serialize } = writer(writes, snapshot);
+  cleanup.push(piWrites(f, writes));
+  const first = await delivery.queueFirstMessage("p", "FIRST", "pi", owner.data.connectionId, 41001);
+  expect(await f.lookup.mock.results[0]?.value).toMatchObject({ selection: { leaf: "A" } });
+  expect(delivery.pending.get(FIRST_MESSAGE_OWNER, "p", first.id)?.message.state).toBe("held");
+  if (change === "switched to B") await f.select(f.b);
+  named = true;
+  await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 2, pane_id: "p", pending_id: first.id, action: "steer" });
+  await serialize("p", () => {});
+  expect(writes).toEqual(change === "switched to B" ? [] : ["paste:A", "Enter:A"]);
+});
+
+// #6961 3: a page with another resume ID cannot claim the held receipt, and the sender's record expired: the copy kept by
+// the message's ID still binds the resend to Pi, so a shell that replaced Pi gets nothing.
+unix("Pi resend from a page of another resume ID, after the sender's record expired, refuses once a shell replaced Pi", async () => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  const writes: string[] = [];
+  const { delivery, owner, frames, serialize, clients, page } = writer(writes, f.snapshot);
+  owner.data.attached.set("p", { keepSize: false, receiptResumeId: crypto.randomUUID() });
+  cleanup.push(piWrites(f, writes));
+  const frame = { type: "submit", pane_id: "p", text: "FOLLOWUP", payload: "FOLLOWUP" } as const;
+  await delivery.pendingFrames.submit(owner, { ...frame, id: 1, delivery: "hold" });
+  const held = delivery.pending.list(owner, "p")[0]!;
+  clients.delete(owner);
+  delivery.closeConnection(owner);
+  expireRecords(delivery);
+  f.pane.agent = null;
+  f.pane.agent_session = null;
+  spyOn(client, "paneProcessInfo").mockResolvedValue({ pane_id: "p", shell_pid: 41000, foreground_processes: [{ pid: 41000, name: "bash", argv: ["bash"] }] });
+  const next = page(crypto.randomUUID());
+  delivery.attached(next, "p");
+  await delivery.pendingFrames.submit(next, { ...frame, id: 2, delivery: "immediate", resend_id: held.id, resend_generation: 0 });
+  await serialize("p", () => {});
+  expect(writes).toEqual([]);
+  expect(replyTo(frames, 2)).toMatchObject({ ok: false, code: "pending_target_changed" });
+});
+
+// #6960: a held copy keeps Send now in the browser after its held receipt (ten minutes) and its record are gone; its pin
+// does too.
+unix.each(["unchanged", "branch B", "report removed"] as const)("Pi resend of a held copy keeps its pin after its held receipt expired (%s)", async change => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  const writes: string[] = [];
+  const { delivery, owner, frames, serialize, clients, page } = writer(writes, f.snapshot);
+  const resume = crypto.randomUUID();
+  owner.data.attached.set("p", { keepSize: false, receiptResumeId: resume });
+  cleanup.push(piWrites(f, writes));
+  const frame = { type: "submit", pane_id: "p", text: "FOLLOWUP", payload: "FOLLOWUP" } as const;
+  await delivery.pendingFrames.submit(owner, { ...frame, id: 1, delivery: "hold" });
+  const held = delivery.pending.list(owner, "p")[0]!;
+  clients.delete(owner);
+  delivery.closeConnection(owner);
+  age(11 * 60_000);
+  delivery.pending.expire();
+  if (change === "branch B") await f.select(f.b);
+  if (change === "report removed") f.pane.agent_session = null;
+  const next = page(resume);
+  delivery.attached(next, "p");
+  await delivery.pendingFrames.submit(next, { ...frame, id: 2, delivery: "immediate", resend_id: held.id, resend_generation: 0 });
+  await serialize("p", () => {});
+  expect(writes).toEqual(change === "unchanged" ? ["paste:A", "Enter:A"] : []);
+  if (change !== "unchanged") expect(replyTo(frames, 2)).toMatchObject({ ok: false, code: "pending_target_changed" });
+});
+
+// #6960: a PC that knows nothing of a saved copy (its delivery service made anew, as after a restart) never sends it to a Pi.
+unix("Pi resend of a held copy this PC never knew is refused while Pi is in front", async () => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  const writes: string[] = [];
+  const { delivery, owner, frames, serialize } = writer(writes, f.snapshot);
+  cleanup.push(piWrites(f, writes));
+  await delivery.pendingFrames.submit(owner, { type: "submit", pane_id: "p", text: "FOLLOWUP", payload: "FOLLOWUP", id: 1, delivery: "immediate",
+    resend_id: crypto.randomUUID(), resend_generation: 0 });
+  await serialize("p", () => {});
+  expect(writes).toEqual([]);
+  expect(replyTo(frames, 1)).toMatchObject({ ok: false, code: "pending_target_changed" });
+});
+
+// #6961 4: a read that timed out before anything was typed is answered as not typed: the page keeps Send now, and the next
+// generation is sent.
+unix.each(["snapshot", "screen"] as const)("Pi resend whose %s read timed out before anything was typed stays retryable", async step => {
+  const f = await fixture();
+  let failing = false;
+  const timedOut = () => { failing = false; throw new client.HerdrError("timeout", "herdr did not answer"); };
+  const snapshot = async () => {
+    if (step === "snapshot" && failing) timedOut();
+    return f.snapshot();
+  };
+  const { writes, replies } = await resendHeld(f, () => {
+    failing = true;
+    if (step === "screen") spyOn(client, "paneRead").mockImplementation(async () => {
+      if (failing) timedOut();
+      return { text: "" } as Awaited<ReturnType<typeof client.paneRead>>;
+    });
+  }, snapshot, 2);
+  expect(replies.map(reply => reply.ok)).toEqual([false, true]);
+  expect(submitNotTyped(replies[0]!.code ?? "")).toBe(true);
+  expect(writes).toEqual(["paste:A", "Enter:A"]);
+});
+
+// #6961 r10 H2: herdr answered a snapshot naming the report, but a newer answer reached the send first (pane_not_found). The
+// report counted when herdr answered it: the next generation without it holds, and goes once it is back.
+unix.each(sendHows.flatMap(how => (["still gone", "back"] as const).map(after => [how, after] as const)))(
+  "Pi %s keeps a report herdr answered though a newer empty snapshot reached the send first (%s)", async (how, after) => {
+    const f = await fixture();
+    const report = f.pane.agent_session!;
+    f.pane.agent_session = null;
+    let gen = -1, once = false;
+    const snapshot = f.snapshot;
+    f.snapshot = async () => {
+      if (gen !== 0 || once) return snapshot();
+      once = true;
+      await answered(async () => ({ ...await snapshot(), panes: [{ ...f.pane, agent_session: { ...report } }] }) as unknown as SessionSnapshot);
+      return { ...await snapshot(), panes: [] } as unknown as SessionSnapshot;
+    };
+    const { writes } = await heldSend(f, how, () => { gen = 0; }, undefined, 2, () => {
+      gen = 1;
+      if (after === "back") f.pane.agent_session = report;
+    });
+    expect(writes).toEqual(after === "back" ? ["paste:A", "Enter:A"] : []);
+  },
+);
+
+// #6961 r10 H4: a successor page's Send now arrives before the queued row it continues has moved over to it. What its
+// lookup read counts all the same: after an early refusal, the next generation without the report holds.
+unix("Pi Send now of a queued row that moves to the successor page during the lane wait keeps its lookup's report", async () => {
+  const f = await fixture();
+  const report = f.pane.agent_session!;
+  f.pane.agent_session = null;
+  const writes: string[] = [];
+  const { delivery, owner, frames, serialize, block, clients, page } = writer(writes, f.snapshot);
+  const resume = crypto.randomUUID();
+  owner.data.attached.set("p", { keepSize: false, receiptResumeId: resume });
+  cleanup.push(piWrites(f, writes));
+  await delivery.pendingFrames.submit(owner, { type: "submit", pane_id: "p", text: "FOLLOWUP", payload: "FOLLOWUP", id: 1, delivery: "queue" });
+  const row = delivery.pending.list(owner, "p")[0]!;
+  expect(row.state).toBe("queued");
+  clients.delete(owner);
+  delivery.closeConnection(owner);
+  const next = page(resume);
+  const lane = Promise.withResolvers<void>();
+  block(lane.promise);
+  // the successor's Send now arrives first, and only its lookup sees the report; the row moves over while it waits for the lane
+  f.pane.agent_session = report;
+  const steer = (id: number, generation: number) => delivery.pendingFrames["pending-action"](next, { type: "pending-action", id, pane_id: "p",
+    pending_id: row.id, action: "steer", resend_generation: generation });
+  const first = steer(2, 0);
+  const lookup = f.lookups();
+  await f.lookup.mock.results[lookup - 1]?.value;
+  f.pane.agent_session = null;
+  delivery.attached(next, "p");
+  expect(delivery.pending.list(next, "p").map(message => message.id)).toEqual([row.id]);
+  // refused early: the process birth cannot be read as the lane opens
+  spyOn(birth, "processStartedAtAsync").mockResolvedValue(null);
+  lane.resolve();
+  await first;
+  await serialize("p", () => {});
+  expect(replyTo(frames, 2)).toMatchObject({ ok: false });
+  spyOn(birth, "processStartedAtAsync").mockResolvedValue(1000);
+  await steer(3, 1);
+  await serialize("p", () => {});
+  expect(writes).toEqual([]);
+});
+
+// #6961 r10 MEDIUM: a loss counts from herdr's answer, however late the status projection after it ends: a send that
+// arrived after that answer, with the report back, is not held by it.
+unix.each(sendHows)("Pi %s: a send arriving after herdr answered a loss is not held by it, however late that snapshot's projection ends", async how => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  let armed = false;
+  const stalled = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const snapshot = async (): Promise<SessionSnapshot> => {
+    if (!armed) return answered(f.snapshot);
+    armed = false;
+    // herdr answers without the report; the projection after it ends only once the next send has arrived
+    const shot = await answered(async () => ({ ...await f.snapshot(), panes: [{ ...f.pane, agent_session: null }] }) as unknown as SessionSnapshot);
+    stalled.resolve();
+    await release.promise;
+    return shot;
+  };
+  const writes: string[] = [];
+  const { delivery, owner, serialize, clients, page } = writer(writes, snapshot, undefined, true);
+  const resume = crypto.randomUUID();
+  owner.data.attached.set("p", { keepSize: false, receiptResumeId: resume });
+  cleanup.push(piWrites(f, writes));
+  const frame = { type: "submit", pane_id: "p", text: "FOLLOWUP", payload: "FOLLOWUP" } as const;
+  await delivery.pendingFrames.submit(owner, { ...frame, id: 1, delivery: "hold" });
+  const held = delivery.pending.list(owner, "p")[0]!;
+  let next = owner;
+  if (how === "resend") {
+    clients.delete(owner);
+    delivery.closeConnection(owner);
+    next = page(resume);
+    delivery.attached(next, "p");
+  }
+  const send = (generation: number) => how === "resend"
+    ? delivery.pendingFrames.submit(next, { ...frame, id: 2 + generation, delivery: "immediate", resend_id: held.id, resend_generation: generation })
+    : delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 2 + generation, pane_id: "p", pending_id: held.id, action: "steer", resend_generation: generation });
+  armed = true;
+  const first = send(0);
+  await stalled.promise;
+  const second = send(1);
+  release.resolve();
+  await Promise.all([first, second]);
+  await serialize("p", () => {});
   expect(writes).toEqual(["paste:A", "Enter:A"]);
 });
 

@@ -25,7 +25,7 @@
  */
 import type { HerdrPane, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 import { paneProcessInfo, snapshotProcessInfo } from "../../herdr/client.ts";
-import { noteReportsAnswered } from "../../herdr/report-clock.ts";
+import { answerSnapshot } from "../../herdr/report-clock.ts";
 import { gjcPidUnderShell, gjcTranscriptForPane, isGjcProcess, type GjcProcess } from "./gjc-runtime.ts";
 import type { OmoAsks } from "../common/omo-ask.ts";
 import { processStartedAtAsync } from "../../platform/process-start.ts";
@@ -209,7 +209,7 @@ export function createGjcStatus(deps: Omit<OmoStatusDeps, "agent" | "aliases" | 
 }
 
 export async function readOmoSnapshot(snapshot: OmoStatusDeps["snapshot"], omo: OmoStatus, current?: () => boolean): Promise<SessionSnapshot> {
-  const raw = noteReportsAnswered(await snapshot());
+  const raw = await answerSnapshot(snapshot);
   if (current?.() === false) return raw;
   await omo.refresh(raw.panes);
   return current?.() === false ? raw : omo.apply(raw);

@@ -246,7 +246,7 @@ export function createTargetWriter(
   const targetChanged = () => new HerdrError(TARGET_CHANGED_FAULT.code, TARGET_CHANGED_FAULT.message);
 
   const stillCurrent = (): boolean => {
-    // a loss any send of the message recorded on the shared Pi pin after this one arrived (pi-target.ts), read without awaiting
+    // a loss any read of the pane found on the shared Pi pin after this send arrived (pi-target.ts), read without awaiting
     if (identity.piConflict || piPinLost(identity)) return fail(targetChanged());
     const pane = livePane();
     if (identity.agent === "pi" && identity.pendingTarget !== undefined &&
@@ -318,7 +318,7 @@ export function createTargetWriter(
         return fail(new HerdrError("input_not_ready", "Pi's session could not be confirmed; review the saved message before sending it"));
       }
       try {
-        checkPiTarget(identity, await piTarget(paneId, identity));
+        checkPiTarget(identity, await piTarget(paneId));
       } catch (error) {
         return fail(error);
       }

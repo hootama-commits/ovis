@@ -590,7 +590,7 @@ export function createPendingTextDispatch({ messageWriter, options, lastTyped, q
         if (error instanceof ClaudeDialogRefusal && nativeItem && before !== undefined && pending.current(paneId) === "blocked") waitForClaudeDialog(nativeItem, before, mark);
       }
       if (queued && !wrote && error instanceof InputDraftError && error.identity) return { ok: false, ...fault, refusal: { draft: error.draft, box: error.box, identity: error.identity } };
-      return { ok: false, ...fault, ...(unannounced ? { unannounced } : {}) };
+      return { ok: false, ...fault, ...(unannounced ? { unannounced } : {}), ...(wrote ? {} : { untyped: true as const }) };
     } finally { piCapacity.release(piReservation); }
   }
   return dispatchPendingText;

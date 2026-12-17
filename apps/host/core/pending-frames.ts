@@ -14,7 +14,7 @@ import { capabilities } from "../runtime/capabilities.ts";
 import type { PendingInputs, FirstMessageAsk, PendingIdentity } from "../panes/pending-input.ts";
 import { canQueueText, isQueueAgent } from "../../../packages/protocol/submit.ts";
 import { submitNotTyped } from "../../../packages/protocol/submit-outcome.ts";
-import { adoptHeldPiPin, piBinding, submittedPi } from "./pi-target.ts";
+import { adoptHeldPiPin, piBinding, pinPiTarget, submittedPi } from "./pi-target.ts";
 import type { PendingRequestBook } from "../panes/pending-requests.ts";
 import { codexConsumedReplay } from "../agents/codex/codex-consumed.ts";
 import { opencodeSessionOnScreen } from "../agents/opencode/opencode.ts";
@@ -68,7 +68,7 @@ export type PendingFramesContext = {
   ompWaits: Set<string>;
   ompStarts: Map<string, { typed: number; until: number; }>;
   linesTyped: Map<string, number>;
-  currentIdentity: (paneId: string, bound?: number | null, kind?: string | null, pinned?: PendingIdentity) => Promise<{ pane: HerdrPane; identity: PendingIdentity; shellPid: number | null; processes: ProcessInfo | undefined; recognized: boolean; held: { pid: number; started: number | null; } | null; }>;
+  currentIdentity: (paneId: string, bound?: number | null, kind?: string | null) => Promise<{ pane: HerdrPane; identity: PendingIdentity; shellPid: number | null; processes: ProcessInfo | undefined; recognized: boolean; held: { pid: number; started: number | null; } | null; }>;
   behindCodexTurn: (paneId: string, over: Promise<boolean>) => void;
   pushResumed: (owner: Client, paneId: string, kept: string, part: { removed: PendingRemoval[]; } | { held: string[]; held_ms: Record<string, number>; held_until: Record<string, number>; server_time: number }) => void;
   prunePi: () => void;
@@ -291,11 +291,12 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
             } catch (error) {
               // A detach during the submission proof can precede even the lane's
               // first lease check. Preserve the pinned draft without write authority.
-              if (!(error instanceof HerdrError) || error.code !== "pending_lease_lost" || message.pending_target !== undefined || (agent !== undefined && agent !== "pi")) throw error;
-              const piSession = await submitted?.target;
-              if (!piSession) throw error;
+              if (!(error instanceof HerdrError) || error.code !== "pending_lease_lost" || message.pending_target !== undefined || (agent !== undefined && agent !== "pi") || !submitted) throw error;
               const { identity } = await currentIdentity(message.pane_id);
-              if (identity.agent !== "pi") throw error;
+              // pinned as every admission is: the lookup's target in this snapshot's terminal, with no loss since the send arrived
+              if (identity.agent !== "pi" || !pinPiTarget(identity, await submitted.looked)) throw error;
+              const { piSession } = identity;
+              if (!piSession) throw error;
               return { ok: true, pending: pending.enqueue(client, message.pane_id, message.id, text, null,
                 { ...identity, piSession }, true, agentOnly).message };
             }
@@ -418,12 +419,11 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
         const way = queuable && arrived === null ? askFirstMessage(client.data.connectionId) as Asked : null;
         way?.at(message.pane_id);
         const submitted = message.typed === true ? undefined : submittedPi(message.pane_id);
-        // a saved copy's held Pi pin takes this send's reads from its arrival, also while it waits for the pane or once refused
-        if (message.resend_id !== undefined) submitted?.into(pending.resendPi(message.resend_id));
+        // set once a writer is handed the message; the pending writer telling it typed nothing (`untyped`) clears it
+        let typing = false;
         const dispatch = async (heldAgy?: string, heldPi?: PendingIdentity) => {
           const originalPi = message.resend_id === undefined ? undefined : pending.resendPi(message.resend_id) ?? heldPi;
-          // a held receipt alone (its sender's record gone) is known only here; this send arrived when its frame came
-          submitted?.into(originalPi);
+          // this send arrived when its frame came: a loss the pane's reads found after that holds it
           if (originalPi && submitted) originalPi.piSince = submitted.since;
           // a message that was queued after all (below) is answered from its record when its frame comes again, asked in
           // the frame's turn as the choice below is: listed once, and never typed again once it was sent or discarded
@@ -459,7 +459,7 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
           };
           if (waitsForOmp()) return queueForOmp();
           if (message.typed === true && ompStarts.has(message.pane_id)) linesTyped.set(message.pane_id, (linesTyped.get(message.pane_id) ?? 0) + 1);
-          const current = message.typed === true ? null : await currentIdentity(message.pane_id, null, null, originalPi);
+          const current = message.typed === true ? null : await currentIdentity(message.pane_id, null, null);
           if (current) {
             const confirmedOther = current.identity.agent !== "agy"
               && (current.recognized || (current.identity.agent === null
@@ -484,6 +484,8 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
               throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
             }
             if (originalPi) adoptHeldPiPin(current.identity, originalPi);
+            // a copy this PC holds no Pi identity for (another program's, or one it forgot: a restart) never goes to a Pi
+            else if (current.identity.agent === "pi") throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
           }
           if (agentOnly && (current === null || !agentRuns(current.identity, current.recognized))) throw new HerdrError(AGENT_NOT_READY.code, AGENT_NOT_READY.message);
           // Immediate OmO sends enforce arrival continuity (even if OmO exited to a shell) and the live-owner pin (#6646, #6647).
@@ -507,8 +509,10 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
               }
               if (message.expected_target !== undefined) current.identity.requireProgram = true;
               // Use the queued writer's independently guarded paste, Enter and receipt even for Send now.
+              typing = true;
               const reply = await dispatchPendingText(client, message.pane_id, framed.text, arrived ?? pendingLease(client, message.pane_id),
                 current.identity, false, arrivedAt, undefined, false, message.id, agentOnly, false, { uncertain: afterWriteFailure, started });
+              if (!reply.ok && reply.untyped && reply.code !== "submit_changed") typing = false;
               if (!reply.ok) throw new HerdrError(reply.code ?? TARGET_CHANGED.code, reply.message ?? TARGET_CHANGED.message);
               return;
             }
@@ -521,6 +525,7 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
           authorize();
           const standaloneCodexCommand = !arrival.codexServedAtArrival
             && isStandaloneCodexCommand(current?.pane, current?.pane ? prepareCommandSend(current.pane, framed.text) : undefined);
+          typing = true;
           const turn = await submitText(message.pane_id, framed.text, framed.payload, arrivedAt, message.typed === true, authorize, {
             nonPiOnly: true, clearDraft: message.clear_draft, confirmation: draftConfirmations.get(client)?.get(message.pane_id),
             sendAnyway: message.send_anyway === true, agentOnly, sendNow: message.resend_id !== undefined, afterWriteFailure,
@@ -574,7 +579,13 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
             try {
               sent = await pending.resend(pane, id, hash, async () => {
                 try { await dispatch(held?.agySelection, held?.pi); typedNow = true; return { ok: true }; }
-                catch (error) { return { ok: false, ...pendingFault(error, options.herdrFailure) }; }
+                catch (error) {
+                  const fault = pendingFault(error, options.herdrFailure);
+                  // refused before any writer was handed it, or by the pending writer before its first byte (a read that timed
+                  // out, whatever its code): answered as not typed, so the held receipt is put back, the page keeps Send now, and
+                  // its next generation is sent
+                  return { ok: false, ...(!typing && !uncertain && !submitNotTyped(fault.code) ? { code: "input_not_ready", message: fault.message } : fault) };
+                }
               }, message.resend_generation);
             } catch (error) {
               settle();
@@ -629,6 +640,7 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
       const known = (full: SubmitReply): SubmitReply => {
         const reply: SubmitReply = { ...full };
         delete reply.unannounced;
+        delete reply.untyped;
         return reply.code === LAUNCH_GONE.code && message.launch_ended !== true ? { ...reply, code: TARGET_CHANGED.code } : reply;
       };
       const result = (reply: SubmitReply) => send(client, { type: "pending-result", id: message.id, pane_id: message.pane_id, pending_id: message.pending_id, ...known(reply) });
@@ -651,8 +663,6 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
         const pendingItem = (): PendingItem | undefined => pending.get(client, message.pane_id, message.pending_id)
           ?? (client.data.attached.has(message.pane_id) ? pending.get(FIRST_MESSAGE_OWNER, message.pane_id, message.pending_id) : undefined);
         const submitted = lease ? submittedPi(message.pane_id) : undefined;
-        // the held message's Pi pin takes this send's reads from its arrival, also while it waits for the pane
-        submitted?.into(pendingItem()?.identity);
         let marked: PendingItem | undefined;
         if (message.action === "discard") {
           const sending = pendingItem();

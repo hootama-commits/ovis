@@ -43,8 +43,8 @@ import { agentProcesses } from "../panes/transcript-paths.ts";
 import { isShellAgentKind, SHELL_AGENTS } from "../agents/shell-agents.ts";
 import { matchPiDeliveries, PiReceiptCapacity, piRecordText, type PiDeliveryAnchor, type PiReceiptReservation } from "../agents/pi/pi-delivery.ts";
 import { createLaunchBinding, LAUNCH_GONE } from "./pending-launch.ts";
-import { checkPiTarget, pinPiTarget, piReceiptAnchor, piSnapshotHolds, piTarget, snapshotRead, submittedPi } from "./pi-target.ts";
-import { reportClock } from "../herdr/report-clock.ts";
+import { checkPiTarget, piPinLost, pinPiSubmitted, piReceiptAnchor, piTarget, submittedPi } from "./pi-target.ts";
+import { moveReports } from "../herdr/report-clock.ts";
 import { isPiProcess, piTranscriptPath, processArgv } from "../agents/pi/pi.ts";
 import { PendingRequestBook } from "../panes/pending-requests.ts";
 import { captureCodexDelivery, CodexDeliveries, type CodexDeliveryAnchor } from "../agents/codex/codex-delivery.ts";
@@ -78,7 +78,9 @@ const isClient = (owner: PendingOwner): owner is Client => owner !== FIRST_MESSA
 /** a first message's lease is the delivering connection's, taken at each attempt: none is kept on the record */
 export type PendingItem = PendingRecord<PendingOwner, PendingLease | null>;
 export type SubmitReply = { ok: boolean; pending?: PendingMessage; sending_at?: string; code?: string; message?: string; refusal?: { draft: string | null; box: string | null; identity: PendingIdentity };
-  unannounced?: true; keepTurnGate?: true };
+  unannounced?: true; keepTurnGate?: true;
+  /** a refusal that came before any of the message reached the terminal (pending-dispatch.ts `wrote`), whatever its code */
+  untyped?: true };
 /**
  * A picker of the agent's own that has the input of an agent no reader knows (registry agentPickerWaits: Devin's or
  * Copilot's folder trust). herdr reports the agent at rest under it and says nothing when it is answered, so a queued
@@ -385,7 +387,14 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
       submitted.watchNonPi(identity);
       return undefined;
     }
-    return pinPiTarget(identity, await submitted.looked) ? undefined : PI_SESSION_UNKNOWN;
+    try {
+      return await pinPiSubmitted(identity, submitted.looked) ? undefined : PI_SESSION_UNKNOWN;
+    } catch (error) {
+      // a pane's first message, admitted while its create request still asks (queueFirstMessage), has no page to give its
+      // text back to: another target found then holds it, as any later read would, rather than refusing it
+      if (!(error instanceof HerdrError) || error.code !== TARGET_CHANGED.code || ![...asking].some((ask) => ask.paneId === submitted.paneId)) throw error;
+      return TARGET_CHANGED;
+    }
   }
   const recordPiTyped = (owner: Client, paneId: string, requestId: number, text: string, identity: PendingIdentity, anchor: PiDeliveryAnchor | null | undefined,
     reservation?: PiReceiptReservation<Client> | null, template = false, receiptKey?: string): void => {
@@ -579,6 +588,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     const fault = { code: "pane_moved", message: "The pane moved to another workspace; review this message and send it again" };
     holdPendingPane(from, fault);
     pending.move(from, to, fault);
+    moveReports(from, to);
     forgetOmpStart(from);
     ompUnknown.delete(from);
     const receipts = firstReceipts.get(from);
@@ -641,18 +651,13 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     omoRequiresLivePin(id.agent) && !hasVerifiedOmoPin(id) ? TARGET_CHANGED : undefined;
   const { learn, holdChangedLaunch, learnLaunched, bindLaunched } = createLaunchBinding({ launchBound, launchedNames, launchBoundIn, holdFor, processName,
     currentIdentity, runsOtherProgram, omoRequiresLivePin, hasVerifiedOmoPin });
-  /** `pinned`: a message whose Pi pin takes this snapshot's report as herdr answers it, before any check below can refuse the send */
-  async function currentIdentity(paneId: string, bound: number | null = null, kind: string | null = null, pinned?: PendingIdentity): Promise<{ pane: HerdrPane; identity: PendingIdentity; shellPid: number | null; processes: ProcessInfo | undefined;
+  async function currentIdentity(paneId: string, bound: number | null = null, kind: string | null = null): Promise<{ pane: HerdrPane; identity: PendingIdentity; shellPid: number | null; processes: ProcessInfo | undefined;
     /** the process, as the last read shows it, is the agent's own program (runsAgentProgram); a holder record alone is no proof */
     recognized: boolean;
     held: { pid: number; started: number | null } | null }> {
-    const asked = reportClock();
     const pane = (await clientSnapshot()).panes.find((candidate) => candidate.pane_id === paneId);
     if (!pane) throw new HerdrError("pane_not_found", `pane ${paneId} not found`);
     const base = pendingIdentity(pane);
-    // this snapshot is a read of herdr's report too, counted from herdr's answer (pi-target.ts)
-    base.reportRead = snapshotRead(pane.agent_session ?? null, asked);
-    if (pinned) piSnapshotHolds(pinned, base);
     if (base.agent === "agy") {
       const selection = await agySelection(paneId);
       if (!selection) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
@@ -736,9 +741,10 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     const inFront = async (): Promise<NonNullable<ProcessInfo["foreground_processes"]>> => {
       if (agentOnly || needsMatch) {
         // A foreground PID can now run a shell or another program (#511). OpenCode can switch sessions at the same PID.
-        const now = await currentIdentity(paneId, pid ?? null, null, pinned ?? undefined);
+        const now = await currentIdentity(paneId, pid ?? null, null);
         livePane = now.pane;
-        if (pinned && piSnapshotHolds(pinned, now.identity)) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+        // the snapshot's report reached the pane's log as herdr answered it (report-clock.ts): a loss since this send arrived holds it
+        if (pinned && piPinLost(pinned)) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
         if (pinned && needsMatch && (pid == null || now.identity.processPid !== pid || !now.recognized
           || !samePendingIdentity(pinned, now.identity) || (pinned.session !== null && now.identity.session === null))) {
           throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
@@ -808,7 +814,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     const pi = pinned?.piSession;
     if (pinned?.agent === "pi" && !pi) throw new HerdrError(PI_SESSION_UNKNOWN.code, PI_SESSION_UNKNOWN.message);
     if (pinned !== null && pi !== undefined) {
-      checkPiTarget(pinned, await piTarget(paneId, pinned));
+      checkPiTarget(pinned, await piTarget(paneId));
       await stillInFront(paneId, pinned.processPid, pinned, false, pane);
     }
     const screen = (await paneRead({ paneId, source: "detection", format: "text" })).text;
@@ -827,12 +833,12 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     }
     await sameStart(pinned);
     // /tree can leave and return to the same leaf during either read without changing the PID.
-    if (pinned && pi) checkPiTarget(pinned, await piTarget(paneId, pinned));
+    if (pinned && pi) checkPiTarget(pinned, await piTarget(paneId));
     return screen;
   }
   async function pendingContext(owner: Client, paneId: string, lease: PendingLease, identity?: PendingIdentity, pasted = false, agentOnly = false, acceptWaitingCard = false, submittedOmoDisplayed?: string | null): Promise<PendingContextRead> {
     authorizePending(owner, paneId, lease);
-    let { pane, identity: current, processes, held: holder, recognized } = await currentIdentity(paneId, identity?.processPid ?? null, null, identity);
+    let { pane, identity: current, processes, held: holder, recognized } = await currentIdentity(paneId, identity?.processPid ?? null, null);
     // a Claude session known before and unknown now (its PID record or its job's state cannot be read) may be
     // another one: nothing is typed for it (#2125). It is read once more first, as a record being rewritten
     // fails only for a moment. After this delivery's own paste too: an Enter for a session that cannot be told
@@ -845,7 +851,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     // after submit arrival, #6647), keep the enqueue unverified so it holds.
     const unknown = (): boolean => (identity?.claudeSession != null && current.claudeSession == null)
       || (identity !== undefined && omoRequiresLivePin(identity.agent) && hasVerifiedOmoPin(identity) && !hasVerifiedOmoPin(current));
-    if (unknown()) ({ pane, identity: current, processes, held: holder, recognized } = await currentIdentity(paneId, identity?.processPid ?? null, null, identity));
+    if (unknown()) ({ pane, identity: current, processes, held: holder, recognized } = await currentIdentity(paneId, identity?.processPid ?? null, null));
     const displayedOmo = current.agent === "omo" ? omo.sessionOf(paneId)?.sessionId ?? null : null;
     const arrivalOmo = submittedOmoDisplayed !== undefined ? submittedOmoDisplayed : displayedOmo;
     if (identity === undefined && current.agent === "omo"
@@ -858,8 +864,8 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     const omoMismatch = identity !== undefined && (omoRequiresLivePin(identity.agent)
       ? (!hasVerifiedOmoPin(identity) || !hasVerifiedOmoPin(current) || identity.omoSession !== current.omoSession)
       : (identity.agent === "omo" && identity.omoSession != null && current.omoSession !== identity.omoSession));
-    // a read of herdr's report too, kept before any rule refuses it: a Pi pin judges it, an unpinned Pi message keeps it for the pin a Send now makes
-    const reportLost = identity !== undefined && piSnapshotHolds(identity, current);
+    // its report reached the pane's log as herdr answered it (report-clock.ts): a loss found there since this send arrived holds it
+    const reportLost = identity !== undefined && piPinLost(identity);
     if (identity && (reportLost || !samePendingIdentity(identity, current) || lost || lostSession || omoMismatch || (identity.requireProgram && !recognized))) {
       throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
     }
