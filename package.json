@@ -54,10 +54,10 @@
   "dependencies": {
     "@base-ui/react": "1.9.0",
     "@legendapp/list": "3.9.4",
-    "@noble/ciphers": "2.4.0",
+    "@noble/ciphers": "2.5.0",
     "@noble/curves": "2.5.0",
     "@noble/hashes": "2.5.0",
-    "@noble/post-quantum": "0.7.1",
+    "@noble/post-quantum": "0.8.0",
     "@pierre/diffs": "1.7.3",
     "@sindresorhus/slugify": "2.2.1",
     "@tanstack/highlight": "1.2.12",
