@@ -38,26 +38,6 @@ function judge(evidence: Evidence, { startedAt, endedAt, report }: ReportRead): 
   return evidence.missedAt !== undefined && evidence.missedAt > endedAt;
 }
 
-/**
- * A new pin follows its pane from its message's first send (report-clock.ts, under its new ID once herdr moved it):
- * every read of the pane's report asked since, as herdr answered it,
- * whichever send, lookup or snapshot made it. A read that holds stamps the loss at its answer (`lostAt`), which holds every
- * send of the message that arrived before it (piPinLost). The pane holds the pin weakly: a message gone takes it along.
- */
-function follow(paneId: string, pin: Pin, since: number, flight: Flight): void {
-  const ref = new WeakRef(pin);
-  const lose = (at: number): void => {
-    const held = ref.deref();
-    if (held) held.lostAt = Math.max(held.lostAt ?? at, at);
-  };
-  followReports(paneId, since, (read) => {
-    const held = ref.deref();
-    if (!held) return false;
-    if (judge(held, read)) lose(read.endedAt);
-    return true;
-  }, lose, flight);
-}
-
 /** A loss was found, by any read of the pane, after the send using `identity` arrived (or it has no arrival). */
 export const piPinLost = (identity: PendingIdentity): boolean => {
   const at = identity.piSession?.lostAt;
@@ -125,42 +105,96 @@ const confirms = (pin: Pin, seen: PiTarget): boolean => seen.path === pin.path &
 type Submission = ReturnType<typeof submittedPi>;
 /** The Pi message each send's submission lookup is for (ownPiSend). */
 const messageOf = new WeakMap<Submission, PendingIdentity>();
-/** When the first send of each Pi message arrived: its pin judges every read of herdr's report from then on (setOrCheck). */
-const firstSent = new WeakMap<PendingIdentity, number>();
-/** Pins made from a lookup herdr moved a pane across, which follow no pane's reports until a lookup with no move confirms them. */
-const unplaced = new WeakSet<Pin>();
+
+/**
+ * What a Pi message's owner heard before any lookup of it confirmed a target, in short: by each report herdr gave, the
+ * earliest answer naming it (`seenAt`) and the latest (`at`); the latest-asked read naming nothing (`missedAt`, answered at
+ * `missAt`); and the latest loss with no target to judge it against (a move, a read the log let go: `lostAt`).
+ */
+type Heard = { readonly reports: Map<string, { seenAt: number; at: number; readonly report: AgentSessionInfo }>; missedAt?: number; missAt?: number; lostAt?: number };
+/** What a send heard from its arrival (hearPane), and the message it is the owner of once a message adopted it (ownPiSend). */
+export type Hearing = { message?: PendingIdentity; readonly kept: Heard };
+const owners = new WeakMap<PendingIdentity, Hearing>();
+const reportKey = (report: AgentSessionInfo): string => JSON.stringify([report.agent, report.source, report.kind, report.value]);
+
+const lose = (pin: Pin, at: number): void => { pin.lostAt = Math.max(pin.lostAt ?? at, at); };
+
+/**
+ * A send hears herdr from its arrival on, on its pane (under its new ID once herdr moves it): every read of the pane's report
+ * as herdr answers it, and every pane move (report-clock.ts moveReports), a loss for every send under way. The first send of
+ * a message is its owner (ownPiSend): before a pin exists it keeps what it heard (Heard); from then on it judges each read on
+ * the pin (judge). The pane holds the hearing weakly: a send or message gone takes it along.
+ */
+export function hearPane(paneId: string, since: number): Hearing {
+  const hearing: Hearing = { kept: { reports: new Map() } }, kept = hearing.kept;
+  const ref = new WeakRef(hearing);
+  followReports(paneId, since, (read) => {
+    const held = ref.deref();
+    if (!held) return false;
+    const pin = held.message?.piSession;
+    if (pin) {
+      if (judge(pin, read)) lose(pin, read.endedAt);
+    } else if (read.report === null) {
+      if (read.startedAt >= (kept.missedAt ?? -Infinity)) { kept.missedAt = read.startedAt; kept.missAt = read.endedAt; }
+    } else {
+      const key = reportKey(read.report), was = kept.reports.get(key);
+      kept.reports.set(key, { seenAt: Math.min(was?.seenAt ?? read.endedAt, read.endedAt), at: Math.max(was?.at ?? read.endedAt, read.endedAt), report: read.report });
+    }
+    return true;
+  }, (at) => {
+    const pin = ref.deref()?.message?.piSession;
+    if (pin) lose(pin, at);
+    else kept.lostAt = Math.max(kept.lostAt ?? at, at);
+  });
+  return hearing;
+}
+
+/** The first pin of `message`, judged on what its owner heard before (the same rule as judge, on each read once). */
+function pinHeard(message: PendingIdentity, pin: Pin): void {
+  const kept = owners.get(message)?.kept;
+  if (!kept) return;
+  if (kept.lostAt !== undefined) lose(pin, kept.lostAt);
+  for (const { seenAt, at, report } of kept.reports.values()) {
+    if (namesPin(report, pin.named)) pin.seenAt = Math.min(pin.seenAt ?? seenAt, seenAt);
+    else lose(pin, at);
+  }
+  if (kept.missedAt === undefined) return;
+  pin.missedAt = Math.max(pin.missedAt ?? kept.missedAt, kept.missedAt);
+  // a read naming nothing asked after the earliest that named the file was answered: herdr stopped naming it
+  if (pin.seenAt !== undefined && kept.missedAt > pin.seenAt) lose(pin, kept.missAt!);
+}
 
 /**
  * The one owner of a Pi message's pin. Every confirmed lookup of any send of the message (its first message's admission,
  * Send now, a saved copy, the queue, a duplicate of a send, one that answers late) is judged here once, as it answers, in
  * that order: the first target becomes its pin, in whichever terminal it was (one other than the message's never goes:
- * checkPiTarget), made once and never replaced, and judged on every read of herdr's report from the message's first send on
- * (whichever send asked it). One that differs from it is a loss stamped as it answered (`lostAt`), which holds every send of
- * the message that arrived before (piPinLost). A target confirmed while herdr moved a pane is kept all the same, lost for every
- * send under way then; as where its pane is now is not known, its reports are judged only from the first lookup with no move
- * that confirms it, on that lookup's pane, again from the message's first send. A lookup that confirmed no target decides nothing.
+ * checkPiTarget), made once and never replaced, and judged on everything its owner heard since the message's first send
+ * (hearPane). One that differs from it is a loss stamped as it answered (`lostAt`), which holds every send of the message that
+ * arrived before (piPinLost). A lookup that confirmed no target decides nothing.
  */
 function setOrCheck(message: PendingIdentity, look: Look): void {
-  const { seen } = look, movedAt = look.moves.movedAt, since = firstSent.get(message) ?? look.since;
+  const { seen } = look;
   if (!seen) return;
   const pin = message.piSession;
   if (!pin) {
     const made: Pin = { ...seen };
+    pinHeard(message, made);
     message.piSession = made;
-    if (movedAt === undefined) return follow(look.paneId, made, since, look.moves);
-    made.lostAt = movedAt;
-    unplaced.add(made);
-  } else if (!confirms(pin, seen)) {
-    const at = reportClock();
-    pin.lostAt = Math.max(pin.lostAt ?? at, at);
-  } else if (movedAt === undefined && unplaced.delete(pin)) follow(look.paneId, pin, since, look.moves);
+  } else if (!confirms(pin, seen)) lose(pin, reportClock());
 }
 
-/** A send of the Pi `message` arrived with `submitted` as its lookup: what it confirms goes to the message's owner (setOrCheck). */
+/**
+ * A send of the Pi `message` arrived with `submitted` as its lookup: what it confirms goes to the message's owner (setOrCheck).
+ * The message's first send is its owner, hearing herdr since that send arrived (hearPane), so no pin is ever made that missed
+ * a read or a move since.
+ */
 export function ownPiSend(message: PendingIdentity, submitted: Submission): void {
   if (messageOf.has(submitted)) return;
   messageOf.set(submitted, message);
-  firstSent.set(message, Math.min(firstSent.get(message) ?? submitted.since, submitted.since));
+  if (!owners.has(message)) {
+    owners.set(message, submitted.hearing);
+    submitted.hearing.message = message;
+  }
   void submitted.looked.then((look) => setOrCheck(message, look));
 }
 
@@ -246,7 +280,7 @@ export function submittedPi(paneId: string, atArrival?: Promise<AgentInfo | null
     if (writer) writer.piConflict = true;
   };
   // the arrival record was asked for in the caller's turn, just before this: the send's arrival
-  const since = reportClock(), moves = holdMoves(since);
+  const since = reportClock(), moves = holdMoves(since), hearing = hearPane(paneId, since);
   const looked = atArrival ? atArrival.then(agent => {
     openCode = agent?.agent === "opencode";
     if (openCode && writer && writer.agent !== "opencode") writer.piConflict = true;
@@ -262,6 +296,8 @@ export function submittedPi(paneId: string, atArrival?: Promise<AgentInfo | null
     target: looked.then(({ seen }) => seen),
     /** When this send arrived: a loss found on the pin after that holds it (PendingIdentity.piSince). */
     since,
+    /** what this send heard of herdr since it arrived: its message's owner if it is that message's first send (ownPiSend) */
+    hearing,
     watchNonPi(identity: PendingIdentity) {
       if (openCode && identity.agent !== "opencode") throw new HerdrError("pending_target_changed", "OpenCode was in front when the message was submitted.");
       if (foreground) throw new HerdrError("pending_target_changed", "Pi was in front when the message was submitted.");
