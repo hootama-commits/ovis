@@ -2958,6 +2958,223 @@ unix.each(["move", "empty before", "empty after", "empty after, stable", "empty 
   },
 );
 
+// --- review r6 of #6972 (Codex replays): moves kept while a send that arrived before them may pin; reused IDs ---
+
+type MovedHarness = { f: Awaited<ReturnType<typeof fixture>>; delivery: ReturnType<typeof writer>["delivery"]; report: NonNullable<HerdrPane["agent_session"]> };
+/** A held message whose saved copy's first resend is refused while herdr moves its pane p -> q; \`between\` runs after the move. */
+async function movedResend(between: (h: MovedHarness) => Promise<void>, options: { snapshot?: (f: MovedHarness["f"]) => () => Promise<SessionSnapshot>;
+  reportless?: boolean; beforeMove?: (h: MovedHarness) => Promise<void> } = {}) {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  const report = f.pane.agent_session!;
+  f.pane.agent_session = null;
+  f.missing(true);
+  const writes: string[] = [];
+  const { delivery, owner, serialize, frames, clients, page } = writer(writes, options.snapshot?.(f) ?? f.snapshot);
+  const resume = crypto.randomUUID();
+  owner.data.attached.set("p", { keepSize: false, receiptResumeId: resume });
+  cleanup.push(piWrites(f, writes));
+  await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" });
+  const id = delivery.pending.list(owner, "p")[0]!.id;
+  clients.delete(owner);
+  delivery.closeConnection(owner);
+  const next = page(resume);
+  delivery.attached(next, "p");
+  f.missing(false);
+  const lock = Promise.withResolvers<void>(), reached = Promise.withResolvers<void>(), snapshotSeen = Promise.withResolvers<void>();
+  let reads = 0;
+  spyOn(client, "paneProcessInfo").mockImplementation(async pane_id => {
+    if (++reads === 2) snapshotSeen.resolve();
+    return { pane_id, shell_pid: 41000, foreground_processes: [...f.front] };
+  });
+  f.after = async call => { if (call === 2) { reached.resolve(); await lock.promise; } };
+  const send = (generation: number) => delivery.pendingFrames.submit(next, { ...firstFrame, pane_id: generation ? "q" : "p", id: 2 + generation,
+    delivery: "immediate", resend_id: id, resend_generation: generation });
+  const attempt = send(0);
+  await reached.promise;
+  await snapshotSeen.promise;
+  await Promise.resolve();
+  const harness = { f, delivery, report };
+  await options.beforeMove?.(harness);
+  f.pane.pane_id = "q";
+  delivery.movePendingPane("p", "q");
+  next.data.attached.delete("p");
+  next.data.attached.set("q", { keepSize: false, receiptResumeId: resume });
+  await between(harness);
+  lock.resolve();
+  await attempt;
+  await serialize("p", () => {});
+  expect(replyTo(frames, 2)).toMatchObject({ ok: false });
+  expect(writes).toEqual([]);
+  expect(await f.lookup.mock.results[1]?.value).toMatchObject({ selection: { leaf: "A" } });
+  const lane = Promise.withResolvers<void>(), ask = f.lookups() + 1;
+  const blocked = serialize("q", () => lane.promise);
+  f.pane.agent_session = options.reportless ? null : report;
+  const retry = send(1);
+  await Promise.resolve();
+  expect(await f.lookup.mock.results[ask - 1]?.value).toMatchObject({ selection: { leaf: "A" } });
+  return {
+    writes,
+    /** what herdr shows once the retry confirmed A (\`change\`), then the retry's outcome */
+    finish: async (variant: string, stable: boolean, change: () => Promise<unknown> | void = () => {}) => {
+      await change();
+      if (!stable) f.pane.agent_session = null;
+      if (variant.endsWith("changed path")) {
+        f.pane.agent_session = { ...report, value: f.path + ".other" };
+        f.reportless = call => call > ask;
+      }
+      if (variant.endsWith("branch B")) await f.select(f.b);
+      lane.resolve();
+      await blocked;
+      await retry;
+      await serialize("q", () => {});
+    },
+  };
+}
+const otherMoves = (delivery: MovedHarness["delivery"], count: number) => { for (let move = 0; move < count; move++) delivery.movePendingPane("x" + move, "y" + move); };
+
+// herdr gives the old ID p to a new pane, which moves away again, with many other moves after; or a snapshot asked before
+// the move answers after it with p's new occupant: the moved pin still follows its own pane to q, and only q's reads count
+unix.each(["reuse 62", "reuse 62, changed path", "reuse 62, stable", "reuse 62, branch B", "reuse 63", "reuse 63, changed path", "reuse 63, stable",
+  "reuse 63, branch B", "reuse 64", "reuse 64, changed path", "reuse 64, stable", "reuse 64, branch B", "late reused, stable", "late reused before, stable",
+  "late reused, reportless", "late reused before, reportless", "unrelated after move, stable", "not reused, stable", "not reused"] as const)(
+  "Pi resend after its pane moved follows it past a reused ID and other moves (%s)", async variant => {
+    const stable = variant.endsWith("stable") || variant.endsWith("reportless");
+    const late = Promise.withResolvers<void>();
+    let lateAnswer: Promise<unknown> = Promise.resolve();
+    const occupant = ({ f, report }: MovedHarness) => ({ ...f.pane, pane_id: "p", terminal_id: "new", agent_session: { ...report, value: f.path + ".different" } });
+    const h = await movedResend(async harness => {
+      const { f, delivery } = harness;
+      if (variant.startsWith("reuse")) {
+        await answered(async () => ({ panes: [{ ...f.pane }, occupant(harness)] }) as unknown as SessionSnapshot);
+        delivery.movePendingPane("p", "r");
+        otherMoves(delivery, Number.parseInt(variant.slice(6), 10));
+      }
+      if (variant.startsWith("not reused") || variant.startsWith("unrelated")) otherMoves(delivery, 64);
+      if (variant.startsWith("late reused before")) { late.resolve(); await lateAnswer; }
+    }, {
+      reportless: variant.endsWith("reportless"),
+      beforeMove: async harness => {
+        if (variant.startsWith("late reused")) lateAnswer = answered(async () => {
+          await late.promise;
+          return { panes: [{ ...harness.f.pane }, occupant(harness)] } as unknown as SessionSnapshot;
+        });
+      },
+    });
+    await h.finish(variant, stable, async () => { late.resolve(); await lateAnswer; });
+    expect(h.writes).toEqual(stable ? ["paste:A", "Enter:A"] : []);
+  },
+);
+
+// herdr shows p's new occupant, which moves to r, and a third pane moving back and forth many times; or a snapshot asked
+// before the move answers after it with the new occupant naming another file
+unix.each(["62, lost", "63, lost", "64, lost", "63, changed path", "63, unchanged", "63, branch B", "late", "early", "late, silent", "late, no reuse"] as const)(
+  "Pi resend after its pane moved and its old ID was reused is judged on its own pane's reads (%s)", async mode => {
+    const others: HerdrPane[] = [];
+    const count = Number.parseInt(mode, 10), lateMode = Number.isNaN(count);
+    const delay = Promise.withResolvers<void>();
+    let late: Promise<unknown> = Promise.resolve();
+    let replacement: HerdrPane | undefined;
+    const roster = (f: MovedHarness["f"]) => async () => {
+      const shot = await f.snapshot();
+      return { ...shot, panes: [...shot.panes, ...others.map(other => ({ ...other }))] } as SessionSnapshot;
+    };
+    const h = await movedResend(async harness => {
+      const { f, delivery, report } = harness;
+      replacement = { ...f.pane, pane_id: "p", terminal_id: "new", focused: false, agent_session: null };
+      if (!mode.endsWith("no reuse")) others.push(replacement);
+      if (lateMode) {
+        replacement.agent_session = { ...report, value: f.path + ".other" };
+        if (mode === "early") { delay.resolve(); await late; }
+        return;
+      }
+      const third = { ...replacement, pane_id: "x", terminal_id: "third" };
+      others.push(third);
+      await answered(roster(f));
+      delivery.movePendingPane("p", "r");
+      replacement.pane_id = "r";
+      await answered(roster(f));
+      for (let move = 0; move < count; move++) {
+        const to = move % 2 ? "x" : "y";
+        delivery.movePendingPane(third.pane_id, to);
+        third.pane_id = to;
+        await answered(roster(f));
+      }
+    }, {
+      snapshot: roster,
+      reportless: mode.endsWith("silent"),
+      beforeMove: async ({ f }) => {
+        if (lateMode) late = answered(async () => { await delay.promise; return roster(f)(); });
+      },
+    });
+    await h.finish(mode.endsWith("changed path") ? "changed path" : mode.endsWith("branch B") ? "branch B" : "", !mode.endsWith("lost") && !mode.endsWith("changed path") && !mode.endsWith("branch B"),
+      async () => { delay.resolve(); await late; });
+    expect(h.writes).toEqual(lateMode || mode.endsWith("unchanged") ? ["paste:A", "Enter:A"] : []);
+  },
+);
+
+// many moves of other panes, before the message or while its send waits, never hold it once its own pane's reads are back
+unix.each(["0, empty", "64, empty", "65, empty", "65, empty, saved", "65, stable", "65, overflow", "64, overflow", "65, after", "65, after, stable"] as const)(
+  "Pi held message is not held by other panes' old moves (%s)", async mode => {
+    const f = await fixture();
+    f.pane.agent_status = "idle";
+    f.missing(true);
+    const writes: string[] = [];
+    const { delivery, owner, serialize, block, page } = writer(writes, f.snapshot);
+    cleanup.push(piWrites(f, writes));
+    const count = Number.parseInt(mode, 10), after = mode.includes("after");
+    if (!after) otherMoves(delivery, count);
+    await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" });
+    const row = delivery.pending.list(owner, "p")[0]!;
+    expect(row.state).toBe("held");
+    f.missing(false);
+    const lane = Promise.withResolvers<void>();
+    block(lane.promise);
+    const other = page(crypto.randomUUID());
+    const steer = (generation: number) => mode.endsWith("saved")
+      ? delivery.pendingFrames.submit(other, { ...firstFrame, id: 2 + generation, delivery: "immediate", resend_id: row.id, resend_generation: generation })
+      : delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 2 + generation, pane_id: "p", action: "steer", pending_id: row.id, resend_generation: generation });
+    const attempt = steer(0);
+    await Promise.resolve();
+    expect(await f.lookup.mock.results[1]?.value).toMatchObject({ selection: { leaf: "A" } });
+    if (after) otherMoves(delivery, count);
+    if (mode.includes("empty") || mode.endsWith("after")) await goneAll();
+    if (mode.endsWith("overflow")) for (let read = 0; read < 257; read++) await answered(f.snapshot);
+    lane.resolve();
+    await attempt;
+    await serialize("p", () => {});
+    for (let generation = 1; generation < 4 && !writes.length; generation++) {
+      await steer(generation);
+      await serialize("p", () => {});
+    }
+    expect(writes).toEqual(["paste:A", "Enter:A"]);
+  },
+);
+
+// the old ID's new occupant moves to r and a third pane moves back and forth, each move shown by herdr's roster
+unix.each(["62", "63", "64", "63, changed path", "63, stable", "63, branch B", "63, reportless"] as const)(
+  "Pi resend after its pane moved, with its old ID reused and a third pane moving, follows its own pane (%s)", async variant => {
+    const stable = variant.endsWith("stable") || variant.endsWith("reportless");
+    const h = await movedResend(async ({ f, delivery }) => {
+      const occupant = { ...f.pane, pane_id: "p", terminal_id: "new", agent_session: null };
+      await answered(async () => ({ panes: [{ ...f.pane }, occupant] }) as unknown as SessionSnapshot);
+      delivery.movePendingPane("p", "r");
+      occupant.pane_id = "r";
+      const third = { ...f.pane, pane_id: "x", terminal_id: "third", agent_session: null };
+      for (let move = 0; move < Number.parseInt(variant, 10); move++) {
+        const to = move % 2 ? "x" : "y";
+        delivery.movePendingPane(third.pane_id, to);
+        third.pane_id = to;
+        await answered(async () => ({ panes: [{ ...f.pane }, { ...occupant }, { ...third }] }) as unknown as SessionSnapshot);
+      }
+      const single = f.snapshot;
+      f.snapshot = async () => ({ ...await single(), panes: [{ ...f.pane }, { ...occupant }, { ...third }] }) as SessionSnapshot;
+    }, { snapshot: f => () => f.snapshot(), reportless: variant.endsWith("reportless") });
+    await h.finish(variant, stable);
+    expect(h.writes).toEqual(stable ? ["paste:A", "Enter:A"] : []);
+  },
+);
+
 unix("Chat does not bind a file-tail questionnaire when a legacy Pi bridge names only the file", async () => {
   const f = await fixture(true);
   appendFileSync(f.path, line({ type: "message", id: "call", parentId: "B", message: {

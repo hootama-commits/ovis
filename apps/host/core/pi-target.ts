@@ -4,12 +4,14 @@ import { sessionBinding } from "../../../packages/protocol/live-session.ts";
 import type { HerdrPane } from "../../../packages/protocol/protocol.ts";
 import type { AgentInfo, AgentSessionInfo } from "../../../packages/protocol/runtime-api.ts";
 import { HerdrError } from "../herdr/client.ts";
-import { followReports, reportClock, tellReport, type ReportRead } from "../herdr/report-clock.ts";
+import { followReports, holdMoves, reportClock, tellReport, type ReportRead } from "../herdr/report-clock.ts";
 import { samePendingIdentity, type PendingIdentity, type PiTarget } from "../panes/pending-input.ts";
 
 type Pin = NonNullable<PendingIdentity["piSession"]>;
 /** One confirmed lookup of a pane: what piTranscriptPath found, the target it confirmed, and when it was asked (report-clock.ts). */
-type Look = { readonly found: Awaited<ReturnType<typeof piTranscriptPath>>; readonly seen: PiTarget | undefined; readonly paneId: string; readonly since: number };
+type Look = { readonly found: Awaited<ReturnType<typeof piTranscriptPath>>; readonly seen: PiTarget | undefined; readonly paneId: string; readonly since: number;
+  /** keeps the pane's moves since `since` for the pin this lookup may make (report-clock.ts holdMoves) */
+  readonly moves: object };
 
 const piChanged = () => new HerdrError("pending_target_changed", "Pi changed conversations. Review the message before sending it again.");
 
@@ -66,7 +68,7 @@ export const piPinLost = (identity: PendingIdentity): boolean => {
  * One confirmed lookup ending on the extension's branch proof (piTranscriptPath). `since`: when its first record was asked
  * for. Each record herdr gives is told to the pane's report log as it arrives.
  */
-async function look(paneId: string, options: PiTranscriptOptions = {}, since = reportClock()): Promise<Look> {
+async function look(paneId: string, options: PiTranscriptOptions = {}, since = reportClock(), moves = holdMoves(since)): Promise<Look> {
   const reads: ReportRead[] = [];
   let terminalId: string | undefined, roundAt = since;
   const found = await piTranscriptPath(paneId, undefined, { confirmExtensionSession: true, requireBranch: true, ...options,
@@ -77,11 +79,11 @@ async function look(paneId: string, options: PiTranscriptOptions = {}, since = r
       reads.push(read);
       tellReport(paneId, read);
     } }).catch(() => null);
-  if (!found || !("path" in found) || found.named === undefined || terminalId === undefined) return { found, seen: undefined, paneId, since };
+  if (!found || !("path" in found) || found.named === undefined || terminalId === undefined) return { found, seen: undefined, paneId, since, moves };
   const seen: PiTarget = { path: found.path, named: found.named, fileIdentity: found.identity, selection: found.selection?.generation, terminalId };
   // its own reads, judged on their own (piTranscriptPath already refuses those that would hold here)
   const own: Evidence = { named: seen.named };
-  return { found, seen: reads.some((read) => judge(own, read)) ? undefined : seen, paneId, since };
+  return { found, seen: reads.some((read) => judge(own, read)) ? undefined : seen, paneId, since, moves };
 }
 
 /** A confirmed lookup outside a send's arrival: a write check's, or a roster's, which only wants the target (session-targets.ts). */
@@ -211,12 +213,12 @@ export function submittedPi(paneId: string, atArrival?: Promise<AgentInfo | null
     if (writer) writer.piConflict = true;
   };
   // the arrival record was asked for in the caller's turn, just before this: the send's arrival
-  const since = reportClock();
+  const since = reportClock(), moves = holdMoves(since);
   const looked = atArrival ? atArrival.then(agent => {
     openCode = agent?.agent === "opencode";
     if (openCode && writer && writer.agent !== "opencode") writer.piConflict = true;
-    return look(paneId, { onForegroundPi: observed, agent }, since);
-  }) : look(paneId, { onForegroundPi: observed }, since);
+    return look(paneId, { onForegroundPi: observed, agent }, since, moves);
+  }) : look(paneId, { onForegroundPi: observed }, since, moves);
   void looked.then(({ seen }) => {
     if (seen) observed();
     settled = true;

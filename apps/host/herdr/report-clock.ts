@@ -34,14 +34,20 @@ const ended = new Map<string, Pick<Pane, "dropped" | "followers">>();
  */
 let beyond: Dropped | undefined;
 /**
- * herdr's moves, by the ID a pane left, in the order made: a pin, or a read, from before a move is the moved pane's, under its
- * new ID (moved). Only so many are kept: a pin made later on the ID one pushed out left can no longer tell where its pane
- * went, and holds for good (its log, or `beyond` with none), never another pane's.
+ * herdr's moves, by the ID a pane left, in the order made: a pin made from a send that arrived before a move follows the
+ * pane under its new ID (moved). A move is kept while a send that arrived before it may still pin (held): one made before
+ * every such arrival can never be walked again, as every send arriving later starts after it.
  */
 type Move = { readonly from: string; readonly to: string; readonly at: number };
 const moves = new Map<string, Move[]>();
 const madeMoves: Move[] = [];
-const KEPT_READS = 256, KEPT_ENDED = 64, KEPT_MOVES = 64;
+/** The arrivals of sends that may still pin (held), by time, with how many hold each. */
+const arrivals = new Map<number, number>();
+const arrivalGone = new FinalizationRegistry<number>((since) => {
+  const left = (arrivals.get(since) ?? 1) - 1;
+  if (left > 0) arrivals.set(since, left); else arrivals.delete(since);
+});
+const KEPT_READS = 256, KEPT_ENDED = 64;
 
 const wider = (span: Dropped | undefined, askedAt: number, answeredAt: number): Dropped =>
   ({ askedAt: Math.max(span?.askedAt ?? askedAt, askedAt), answeredAt: Math.max(span?.answeredAt ?? answeredAt, answeredAt) });
@@ -90,9 +96,20 @@ function moved(paneId: string, after: number): string {
   return current;
 }
 
-/** A read of herdr's report for the pane, told the moment its answer arrived: one asked before herdr moved the pane is the moved pane's. */
+/**
+ * A send that arrived at `since` may pin while the returned token lives (a lookup's result keeps it): the moves made after
+ * it are kept for that pin to follow its pane (followReports).
+ */
+export function holdMoves(since: number): object {
+  const token = {};
+  arrivals.set(since, (arrivals.get(since) ?? 0) + 1);
+  arrivalGone.register(token, since);
+  return token;
+}
+
+/** A read of herdr's report for the pane ID, told the moment its answer arrived. */
 export function tellReport(paneId: string, read: ReportRead): void {
-  const pane = paneOf(moved(paneId, read.startedAt));
+  const pane = paneOf(paneId);
   pane.lastAt = Math.max(pane.lastAt, read.endedAt);
   keep(pane, read);
   // a read asked before a follower's send arrived is not judged for it, live as in replay
@@ -149,13 +166,12 @@ export function moveReports(from: string, to: string): void {
   const at = reportClock(), made = { from, to, at };
   moves.set(from, [...moves.get(from) ?? [], made]);
   madeMoves.push(made);
-  while (madeMoves.length > KEPT_MOVES) {
-    const forgotten = madeMoves.shift()!, left = moves.get(forgotten.from)?.slice(1) ?? [];
-    if (left.length) moves.set(forgotten.from, left); else moves.delete(forgotten.from);
-    // a pin made later on that ID from before the move can no longer find where its pane went: it holds for good
-    const log = panes.get(forgotten.from) ?? ended.get(forgotten.from);
-    if (log) widen(log, forgotten.at, Infinity);
-    else beyond = wider(beyond, forgotten.at, Infinity);
+  // what no send that may still pin arrived before is never walked again
+  let oldest = Infinity;
+  for (const since of arrivals.keys()) oldest = Math.min(oldest, since);
+  while (madeMoves.length && madeMoves[0]!.at <= oldest) {
+    const done = madeMoves.shift()!, left = moves.get(done.from)?.slice(1) ?? [];
+    if (left.length) moves.set(done.from, left); else moves.delete(done.from);
   }
   const live = panes.get(from), source = live ?? ended.get(from);
   if (!source) return;
