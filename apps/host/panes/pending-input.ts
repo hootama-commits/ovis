@@ -40,11 +40,15 @@ export interface PendingIdentity {
   /** When the send using this identity's Pi pin arrived (report-clock.ts): a loss found after it holds that send. */
   piSince?: number;
   /**
-   * A first Pi message listed before herdr's roster named Pi, with no pin: when it was listed (report-clock.ts). The lookups
-   * its admission made name the target a Send now must confirm (pi-target.ts pinPiSubmitted).
+   * A Pi message admitted with no pin: what its admission's own lookup confirmed, if anything (a first message listed before
+   * herdr's roster named Pi). The message's own, so every copy of it carries it: a send of it must confirm that target
+   * (pi-target.ts pinPiSubmitted).
    */
-  piFirst?: number;
+  piAdmission?: Promise<PiTarget | undefined>;
 }
+
+/** A Pi send target one confirmed lookup names (pi-target.ts): the file, as the extension named it, its branch, and the terminal of herdr's record. */
+export type PiTarget = { readonly path: string; readonly named: string; readonly fileIdentity: string | null; readonly selection?: string | undefined; readonly terminalId: string };
 
 /** Whether two reads of a process's start name the same process. macOS allows a second: its birth was once read from
  * `ps`'s whole elapsed seconds, now from the kernel exactly. */
@@ -343,6 +347,12 @@ export class PendingInputs<Owner, Lease> {
   resendPi(id: string): PendingIdentity | undefined {
     const identity = this.records.get(id)?.identity ?? this.piCopies.get(id);
     return identity?.agent === "pi" ? { ...identity } : undefined;
+  }
+
+  /** A resend of held Pi copy `id` pinned its message, as a Send now of the held row pins it: the message keeps that pin. */
+  keepPiPin(id: string, pin: NonNullable<PendingIdentity["piSession"]>): void {
+    const identity = this.records.get(id)?.identity ?? this.piCopies.get(id);
+    if (identity?.agent === "pi") identity.piSession ??= pin;
   }
 
   holds(paneId: string): boolean { return [...this.records.values()].some((item) => item.paneId === paneId); }

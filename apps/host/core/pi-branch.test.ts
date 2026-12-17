@@ -24,6 +24,7 @@ import * as birth from "../platform/process-start.ts";
 import { connectionData, type Client } from "./connections.ts";
 import { createPendingDelivery, FIRST_MESSAGE_OWNER } from "./pending.ts";
 import { createSubmitText } from "./composer.ts";
+import { SessionManager } from "./session-manager.ts";
 import { submitNotTyped } from "../../../packages/protocol/submit-outcome.ts";
 
 const unix = it.skipIf(process.platform === "win32");
@@ -2014,6 +2015,246 @@ unix.each(sendHows)("Pi %s: a send arriving after herdr answered a loss is not h
   await serialize("p", () => {});
   expect(writes).toEqual(["paste:A", "Enter:A"]);
 });
+
+// --- review r1 of #6972: admission proof on the message, discarded evidence fails closed, pane log lifecycle ---
+
+/** A first message listed before herdr named Pi, whose admission lookup confirmed branch A. */
+async function heldFirst() {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  let named = false;
+  const writes: string[] = [];
+  const snapshot = async () => {
+    const shot = await f.snapshot();
+    return named ? shot : { ...shot, panes: [{ ...f.pane, agent: null, agent_session: null }] } as SessionSnapshot;
+  };
+  const w = writer(writes, snapshot);
+  cleanup.push(piWrites(f, writes));
+  const first = await w.delivery.queueFirstMessage("p", "FIRST", "pi", w.owner.data.connectionId, 41001);
+  expect(await f.lookup.mock.results[0]?.value).toMatchObject({ selection: { leaf: "A" } });
+  expect(first.state).toBe("held");
+  const steer = (generation: number) => w.delivery.pendingFrames["pending-action"](w.owner, { type: "pending-action", id: 20 + generation, pane_id: "p",
+    pending_id: first.id, action: "steer", resend_generation: generation });
+  return { ...w, f, first, steer, writes, name: () => { named = true; } };
+}
+
+// #6961 2 (review 1): the first message's admission proof is the message's own: later attempts, other messages, an empty
+// snapshot or a saved copy never let a Send now take another branch.
+unix.each(["seven earlier refusals", "seven other holds", "one empty snapshot", "saved copy", "branch A stable"] as const)(
+  "First Pi message keeps its admission's branch whatever came since (%s)", async mode => {
+    const { f, owner, first, delivery, steer, serialize, page, writes, frames, name } = await heldFirst();
+    if (mode === "one empty snapshot") await answered(async () => ({ panes: [] }) as unknown as SessionSnapshot);
+    if (mode === "seven earlier refusals") for (let attempt = 0; attempt < 7; attempt++) {
+      await steer(attempt);
+      expect(replyTo(frames, 20 + attempt)).toMatchObject({ ok: false });
+    }
+    name();
+    const frame = { type: "submit", pane_id: "p", text: "FIRST", payload: "FIRST" } as const;
+    if (mode === "seven other holds") for (let index = 0; index < 7; index++) {
+      await delivery.pendingFrames.submit(owner, { ...frame, text: "other", payload: "other", id: index + 2, delivery: "hold" });
+    }
+    if (mode !== "branch A stable") await f.select(f.b);
+    if (mode === "saved copy") {
+      const next = page(crypto.randomUUID());
+      await delivery.pendingFrames.submit(next, { ...frame, id: 33, delivery: "immediate", resend_id: first.id, resend_generation: 0 });
+    } else await steer(10);
+    await serialize("p", () => {});
+    expect(writes).toEqual(mode === "branch A stable" ? ["paste:A", "Enter:A"] : []);
+  },
+);
+
+// Review 2 and 3: evidence the pane's log no longer keeps (an empty snapshot showed the pane gone, or the kept reads
+// overflowed, also behind a read asked long before) is unknown to a pin made later: a report in it holds the send.
+unix.each(["empty snapshot", "overflow", "overflow behind an old read", "no loss"] as const)(
+  "Pi immediate send holds when the log dropped its admission's report before the pin was made (%s)", async mode => {
+    const f = await fixture();
+    f.pane.agent_status = "idle";
+    const writes: string[] = [];
+    const old = Promise.withResolvers<SessionSnapshot>();
+    const oldRead = mode === "overflow behind an old read" ? answered(() => old.promise) : null;
+    const { owner, delivery, serialize, block } = writer(writes, f.snapshot);
+    cleanup.push(piWrites(f, writes));
+    const lane = Promise.withResolvers<void>();
+    block(lane.promise);
+    const submit = delivery.pendingFrames.submit(owner, { type: "submit", pane_id: "p", text: "FIRST", payload: "FIRST", id: 1, delivery: "immediate" });
+    await f.lookupStarted;
+    expect(await f.lookup.mock.results[0]?.value).toMatchObject({ selection: { leaf: "A" } });
+    if (mode === "empty snapshot") await answered(async () => ({ panes: [] }) as unknown as SessionSnapshot);
+    if (mode !== "no loss") f.pane.agent_session = null;
+    if (mode.startsWith("overflow")) {
+      if (oldRead) { old.resolve(await f.snapshot()); await oldRead; }
+      for (let read = 0; read < 255; read++) await answered(f.snapshot);
+    }
+    lane.resolve();
+    await submit;
+    await serialize("p", () => {});
+    expect(writes).toEqual(mode === "no loss" ? ["paste:A", "Enter:A"] : []);
+  },
+);
+
+// Review 4: a held message pinned by a retryable send of it keeps that pin: the next generation goes to that branch only.
+unix.each(["resend, timed out", "resend, agent blocked", "send now, timed out", "resend, branch A kept"] as const)(
+  "Pi held message keeps the branch a refused send of it confirmed (%s)", async mode => {
+    const f = await fixture();
+    f.pane.agent_status = "idle";
+    f.missing(true);
+    const writes: string[] = [];
+    const { delivery, owner, serialize, page, clients, frames } = writer(writes, f.snapshot);
+    cleanup.push(piWrites(f, writes));
+    const resume = crypto.randomUUID();
+    owner.data.attached.set("p", { keepSize: false, receiptResumeId: resume });
+    const frame = { type: "submit", pane_id: "p", text: "FIRST", payload: "FIRST" } as const;
+    await delivery.pendingFrames.submit(owner, { ...frame, id: 1, delivery: "hold" });
+    const held = delivery.pending.list(owner, "p")[0]!;
+    expect(held.state).toBe("held");
+    f.missing(false);
+    let next = owner;
+    if (mode.startsWith("resend")) {
+      clients.delete(owner);
+      delivery.closeConnection(owner);
+      next = page(resume);
+      delivery.attached(next, "p");
+    }
+    // the first send is refused only once it pinned the branch it confirmed (a saved copy's send pins before its first screen read)
+    let refuse = true;
+    spyOn(client, "paneRead").mockImplementation(async () => {
+      if (refuse && (mode.startsWith("resend") || delivery.pending.resendPi(held.id)?.piSession)) {
+        refuse = false;
+        throw new client.HerdrError(mode.includes("blocked") ? "agent_blocked" : "timeout", "no screen");
+      }
+      return { text: "" } as Awaited<ReturnType<typeof client.paneRead>>;
+    });
+    const send = async (generation: number) => {
+      if (mode.startsWith("resend")) await delivery.pendingFrames.submit(next, { ...frame, id: 2 + generation, delivery: "immediate", resend_id: held.id, resend_generation: generation });
+      else await delivery.pendingFrames["pending-action"](next, { type: "pending-action", id: 2 + generation, pane_id: "p", pending_id: held.id, action: "steer", resend_generation: generation });
+      await serialize("p", () => {});
+    };
+    await send(0);
+    expect(replyTo(frames, 2)).toMatchObject({ ok: false });
+    expect(writes).toEqual([]);
+    if (!mode.endsWith("kept")) await f.select(f.b);
+    await send(1);
+    expect(writes).toEqual(mode.endsWith("kept") ? ["paste:A", "Enter:A"] : []);
+  },
+);
+
+// Review 5: a first message whose admission lookup confirmed terminal A, admitted on a snapshot of terminal B, never goes to B.
+unix.each(["roster named Pi", "roster named nothing"] as const)("First Pi message admitted on another terminal than its lookup confirmed never goes there (%s)", async mode => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  let named = mode === "roster named Pi";
+  const writes: string[] = [];
+  const { delivery, owner, serialize, block } = writer(writes, async () => named ? f.snapshot()
+    : { ...await f.snapshot(), panes: [{ ...f.pane, agent: null, agent_session: null }] } as SessionSnapshot);
+  cleanup.push(piHandoff(f.path, { attach: async () => {}, write: enter => writes.push(`${enter ? "Enter" : "paste"}:${f.pane.terminal_id}`) }));
+  const lane = Promise.withResolvers<void>();
+  block(lane.promise);
+  const queued = delivery.queueFirstMessage("p", "FIRST", "pi", owner.data.connectionId, 41001);
+  await f.lookupStarted;
+  expect(await f.lookup.mock.results[0]?.value).toMatchObject({ selection: { leaf: "A" } });
+  f.pane.terminal_id = "q";
+  lane.resolve();
+  const first = await queued;
+  expect(first.state).toBe("held");
+  named = true;
+  await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 2, pane_id: "p", pending_id: first.id, action: "steer" });
+  await serialize("p", () => {});
+  expect(writes).toEqual([]);
+});
+
+// Review 6: a pane ID herdr gives again starts anew: a first message there takes its own branch, not the ended pane's.
+unix.each(["shown gone first", "reused at once"] as const)("First Pi message in a reused pane ID goes to its own branch (%s)", async mode => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  let named = true;
+  const writes: string[] = [];
+  const { delivery, owner, serialize } = writer(writes, async () => named ? f.snapshot()
+    : { ...await f.snapshot(), panes: [{ ...f.pane, agent: null, agent_session: null }] } as SessionSnapshot);
+  cleanup.push(piWrites(f, writes));
+  await delivery.pendingFrames.submit(owner, { type: "submit", pane_id: "p", text: "FIRST", payload: "FIRST", id: 1, delivery: "hold" });
+  delivery.holdPendingPane("p", { code: "pane_not_found", message: "gone" });
+  delivery.pending.forget("p");
+  if (mode === "shown gone first") await answered(async () => ({ panes: [] }) as unknown as SessionSnapshot);
+  await f.select(f.b);
+  f.pane.terminal_id = "q";
+  named = false;
+  const first = await delivery.queueFirstMessage("p", "FIRST", "pi", owner.data.connectionId, 41001);
+  expect(await f.lookup.mock.results[1]?.value).toMatchObject({ selection: { leaf: "B" } });
+  named = true;
+  await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 2, pane_id: "p", pending_id: first.id, action: "steer" });
+  await serialize("p", () => {});
+  expect(writes).toEqual(["paste:B", "Enter:B"]);
+});
+
+// Review 7: a passive snapshot, and another message's receipt check after its Enter, are reads of herdr's report too.
+unix.each(["passive snapshot", "receipt check", "none"] as const)("Pi Send now holds when the only sighting was a %s and the report is gone", async mode => {
+  const f = await fixture();
+  f.pane.agent_status = "idle";
+  const report = f.pane.agent_session!;
+  f.pane.agent_session = null;
+  const writes: string[] = [];
+  const { delivery, owner, serialize } = writer(writes, f.snapshot);
+  cleanup.push(piWrites(f, writes));
+  const frame = { type: "submit", pane_id: "p", text: "FIRST", payload: "FIRST" } as const;
+  await delivery.pendingFrames.submit(owner, { ...frame, id: 1, delivery: "hold" });
+  const held = delivery.pending.list(owner, "p")[0]!;
+  if (mode === "passive snapshot") {
+    f.pane.agent_session = report;
+    const sessions = new SessionManager(() => null);
+    const shot = await sessions.snapshots({ stopped: false, passive: (s: SessionSnapshot) => s, display: (s: SessionSnapshot) => s } as never).passiveSnapshot();
+    expect(shot.panes[0]?.agent_session).toEqual(report);
+    f.pane.agent_session = null;
+  }
+  if (mode === "receipt check") {
+    await delivery.pendingFrames.submit(owner, { ...frame, id: 2, text: "SECOND", payload: "SECOND", delivery: "immediate" });
+    await serialize("p", () => {});
+    expect(writes).toEqual(["paste:A", "Enter:A"]);
+    writes.length = 0;
+    // only the receipt check's own reads of herdr's record name the report
+    f.agentAt = () => ({ ...f.pane, agent_session: report });
+    f.lastRead = () => ({ ...f.pane, agent_session: report });
+    await delivery.reconcilePiDeliveries("p");
+    f.agentAt = () => ({ ...f.pane });
+    f.lastRead = () => ({ ...f.pane });
+  }
+  await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 3, pane_id: "p", pending_id: held.id, action: "steer" });
+  await serialize("p", () => {});
+  expect(writes).toEqual(mode === "none" ? ["paste:A", "Enter:A"] : []);
+});
+
+// Review 8: herdr moving the pane carries what either ID's reads showed, and a first message's admission, to the new ID.
+unix.each(["sighting under the old ID", "sighting under the new ID", "first message, branch A", "first message, branch B"] as const)(
+  "Pi Send now after the pane moved keeps the evidence of both IDs (%s)", async mode => {
+    const f = await fixture();
+    f.pane.agent_status = "idle";
+    const report = f.pane.agent_session!;
+    f.pane.agent_session = null;
+    let named = !mode.startsWith("first");
+    const writes: string[] = [];
+    const { delivery, owner, serialize } = writer(writes, async () => named ? f.snapshot()
+      : { ...await f.snapshot(), panes: [{ ...f.pane, agent: null, agent_session: null }] } as SessionSnapshot);
+    cleanup.push(piWrites(f, writes));
+    let id: string;
+    if (!named) {
+      id = (await delivery.queueFirstMessage("p", "FIRST", "pi", owner.data.connectionId, 41001)).id;
+      expect(await f.lookup.mock.results[0]?.value).toMatchObject({ selection: { leaf: "A" } });
+      named = true;
+    } else {
+      await delivery.pendingFrames.submit(owner, { type: "submit", pane_id: "p", text: "FIRST", payload: "FIRST", id: 1, delivery: "hold" });
+      id = delivery.pending.list(owner, "p")[0]!.id;
+    }
+    const sighting = async () => { f.pane.agent_session = report; await answered(f.snapshot); f.pane.agent_session = null; };
+    if (mode === "sighting under the old ID") await sighting();
+    f.pane.pane_id = "q";
+    if (mode === "sighting under the new ID") await sighting();
+    delivery.movePendingPane("p", "q");
+    owner.data.attached.set("q", { keepSize: false });
+    if (mode === "first message, branch B") await f.select(f.b);
+    await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 3, pane_id: "q", pending_id: id, action: "steer" });
+    await serialize("q", () => {});
+    expect(writes).toEqual(mode === "first message, branch A" ? ["paste:A", "Enter:A"] : []);
+  },
+);
 
 unix("Chat does not bind a file-tail questionnaire when a legacy Pi bridge names only the file", async () => {
   const f = await fixture(true);

@@ -1,9 +1,8 @@
 import { HerdrError, type ProcessInfo } from "../herdr/client.ts";
-import { samePendingIdentity, type PendingIdentity } from "../panes/pending-input.ts";
+import { samePendingIdentity, type PendingIdentity, type PiTarget } from "../panes/pending-input.ts";
 import { TARGET_CHANGED } from "./pending-dispatch.ts";
 import type { PendingItem } from "./pending.ts";
 import { piPinLost } from "./pi-target.ts";
-import { reportClock } from "../herdr/report-clock.ts";
 
 export const LAUNCH_GONE = { code: "first_message_launch_ended", message: "The agent started for this message has ended; review the message before sending it" };
 
@@ -15,12 +14,14 @@ type Read = { identity: PendingIdentity; shellPid: number | null; processes: Pro
  * teaches the message, and when one holds it. Every snapshot is a read of herdr's report too, judged on the pane's report
  * log as herdr answered it (report-clock.ts): a loss found there holds the message before anything is learned from it.
  */
-export function createLaunchBinding({ launchBound, launchedNames, launchBoundIn, holdFor, processName, currentIdentity, runsOtherProgram, omoRequiresLivePin, hasVerifiedOmoPin }: {
+export function createLaunchBinding({ launchBound, launchedNames, launchBoundIn, holdFor, processName, firstAdmission, currentIdentity, runsOtherProgram, omoRequiresLivePin, hasVerifiedOmoPin }: {
   launchBound: WeakSet<PendingItem>;
   launchedNames: WeakMap<PendingItem, string>;
   launchBoundIn: (paneId: string) => PendingItem[];
   holdFor: (item: PendingItem, fault: { code: string; message: string }) => void;
   processName: (processes: ProcessInfo | undefined, pid: number | null | undefined) => string | undefined;
+  /** the submission lookup the pane's first message was admitted on, once: the message takes it as its own (piAdmission) */
+  firstAdmission: (paneId: string) => Promise<PiTarget | undefined> | undefined;
   currentIdentity: (paneId: string, bound: number | null, kind: string | null) => Promise<Read>;
   runsOtherProgram: (entry: Entry, agent: string | null) => boolean;
   omoRequiresLivePin: (agent: string | null | undefined) => boolean;
@@ -34,8 +35,10 @@ export function createLaunchBinding({ launchBound, launchedNames, launchBoundIn,
    * message for it with pending_target_changed. True when the snapshot held the message.
    */
   function learn(item: PendingItem, identity: PendingIdentity, shellPid: number | null, processes: ProcessInfo | undefined, held: { pid: number } | null = null): boolean {
-    // listed with no Pi pin (herdr's roster named no Pi yet): what its admission's lookups confirmed binds a Send now (pi-target.ts pinPiSubmitted)
-    if (item.identity.agent === "pi" && !item.identity.piSession) item.identity.piFirst ??= reportClock();
+    // listed with no Pi pin (herdr's roster named no Pi yet, or another target): what its admission's lookup confirmed is
+    // the message's own from now on, and binds every send of it (pi-target.ts pinPiSubmitted)
+    const admission = firstAdmission(item.paneId);
+    if (admission && item.identity.agent === "pi" && !item.identity.piSession) item.identity.piAdmission ??= admission;
     // judged before anything is learned from it: a session it names is never kept when it holds the message
     if (launchReportLost(item)) return true;
     if (identity.terminalId !== item.identity.terminalId || identity.agent !== item.identity.agent || !samePendingIdentity(item.identity, identity)) return false;

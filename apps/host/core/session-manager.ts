@@ -1,5 +1,6 @@
 import type { SessionSnapshot } from "../../../packages/protocol/protocol.ts";
 import { HerdrError, paneClose, paneMoveToNewTab, ping, sessionSnapshot, tabClose, tabCreate, workspaceClose, workspaceCreate } from "../herdr/client.ts";
+import { answerSnapshot } from "../herdr/report-clock.ts";
 import { attachableIdentity } from "../herdr/terminal-select.ts";
 import { firstCollectorRead } from "../herdr-host/collector.ts";
 import { HerdrLifetime } from "../herdr-host/herdr-lifetime.ts";
@@ -102,7 +103,8 @@ export class SessionManager {
       const settled = () => this.identify() === identity && identity === lifetime.known && epoch === lifetime.epoch;
       if (!settled()) return sessionSnapshot();
       const order = status.orderSequence?.read();
-      const raw = await sessionSnapshot();
+      // the herdr this hub serves answered: its reports are evidence for pending Pi messages too (report-clock.ts)
+      const raw = await answerSnapshot(sessionSnapshot);
       if (status.stopped) throw new HerdrError("connect_failed", "The status hub stopped");
       if (!settled()) return raw;
       return status.display(status.passive({

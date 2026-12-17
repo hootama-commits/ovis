@@ -496,7 +496,10 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
           }
           sendingAt = new Date().toISOString();
           if (current) {
-            const cold = await pinPiSession(submitted, current.identity, current.recognized, current.processes);
+            const cold = await pinPiSession(submitted, current.identity, current.recognized, current.processes).finally(() => {
+              // a saved copy's send that pinned its unpinned message keeps that pin on the message, refused later or not
+              if (message.resend_id !== undefined && current.identity.piSession) pending.keepPiPin(message.resend_id, current.identity.piSession);
+            });
             if (waitsForOmp()) return queueForOmp();
             if (cold) throw new HerdrError(cold.code, cold.message);
             if (current.identity.agent === "pi" || (current.identity.agent === "opencode" && message.resend_id !== undefined)) {

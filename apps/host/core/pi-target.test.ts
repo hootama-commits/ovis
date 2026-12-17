@@ -1,6 +1,6 @@
 import { expect, it } from "bun:test";
 import type { SessionSnapshot } from "../../../packages/protocol/protocol.ts";
-import { answerSnapshot, moveReports, paneGoneAt, reportClock, tellReport, type ReportRead } from "../herdr/report-clock.ts";
+import { answerSnapshot, moveReports, reportClock, reportLogsKept, tellReport, type ReportRead } from "../herdr/report-clock.ts";
 import type { PendingIdentity } from "../panes/pending-input.ts";
 import { piPinLost, pinPiTarget } from "./pi-target.ts";
 
@@ -71,26 +71,51 @@ it("judges the reads answered before the pin was made, from the send's arrival o
   expect(() => next.pin()).toThrow(expect.objectContaining({ code: "pending_target_changed" }));
 });
 
-it("counts a read the pane no longer keeps, asked after the send arrived, as a loss", () => {
-  const { pane, pin } = send();
-  for (let count = 0; count < 257; count++) tellReport(pane, read(null));
-  expect(() => pin()).toThrow(expect.objectContaining({ code: "pending_target_changed" }));
-});
+const shot = (pane: string, shown: ReportRead["report"]) => async () =>
+  ({ panes: [{ pane_id: pane, ...(shown ? { agent_session: shown } : {}) }] }) as unknown as SessionSnapshot;
+const gone = () => answerSnapshot(async () => ({ panes: [] }) as unknown as SessionSnapshot);
 
-it("takes every pane of herdr's snapshot answer as a read of its report, and a pane missing from it as gone", async () => {
+it("takes every pane of herdr's snapshot answer as a read of its report", async () => {
   const { pane, identity, pin } = send();
   pin();
-  const shot = (shown: ReportRead["report"]) => async () => ({ panes: [{ pane_id: pane, ...(shown ? { agent_session: shown } : {}) }] }) as unknown as SessionSnapshot;
-  await answerSnapshot(shot(report()));
+  await answerSnapshot(shot(pane, report()));
   expect(piPinLost(identity)).toBe(false);
-  await answerSnapshot(shot(null));
+  await answerSnapshot(shot(pane, null));
   expect(piPinLost(identity)).toBe(true);
-  const before = reportClock();
-  await answerSnapshot(async () => ({ panes: [] }) as unknown as SessionSnapshot);
-  expect(paneGoneAt(pane)).toBeGreaterThan(before);
 });
 
-it("follows a pane herdr moved under a new ID", () => {
+it("counts a report the log dropped as unknown for a pin made later, whether herdr showed the pane gone or reads overflowed", async () => {
+  const empty = send();
+  tellReport(empty.pane, read(report()));
+  await gone();
+  expect(() => empty.pin()).toThrow(expect.objectContaining({ code: "pending_target_changed" }));
+  const late = send(), oldAsked = reportClock();
+  tellReport(late.pane, read(report()));
+  // a read asked before the send arrived, answered last: dropping it after the report must not hide the report's drop
+  tellReport(late.pane, read(null, oldAsked));
+  for (let count = 0; count < 256; count++) tellReport(late.pane, read(null));
+  expect(() => late.pin()).toThrow(expect.objectContaining({ code: "pending_target_changed" }));
+  const misses = send();
+  for (let count = 0; count < 257; count++) tellReport(misses.pane, read(null));
+  expect(misses.pin()).toBe(true);
+});
+
+it("keeps the logs of the panes herdr shows and a bounded few that ended; what follows one that went for good holds", async () => {
+  const followed = send();
+  followed.pin();
+  tellReport(followed.pane, read(report()));
+  const panes = Array.from({ length: 80 }, () => crypto.randomUUID());
+  for (const pane of panes) tellReport(pane, read(report()));
+  await gone();
+  expect(reportLogsKept()).toBeLessThanOrEqual(64);
+  expect(piPinLost(later(followed.identity))).toBe(true);
+  const fresh = send(panes[0]);
+  tellReport(fresh.pane, read(report()));
+  expect(fresh.pin()).toBe(true);
+  expect(piPinLost(fresh.identity)).toBe(false);
+});
+
+it("follows a pane herdr moved under a new ID, judging what either ID's reads showed", () => {
   const { pane, identity, pin } = send();
   pin();
   tellReport(pane, read(report()));
@@ -98,4 +123,11 @@ it("follows a pane herdr moved under a new ID", () => {
   moveReports(pane, moved);
   tellReport(moved, read(null));
   expect(piPinLost(identity)).toBe(true);
+  const other = send(), destination = crypto.randomUUID();
+  other.pin();
+  tellReport(destination, read(report()));
+  const missAsked = reportClock();
+  tellReport(other.pane, read(null, missAsked));
+  moveReports(other.pane, destination);
+  expect(piPinLost(other.identity)).toBe(true);
 });

@@ -36,16 +36,16 @@ import { heldCandidate } from "../panes/command-sends.ts";
 import { agentPickerWaits, registry } from "../dialogs/registry.ts";
 import { claudeAskPending } from "../dialogs/claude.ts";
 import { codexOwnScreenOpen } from "../dialogs/codex.ts";
-import { PendingInputs, samePendingIdentity, sameProcessBirth, type FirstMessageAsk, type PendingIdentity, type PendingRecord } from "../panes/pending-input.ts";
+import { PendingInputs, samePendingIdentity, sameProcessBirth, type FirstMessageAsk, type PendingIdentity, type PendingRecord, type PiTarget } from "../panes/pending-input.ts";
 import { processStartedAtAsync } from "../platform/process-start.ts";
 import { agentProcessInFront } from "../panes/agent-process.ts";
 import { agentProcesses } from "../panes/transcript-paths.ts";
 import { isShellAgentKind, SHELL_AGENTS } from "../agents/shell-agents.ts";
 import { matchPiDeliveries, PiReceiptCapacity, piRecordText, type PiDeliveryAnchor, type PiReceiptReservation } from "../agents/pi/pi-delivery.ts";
 import { createLaunchBinding, LAUNCH_GONE } from "./pending-launch.ts";
-import { checkPiTarget, piPinLost, pinPiSubmitted, piReceiptAnchor, piTarget, submittedPi } from "./pi-target.ts";
+import { checkPiTarget, piPinLost, pinPiSubmitted, piReceiptAnchor, piTarget, submittedPi as piSubmission } from "./pi-target.ts";
 import { moveReports } from "../herdr/report-clock.ts";
-import { isPiProcess, piTranscriptPath, processArgv } from "../agents/pi/pi.ts";
+import { isPiProcess, processArgv } from "../agents/pi/pi.ts";
 import { PendingRequestBook } from "../panes/pending-requests.ts";
 import { captureCodexDelivery, CodexDeliveries, type CodexDeliveryAnchor } from "../agents/codex/codex-delivery.ts";
 import { rememberCodexConsumed } from "../agents/codex/codex-consumed.ts";
@@ -375,7 +375,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
   };
   const preparePiReceipt = async (paneId: string, identity: PendingIdentity): Promise<PiDeliveryAnchor | null | undefined> =>
     identity.agent === "pi" ? piReceiptAnchor(paneId, identity) : undefined;
-  async function pinPiSession(submitted: ReturnType<typeof submittedPi> | undefined, identity: PendingIdentity, confirmed: boolean, processes?: ProcessInfo): Promise<typeof PI_SESSION_UNKNOWN | undefined> {
+  async function pinPiSession(submitted: ReturnType<typeof piSubmission> | undefined, identity: PendingIdentity, confirmed: boolean, processes?: ProcessInfo): Promise<typeof PI_SESSION_UNKNOWN | undefined> {
     if (!submitted) return identity.agent === "pi" ? PI_SESSION_UNKNOWN : undefined;
     if (identity.agent !== "pi") {
       // A label alone cannot rule out Pi. A confirmed writer can proceed, subject to later foreground evidence.
@@ -451,8 +451,8 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
       const same = currentItems.filter((item) => activePiReceipt(paneId, item) && samePendingIdentity(item.identity, identity));
       failPi(paneId, currentItems.filter((item) => !same.includes(item)));
       if (same.length === 0) return;
-      let found: Awaited<ReturnType<typeof piTranscriptPath>>;
-      try { found = await piTranscriptPath(paneId, undefined, { confirmExtensionSession: true, requireBranch: true }); } catch { return; }
+      // its reads of herdr's record are evidence for every Pi message of the pane too (pi-target.ts piTarget)
+      const found = (await piTarget(paneId)).found;
       if (found === null) return;
       const path = "unwritten" in found ? found.unwritten.path : found.path;
       let matching = same.filter((item) => activePiReceipt(paneId, item) && path === item.anchor.path);
@@ -468,7 +468,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
       for (let attempt = 0; result.retry && attempt < 4; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 25));
         if (selection) {
-          const fresh = await piTranscriptPath(paneId, undefined, { confirmExtensionSession: true, requireBranch: true });
+          const fresh = (await piTarget(paneId)).found;
           if (!fresh || !("path" in fresh) || fresh.path !== path || fresh.selection?.generation !== selection.generation
             || fresh.selection.leaf !== selection.leaf) return;
         }
@@ -649,7 +649,22 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     id.omoSessionHeld === true && id.omoSession != null;
   const omoUnpinnedFault = (id: PendingIdentity): typeof TARGET_CHANGED | undefined =>
     omoRequiresLivePin(id.agent) && !hasVerifiedOmoPin(id) ? TARGET_CHANGED : undefined;
-  const { learn, holdChangedLaunch, learnLaunched, bindLaunched } = createLaunchBinding({ launchBound, launchedNames, launchBoundIn, holdFor, processName,
+  /**
+   * The submission lookup each pane's first message is admitted on (queueFirstMessage asks it as `submittedPi`, the only
+   * submission this delivery asks itself), until the listed message takes it as its own (learn: PendingIdentity.piAdmission).
+   */
+  const firstAdmissions = new Map<string, Promise<PiTarget | undefined>>();
+  const submittedPi = (paneId: string): ReturnType<typeof piSubmission> => {
+    const submitted = piSubmission(paneId);
+    firstAdmissions.set(paneId, submitted.target);
+    return submitted;
+  };
+  const firstAdmission = (paneId: string): Promise<PiTarget | undefined> | undefined => {
+    const admission = firstAdmissions.get(paneId);
+    firstAdmissions.delete(paneId);
+    return admission;
+  };
+  const { learn, holdChangedLaunch, learnLaunched, bindLaunched } = createLaunchBinding({ launchBound, launchedNames, launchBoundIn, holdFor, processName, firstAdmission,
     currentIdentity, runsOtherProgram, omoRequiresLivePin, hasVerifiedOmoPin });
   async function currentIdentity(paneId: string, bound: number | null = null, kind: string | null = null): Promise<{ pane: HerdrPane; identity: PendingIdentity; shellPid: number | null; processes: ProcessInfo | undefined;
     /** the process, as the last read shows it, is the agent's own program (runsAgentProgram); a holder record alone is no proof */
