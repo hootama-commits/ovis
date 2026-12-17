@@ -108,10 +108,11 @@ const messageOf = new WeakMap<Submission, PendingIdentity>();
 
 /**
  * What a Pi message's owner heard before any lookup of it confirmed a target, in short: by each report herdr gave, the
- * earliest answer naming it (`seenAt`) and the latest (`at`); the latest-asked read naming nothing (`missedAt`, answered at
- * `missAt`); and the latest loss with no target to judge it against (a move, a read the log let go: `lostAt`).
+ * earliest answer naming it (`seenAt`), the latest (`at`), and the latest answer of a read naming nothing asked after
+ * `seenAt` (`missAt`: whatever order those answers came in); the latest-asked read naming nothing (`missedAt`); and the latest
+ * loss with no target to judge it against (a move, a read the log let go: `lostAt`).
  */
-type Heard = { readonly reports: Map<string, { seenAt: number; at: number; readonly report: AgentSessionInfo }>; missedAt?: number; missAt?: number; lostAt?: number };
+type Heard = { readonly reports: Map<string, { seenAt: number; at: number; missAt?: number; readonly report: AgentSessionInfo }>; missedAt?: number; lostAt?: number };
 /** What a send heard from its arrival (hearPane), and the message it is the owner of once a message adopted it (ownPiSend). */
 export type Hearing = { message?: PendingIdentity; readonly kept: Heard };
 const owners = new WeakMap<PendingIdentity, Hearing>();
@@ -135,10 +136,13 @@ export function hearPane(paneId: string, since: number): Hearing {
     if (pin) {
       if (judge(pin, read)) lose(pin, read.endedAt);
     } else if (read.report === null) {
-      if (read.startedAt >= (kept.missedAt ?? -Infinity)) { kept.missedAt = read.startedAt; kept.missAt = read.endedAt; }
+      kept.missedAt = Math.max(kept.missedAt ?? read.startedAt, read.startedAt);
+      // a read naming nothing asked after a report was first answered: herdr stopped naming it, as of this answer. Every
+      // sighting of a report that could come later is answered after this one was asked, so this is judged once, here.
+      for (const entry of kept.reports.values()) if (read.startedAt > entry.seenAt) entry.missAt = Math.max(entry.missAt ?? read.endedAt, read.endedAt);
     } else {
       const key = reportKey(read.report), was = kept.reports.get(key);
-      kept.reports.set(key, { seenAt: Math.min(was?.seenAt ?? read.endedAt, read.endedAt), at: Math.max(was?.at ?? read.endedAt, read.endedAt), report: read.report });
+      kept.reports.set(key, { ...was, seenAt: Math.min(was?.seenAt ?? read.endedAt, read.endedAt), at: Math.max(was?.at ?? read.endedAt, read.endedAt), report: read.report });
     }
     return true;
   }, (at) => {
@@ -154,14 +158,12 @@ function pinHeard(message: PendingIdentity, pin: Pin): void {
   const kept = owners.get(message)?.kept;
   if (!kept) return;
   if (kept.lostAt !== undefined) lose(pin, kept.lostAt);
-  for (const { seenAt, at, report } of kept.reports.values()) {
-    if (namesPin(report, pin.named)) pin.seenAt = Math.min(pin.seenAt ?? seenAt, seenAt);
-    else lose(pin, at);
+  for (const { seenAt, at, missAt, report } of kept.reports.values()) {
+    if (!namesPin(report, pin.named)) { lose(pin, at); continue; }
+    pin.seenAt = Math.min(pin.seenAt ?? seenAt, seenAt);
+    if (missAt !== undefined) lose(pin, missAt);
   }
-  if (kept.missedAt === undefined) return;
-  pin.missedAt = Math.max(pin.missedAt ?? kept.missedAt, kept.missedAt);
-  // a read naming nothing asked after the earliest that named the file was answered: herdr stopped naming it
-  if (pin.seenAt !== undefined && kept.missedAt > pin.seenAt) lose(pin, kept.missAt!);
+  if (kept.missedAt !== undefined) pin.missedAt = Math.max(pin.missedAt ?? kept.missedAt, kept.missedAt);
 }
 
 /**

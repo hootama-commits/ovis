@@ -26,6 +26,7 @@ import { createPendingDelivery, FIRST_MESSAGE_OWNER } from "./pending.ts";
 import { createSubmitText } from "./composer.ts";
 import { SessionManager } from "./session-manager.ts";
 import * as piTargets from "./pi-target.ts";
+import { confirmedTargets } from "./session-targets.ts";
 import { forgetReports } from "../herdr/report-clock.ts";
 import { submitNotTyped } from "../../../packages/protocol/submit-outcome.ts";
 
@@ -4618,22 +4619,28 @@ function seeded(seed: number): () => number {
 type Played = { readonly t: "start"; readonly lookup: number }
   | { readonly t: "answer"; readonly lookup: number; readonly target: boolean; readonly epoch: number; readonly report: boolean }
   | { readonly t: "arrive"; readonly send: number } | { readonly t: "done"; readonly send: number; readonly ok: boolean }
-  | { readonly t: "move" } | { readonly t: "write"; readonly text: string; readonly epoch: number };
+  | { readonly t: "move" } | { readonly t: "write"; readonly text: string; readonly epoch: number }
+  | { readonly t: "ask"; readonly read: number } | { readonly t: "read"; readonly read: number; readonly report: "named" | "none" | "other" };
 
 /**
  * The pin rule over one played schedule, kept by the test itself. Pi's branch is a generation (\`epoch\`): every branch choice
  * makes a new one. The message's pin is the first generation a send's lookup of it confirmed, whatever moved meanwhile. A later
- * lookup confirming another generation disagrees; a lookup asked after one that saw herdr's report of the file was answered,
- * seeing none, is a lost report. A paste goes only to the pin's generation, and only for a send that no move, disagreement or
+ * lookup confirming another generation disagrees; a lookup or snapshot asked after one that saw herdr's report of the file was
+ * answered, seeing none, is a lost report as it answers (in whatever order answers come), and one naming another file is too. A paste goes only to the pin's generation, and only for a send that no move, disagreement or
  * lost report came after, until its paste (the final reads right before a write are the accepted window, as everywhere in this
  * file).
  */
 function pinRuleBroken(played: readonly Played[]): string | undefined {
-  const startedAt = new Map<number, number>(), moves: number[] = [], against: number[] = [], sightings: number[] = [];
+  const startedAt = new Map<number, number>(), askedAt = new Map<number, number>(), moves: number[] = [], against: number[] = [], sightings: number[] = [];
   let pin: number | undefined;
   played.forEach((event, step) => {
     if (event.t === "start") startedAt.set(event.lookup, step);
+    if (event.t === "ask") askedAt.set(event.read, step);
     if (event.t === "move") moves.push(step);
+    if (event.t === "read") {
+      if (event.report === "named") sightings.push(step);
+      else if (event.report === "other" || sightings.some((seen) => seen < (askedAt.get(event.read) ?? -1))) against.push(step);
+    }
     if (event.t !== "answer") return;
     if (event.report) sightings.push(step);
     else if (sightings.some((seen) => seen < (startedAt.get(event.lookup) ?? -1))) against.push(step);
@@ -4662,11 +4669,12 @@ function pinRuleBroken(played: readonly Played[]): string | undefined {
 }
 
 // 500 fixed schedules (Codex's review r18 seeds among them), 500 more in which herdr's report of the file also comes and goes,
-// and 500 more in which a first message waits behind a busy lane while panes move, and herdr answers with an empty snapshot,
-// 256 reads naming nothing, or a late answer for the pane's ID naming another file or none: a held message (ordinary, or a first message whose admission lookup is still out) gets Send now and saved copies, new
+// 500 more in which a first message waits behind a busy lane while panes move, and herdr answers with an empty snapshot,
+// 256 reads naming nothing, or a late answer for the pane's ID naming another file or none, and 500 more in which reads
+// naming nothing answer in reverse order (a newer one first, the older one held until later): a held message (ordinary, or a first message whose admission lookup is still out) gets Send now and saved copies, new
 // and duplicate generations, their lookups answered in random order while Pi switches branches, goes missing, another pane moves
 // and the pane's lane is busy; whatever is typed must keep the pin rule (pinRuleBroken)
-unix.each((["lookups", "reports", "notices"] as const).flatMap(kind => Array.from({ length: 500 }, (_, seed) => [kind, seed] as const)))(
+unix.each((["lookups", "reports", "notices", "reverse"] as const).flatMap(kind => Array.from({ length: 500 }, (_, seed) => [kind, seed] as const)))(
   "Pi held message keeps the pin rule over random interleavings (%s, seed %d)", async (kind, seed) => {
   const random = seeded(seed), pick = <T,>(of: readonly T[]): T => of[Math.floor(random() * of.length)]!;
   for (const id of ["p", "q", "s"]) forgetReports(id);
@@ -4736,7 +4744,19 @@ unix.each((["lookups", "reports", "notices"] as const).flatMap(kind => Array.fro
   const sends: Promise<unknown>[] = [];
   const ops = ["send", "send", "send", "answer", "answer", "answer", "branch", "branch", "missing", "move", "lane",
     ...(kind === "reports" ? ["report", "report"] as const : []),
-    ...(kind === "notices" ? ["report", "empty", "misses", "late", "late"] as const : [])] as const;
+    ...(kind === "notices" ? ["report", "empty", "misses", "late", "late"] as const : []),
+    ...(kind === "reverse" ? ["report", "report", "late", "late", "late", "miss", "miss"] as const : [])] as const;
+  // a read of the pane's report by herdr's snapshot, asked now and answered when `answer` resolves
+  let reads = 0;
+  const snapshotRead = (shown: HerdrPane["agent_session"], answer?: Promise<void>) => {
+    const read = ++reads;
+    played.push({ t: "ask", read });
+    return answered(async () => {
+      await answer;
+      played.push({ t: "read", read, report: !shown ? "none" : shown.value === named?.value ? "named" : "other" });
+      return { panes: [{ ...f.pane, pane_id: "p", agent_session: shown }] } as unknown as SessionSnapshot;
+    });
+  };
   // answers for the pane's ID asked now and answered when the schedule says (another file's report, or none)
   const lateAnswers: PromiseWithResolvers<void>[] = [], lateDone: Promise<unknown>[] = [];
   let id = 2, generation = 0, busy: PromiseWithResolvers<void> | undefined;
@@ -4763,17 +4783,17 @@ unix.each((["lookups", "reports", "notices"] as const).flatMap(kind => Array.fro
     else if (op === "empty") await answered(async () => ({ panes: [], agents: [] }) as unknown as SessionSnapshot);
     else if (op === "misses") {
       f.pane.agent_session = null;
-      for (let read = 0; read < 256; read++) await answered(f.snapshot);
+      for (let read = 0; read < 256; read++) await snapshotRead(null);
+    } else if (op === "miss") {
+      f.pane.agent_session = null;
+      await snapshotRead(null);
     } else if (op === "late") {
       const waiting = lateAnswers.shift();
       if (waiting && random() < 0.5) { waiting.resolve(); await lateDone.shift(); continue; }
       if (waiting) lateAnswers.unshift(waiting);
       const gate = Promise.withResolvers<void>(), shown = random() < 0.5 && named ? { ...named, value: named.value + ".other" } : null;
       lateAnswers.push(gate);
-      lateDone.push(answered(async () => {
-        await gate.promise;
-        return { panes: [{ ...f.pane, pane_id: "p", agent_session: shown }] } as unknown as SessionSnapshot;
-      }));
+      lateDone.push(snapshotRead(shown, gate.promise));
     } else if (op === "move") move();
     else if (busy) { busy.resolve(); busy = undefined; }
     else {
@@ -5169,6 +5189,103 @@ unix.each((["late", "early", "none"] as const).flatMap(first => (["steer", "save
     const ok = phase === "silent" || phase === "restored";
     expect(writes).toEqual(ok ? ["paste:A", "Enter:A"] : []);
     expect(replyTo(frames, 3)).toMatchObject(ok ? { ok: true } : { ok: false, code: "pending_target_changed" });
+  },
+);
+
+// --- review r20 of #6972 (Codex probe r20-repro.ts): a read naming nothing counts when it answers, in whatever order ---
+
+// herdr names A's file to a Send now's reads, then a snapshot (or a roster's, or one of 256) is asked; a newer read naming
+// nothing answers first, a retry arrives, and only then the older one answers, also naming nothing: all before any pin
+unix.each((["ordinary", "launch"] as const).flatMap(seed => (["steer", "saved"] as const).flatMap(route =>
+  (["snapshot", "roster", "256 misses", "one miss", "pin already made", "later retry", "same generation"] as const).map(mode => [seed, route, mode] as const))))(
+  "Pi message is held by a read naming nothing that answers after a retry arrived, out of order (%s, %s, %s)", async (seed, route, mode) => {
+    forgetReports("p");
+    const f = await fixture();
+    f.pane.agent_status = "idle";
+    const named = f.pane.agent_session!;
+    f.pane.agent_session = null;
+    f.missing(true);
+    const asked = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), answeredSlow = Promise.withResolvers<void>();
+    let untilSlow = 0;
+    const writes: string[] = [];
+    const { delivery, owner, frames, serialize, page } = writer(writes, async () => {
+      if (!untilSlow || --untilSlow) return answered(f.snapshot);
+      const old = await answered(async () => {
+        const shot = await f.snapshot();
+        asked.resolve();
+        await release.promise;
+        return shot;
+      });
+      expect(old.panes[0]?.agent_session).toBeNull();
+      answeredSlow.resolve();
+      return old;
+    }, undefined, true);
+    cleanup.push(piWrites(f, writes));
+    const other = page(crypto.randomUUID());
+    const row = seed === "launch"
+      ? await delivery.queueFirstMessage("p", "FIRST", "pi", null, 41001)
+      : (await delivery.pendingFrames.submit(owner, { ...firstFrame, id: 1, delivery: "hold" }), delivery.pending.list(owner, "p")[0]!);
+    await serialize("p", () => {});
+    expect(row.state).toBe("held");
+    const identity = delivery.pending.get(seed === "launch" ? FIRST_MESSAGE_OWNER : owner, "p", row.id)!.identity;
+    expect(identity.piSession).toBeUndefined();
+    expect(await f.lookup.mock.results[0]?.value).toBeNull();
+    f.missing(false);
+    const steer = (id: number, generation: number) => delivery.pendingFrames["pending-action"](id === 3 && seed === "launch" ? other : owner,
+      { type: "pending-action", id, pane_id: "p", action: "steer", pending_id: row.id, resend_generation: generation });
+    const generation = mode === "same generation" ? 0 : 1;
+    const again = () => route === "steer" ? steer(3, generation)
+      : delivery.pendingFrames.submit(other, { ...firstFrame, id: 3, delivery: "immediate", resend_id: row.id, resend_generation: generation });
+    // the Send now's last foreground check stays open, past both of its records: its pane snapshot is asked after both sightings
+    const lane = Promise.withResolvers<void>(), foreground = Promise.withResolvers<void>(), observed = Promise.withResolvers<void>(), retryRead = Promise.withResolvers<void>();
+    const seen: string[] = [];
+    let checks = 0;
+    f.after = async call => { if (call === 2 && ++checks === 2) await foreground.promise; };
+    f.told = (call, pane) => {
+      if (call !== 2) return;
+      seen.push(pane.agent_session?.value ?? "none");
+      if (seen.length === 2) observed.resolve();
+    };
+    void serialize("p", () => lane.promise);
+    const looks = submissionLookups();
+    f.pane.agent_session = named;
+    const first = steer(2, 0);
+    await observed.promise;
+    expect(seen).toEqual([f.path, f.path]);
+    f.pane.agent_session = null;
+    // a first message's send reads once more, to check the launched process
+    untilSlow = seed === "launch" ? 2 : 1;
+    lane.resolve();
+    await asked.promise;
+    if (mode === "pin already made") {
+      foreground.resolve();
+      await f.lookup.mock.results[1]?.value;
+      await looks[0];
+    }
+    if (mode === "roster") expect((await confirmedTargets({ ...await f.snapshot(), herdr_lifetime: "test" } as SessionSnapshot)).p).toBeTruthy();
+    else if (mode !== "one miss") for (let read = 0; read < (mode === "256 misses" ? 256 : 1); read++) await answered(f.snapshot);
+    f.pane.agent_session = named;
+    const index = f.lookups();
+    f.reportRead = async phase => { if (phase === "start" && f.lookups() === index + 1) await retryRead.promise; };
+    const later = mode === "later retry";
+    const retry = later ? undefined : again();
+    if (!later) expect(f.lookups()).toBe(index + 1);
+    release.resolve();
+    await answeredSlow.promise;
+    if (mode !== "pin already made") expect(identity.piSession).toBeUndefined();
+    foreground.resolve();
+    const a = await f.lookup.mock.results[1]?.value as { selection?: unknown };
+    expect(a).toMatchObject({ selection: { leaf: "A" } });
+    await first;
+    expect(replyTo(frames, 2)).toMatchObject({ ok: false, code: "pending_target_changed" });
+    expect(writes).toEqual([]);
+    retryRead.resolve();
+    await (retry ?? again());
+    await serialize("p", () => {});
+    const b = await f.lookup.mock.results[index]?.value as { selection?: unknown };
+    expect(b.selection).toEqual(a.selection);
+    expect(writes).toEqual(later ? ["paste:A", "Enter:A"] : []);
+    expect(replyTo(frames, 3)).toMatchObject(later ? { ok: true } : { ok: false, code: "pending_target_changed" });
   },
 );
 
