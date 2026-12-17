@@ -162,15 +162,18 @@ export async function pinPiSubmitted(identity: PendingIdentity, looked: Promise<
 }
 
 /**
- * A send of the unpinned held message `identity` arrived: what its lookup (`target`) confirms becomes the message's
- * (piAdmitted) when it resolves to a target while this is still the message's latest send and nothing was confirmed before.
+ * A send of the unpinned held message `identity` arrived (counted as it arrives, before it waits for the pane): what its lookup
+ * (`target`) confirms becomes the message's (piAdmitted) when it resolves to a target while this is still the message's
+ * latest send and nothing was confirmed before (by a send, or by a first message's admission).
  * A lookup of an earlier send that answers later, or one that confirms nothing, sets nothing; once set, it stays.
  */
 export function admitFrom(identity: PendingIdentity, target: Promise<PiTarget | undefined>): void {
   if (identity.piSession) return;
   const attempt = identity.piAttempt = (identity.piAttempt ?? 0) + 1;
-  void target.then((seen) => {
-    if (seen && identity.piAttempt === attempt && !identity.piSession) identity.piAdmitted ??= seen;
+  void target.then(async (seen) => {
+    // a first message's admission that confirmed a target stays the message's, whatever its sends confirm later
+    if (!seen || await identity.piAdmission) return;
+    if (identity.piAttempt === attempt && !identity.piSession) identity.piAdmitted ??= seen;
   });
 }
 
