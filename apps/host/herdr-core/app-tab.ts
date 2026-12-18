@@ -40,7 +40,9 @@ export const runApp: RunApp = async (argv) => {
 /** `herdr-app do tab.new` in `space`, unfocused: the app's tab id and its terminal's address. */
 export async function openAppTab(binary: string, request: { space: string; name?: string | undefined; folder?: string | undefined }, run: RunApp = runApp): Promise<{ tab: string; terminal: string }> {
   const args = { space: request.space, focus: false, ...(request.name ? { name: request.name } : {}), ...(request.folder ? { folder: request.folder } : {}) };
-  const { code, stdout, stderr } = await run([binary, "do", "tab.new", JSON.stringify(args)]);
+  const { code, stdout, stderr } = await run([binary, "do", "tab.new", JSON.stringify(args)]).catch((error: unknown) => {
+    throw new AdapterError("unsupported", `${APP_REFUSED}, and its CLI could not start: ${error instanceof Error ? error.message : String(error)}`);
+  });
   let answer: unknown = null;
   try { answer = JSON.parse(stdout); } catch { /* the app's text is said below */ }
   if (code === 0 && isRecord(answer) && typeof answer["tab"] === "string" && typeof answer["terminal"] === "string") return { tab: answer["tab"], terminal: answer["terminal"] };

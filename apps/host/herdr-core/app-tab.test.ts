@@ -30,6 +30,11 @@ describe("openAppTab", () => {
     expect((failed as AdapterError).code).toBe("unsupported");
     expect((failed as AdapterError).message).toContain("no window is open");
   });
+
+  it("says a CLI that cannot start as unsupported", async () => {
+    const run: RunApp = async () => { throw new Error("ENOENT: no such file or directory"); };
+    await expect(openAppTab("C:\\gone\\herdr-app.exe", { space: "sp1" }, run)).rejects.toMatchObject({ code: "unsupported" });
+  });
 });
 
 describe("createAppTab", () => {
