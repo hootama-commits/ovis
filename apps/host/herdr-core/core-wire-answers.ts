@@ -13,6 +13,7 @@ import { AGENT_INPUT_DRAFT_MESSAGE } from "../../../packages/protocol/submit-out
 import { isRecord } from "../../../packages/hc/record.ts";
 import { agentInfoOf, agyPlanReview, coreHost, type FirstTurn, type SessionOf, type HcTerminal, hcKeyName, HERDR_PROTOCOL, keyBytes, LAYOUT_DOC, onOtherMachine, OTHER_WORKSPACE_ID, paneOf as buildPane, processInfoOf, runsCommandString, SPACE_LABEL, statusTimeSupported, TAB_LABEL, WORKSPACE_NAME_LABEL } from "../../../packages/hc/snapshot.ts";
 import { restoreScreenSupported } from "./restore-screen.ts";
+import { createAppTab, herdrAppBinary } from "./app-tab.ts";
 import { AdapterError } from "../../../packages/hc/errors.ts";
 import { decided, type HandOff, handOverAs, handOverHeld, HerdrError, UNNAMED } from "../herdr/channel.ts";
 import { layoutCalls, LayoutStore, moveBesideEdit, newLayoutId, ownsLayout, ratioEdit, readCore, RESIZE_STEP, resizeEdit, swapEdit, zoomEdit } from "../../../packages/hc/layout-ops.ts";
@@ -794,13 +795,18 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       return { type: "workspace_created", ...pane };
     },
     async "tab.create"(params, _hand, beforeWrite) {
+      const workspaceId = paneIdOf(params, "workspace_id");
+      const shell = { name: shellName(params), cwd: cwdOf(params), env: envOf(params), labels: moveLabel(params) };
+      // Where the Herdr app on this machine arranges the core, the app opens the tab (app-tab.ts); a tab
+      // asking for its own environment or a pane moved into it is the app's to refuse, as below.
+      if (beforeWrite && !options.otherMachine && Object.keys(shell.env ?? {}).length === 0 && Object.keys(shell.labels).length === 0) {
+        const found = await read();
+        const binary = found.own ? null : herdrAppBinary();
+        if (binary) return { type: "tab_created", ...await createAppTab({ shown: found.shown, binary, fresh: freshSnapshot, startFolder, beforeWrite }, workspaceId, shell) };
+      }
       // App and SDK writes carry the runtime guard. Check ownership in the same
       // read that selects their workspace, before starting the shell.
-      const { tab, root_pane } = await guardedLayouts(beforeWrite).createTab(
-        paneIdOf(params, "workspace_id"),
-        { name: shellName(params), cwd: cwdOf(params), env: envOf(params), labels: moveLabel(params) },
-        beforeWrite ? ownRead : read,
-      );
+      const { tab, root_pane } = await guardedLayouts(beforeWrite).createTab(workspaceId, shell, beforeWrite ? ownRead : read);
       return { type: "tab_created", tab, root_pane };
     },
     async "pane.close"(params, _hand, beforeWrite) {
